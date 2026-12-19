@@ -1,0 +1,259 @@
+# HTTP API reference
+
+[Home](../README.md) · **English** · [한국어](api.ko.md)
+
+Use the [OpenAPI 3.1 specification](openapi.yaml) for machine-readable schemas. The server also checks UTF-8 byte limits and each index's allowed fields at runtime.
+
+Run the examples from the repository root against an empty test instance. Use the [quickstart](../README.md) to start the server and set `URL`, `TEXTQ_MASTER_KEY` and `READER_KEY`. If you already loaded the sample documents, go straight to [search](#search). The delete example changes the sample data.
+
+| Method | Path | Key | Success |
+| --- | --- | --- | --- |
+| GET | [`/health`](#health) | None | 200 |
+| POST | [`/indexes`](#create-an-index) | Admin | 201 |
+| GET | [`/indexes/{index}`](#read-the-index-definition) | Admin | 200 |
+| POST | [`/indexes/{index}/documents`](#insert-or-replace-documents) | Admin | 200 |
+| POST | [`/indexes/{index}/search`](#search) | Reader or admin | 200 |
+| POST | [`/multi-search`](#multi-search) | Reader or admin | 200 |
+| DELETE | [`/indexes/{index}/documents/{id}?version={version}`](#delete-a-document) | Admin | 200 |
+| POST | [`/indexes/{index}/optimize`](#optimize-an-index) | Admin | 200 |
+
+See also [matching and ranking](#matching-and-ranking), [filters and sorting](#filters-and-sorting) and [errors and retries](#errors-and-retries).
+
+## Request format and access
+
+Send UTF-8 JSON with `Content-Type: application/json` for requests with bodies. The body limit is 8 MiB. All byte limits below use UTF-8. Send `Authorization: Bearer <key>` on every route except `/health`. Use HTTPS outside a local test environment.
+
+- The **admin key** (`TEXTQ_MASTER_KEY`) can manage every index and search all active documents, including private ones. Keep it on a trusted server.
+- Each **reader key** in `TEXTQ_SEARCH_KEYS` has a fixed list of allowed index names and an optional `subject`. The server assigns these at startup. Clients cannot select a subject through a search request.
+- Without an `access` rule, a reader authorized for the index can see every active document in it. With a rule, a reader can see a document when its public field is `true` or its owner matches the reader's subject. Missing or null public fields count as private.
+- Access applies to the **entire document**. Hits include all original fields, even those omitted from the index definition. Remove sensitive fields before ingestion or use a separate index with its own keys. See [keys and document visibility](operations.md#keys-and-document-visibility) for configuration.
+
+## Health
+
+```sh
+curl -fsS "$URL/health"
+```
+
+A live HTTP process returns `{"status":"ok"}`. This check does not test storage, dictionaries or index readiness.
+
+## Create an index
+
+```sh
+printf 'Authorization: Bearer %s\n' "$TEXTQ_MASTER_KEY" |
+  curl -fsS -H @- "$URL/indexes" \
+    -H 'Content-Type: application/json' \
+    --data-binary @examples/index.json
+```
+
+The [example definition](../examples/index.json) creates `problems` and returns `{"name":"problems"}`. The first successful creation fixes the definition. Concurrent or repeated creation returns `409` to all other callers. To change settings, create a new index, load it from your source data, then update reader scopes and switch clients.
+
+| Property | Default | Rules |
+| --- | --- | --- |
+| `name` | Required | Matches `[a-z][a-z0-9_-]{0,63}`. |
+| `primaryKey` | `"id"` | The field that identifies a document within this index. |
+| `numberField` | `null` | An exact identifier match gets priority for queries made of ASCII digits. |
+| `searchableAttributes` | Required | 1–8 entries. A field may use both search types. Each field and type pair must be unique. |
+| `filterableAttributes` | `[]` | Up to 32 distinct field names. |
+| `sortableAttributes` | `[]` | Up to 32 distinct field names. Avoid `:` in sort field names because it separates the direction. |
+| `access` | `null` | An object with required `publicField` and optional `ownerField`. They must name different fields. |
+
+Field names are literal top-level JSON keys, 1–128 bytes. They must contain a non-whitespace character and cannot contain control characters. `_version` is reserved.
+
+Each searchable entry requires a `field` and a `type`.
+
+| Type | Options | Example use |
+| --- | --- | --- |
+| `substring` | `ignoreSpaces` and `koreanInitials` both default to `false`. | Partial titles, product names, symbols and Korean initials. |
+| `fulltext` | `tokenizer` defaults to `"simple"`. Use `"ko-dic"` for Korean morphological analysis. | Token matching with BM25 ranking. |
+
+The example uses `ko-dic`. The Docker image includes the dictionary. A native installation needs it on each instance that creates or opens the index.
+
+## Read the index definition
+
+```sh
+printf 'Authorization: Bearer %s\n' "$TEXTQ_MASTER_KEY" |
+  curl -fsS -H @- "$URL/indexes/problems"
+```
+
+The response is the definition itself, including defaults. For the sample it matches [`examples/index.json`](../examples/index.json). After an ambiguous create response, compare the stored definition with the intended one before writing data.
+
+## Insert or replace documents
+
+```sh
+printf 'Authorization: Bearer %s\n' "$TEXTQ_MASTER_KEY" |
+  curl -fsS -H @- "$URL/indexes/problems/documents" \
+    -H 'Content-Type: application/json' \
+    --data-binary @examples/documents.json
+```
+
+The [request body](../examples/documents.json) is an object with a `documents` array of 1–1,000 objects. The first load returns `{"applied":3,"ignored":0}`. An identical replay returns `{"applied":0,"ignored":3}`. The `X-TextQ-Writer` response header contains a random identifier for the server process, useful for checking where batches were handled.
+
+| Document field | Accepted values |
+| --- | --- |
+| Primary key | Required string or integer. Integer `123` and string `"123"` refer to the same ID. `"0123"` is distinct. |
+| `_version` | Required integer between 1 and 9,223,372,036,854,775,807 inclusive. Preserve integer precision in your client. |
+| Searchable fields | Strings. Missing or null fields contribute empty text. |
+| Number and owner fields | Optional string or integer identifiers. Missing or null values produce no match. |
+| Public field | Boolean. Missing or null values count as `false` when access control is enabled. |
+| Filter and sort fields | See [filters and sorting](#filters-and-sorting). |
+| Other fields | Preserved in the returned document. |
+
+Identifiers, including a reader's string subject, must contain a non-whitespace character, take 1–256 bytes in string form and contain no control characters. ID comparison uses the string as supplied. Integer identifiers must fit a signed or unsigned 64-bit integer. Send IDs as strings if your client could round large integers. A batch containing a malformed document or duplicate IDs is rejected before the merge.
+
+### Version rules
+
+Assign increasing versions **per ID** at the source. A higher version replaces the entire document, so include every field you want to keep. Equal or older versions are ignored. If two writers use the same version for one ID, the first committed value wins. Multiple instances can write concurrently when they share a supported storage backend.
+
+A document merge can commit before the initial search indexes finish building. On a timeout or transient failure, resend the same documents **with their original versions**. Already committed rows count as `ignored` and the retry can finish initialization.
+
+## Search
+
+```sh
+printf 'Authorization: Bearer %s\n' "$READER_KEY" |
+  curl -fsS -H @- "$URL/indexes/problems/search" \
+    -H 'Content-Type: application/json' \
+    -d '{
+      "q": "그래프",
+      "filter": {"and": [
+        {"field": "tags", "op": "in", "value": ["graph", "tree"]},
+        {"field": "difficulty", "op": "gte", "value": 2}
+      ]},
+      "sort": ["difficulty:desc", "number:asc"],
+      "offset": 0,
+      "limit": 1,
+      "fuzzy": false
+    }'
+```
+
+Both public documents match. Sorting by difficulty puts `p2` first even though `p1` contains the query in its title.
+
+```json
+{
+  "hits": [
+    {
+      "id": "p2", "_version": 1, "number": 102, "title": "최단 경로",
+      "content": "그래프에서 두 정점 사이의 최단 경로를 구한다.",
+      "tags": ["graph"], "difficulty": 3, "visible": true
+    }
+  ],
+  "total": 2,
+  "offset": 0,
+  "limit": 1,
+  "fuzzy": false
+}
+```
+
+| Request field | Default | Meaning |
+| --- | --- | --- |
+| `q` | `""` | Up to 1,024 bytes before normalization and 16 whitespace-separated terms. No NUL characters. An empty query lists visible documents that pass the filter. |
+| `filter` | `null` | A structured condition over declared filter fields. |
+| `sort` | `[]` | Up to eight distinct sort fields, in priority order. |
+| `offset` | `0` | Number of matches to skip, from 0 to 100,000. |
+| `limit` | `20` | Page size from 1 to 100. |
+| `fuzzy` | `true` | Allow a spelling fallback if the initial search finds no eligible matches. |
+
+`total` counts distinct matches after access control and filtering, before pagination. A document matching several fields appears once. An offset at or beyond `total` returns an empty `hits` array. The response's `fuzzy` flag is true only when the fallback found matches.
+
+Each search ranks and retrieves documents from one table snapshot. Writes between page requests may shift results. Broad queries can be expensive because exact totals require examining all matching row IDs even for small pages.
+
+### Matching and ranking
+
+TextQ normalizes searchable text and queries using Unicode NFC, lowercasing, then NFC again. It trims and collapses whitespace to single spaces. Stored response fields retain their original values.
+
+Explicit sort terms take precedence. Ties use the following order, which is also the default ranking.
+
+1. An exact `numberField` match for an all-digit query such as `102`. Leading zeros matter.
+2. An entire `substring` field equal to the normalized query.
+3. A `substring` field containing every whitespace-separated term in any order. The terms must occur in the same field.
+4. A match using Korean spacing or initials, when enabled.
+5. A `fulltext` match. A tokenized query uses AND and descending BM25 score. For queries with symbols such as `C++` or `A+B`, or only Korean initials, TextQ searches for the entire normalized query as a literal substring in full-text fields.
+
+Remaining ties use the string form of the primary key in ascending order. An empty query also uses this order unless you supply a sort.
+
+- `ignoreSpaces` adds a compact match when the query consists of at least four Hangul syllables plus optional whitespace. `최단경로` matches `최단 경로`. The shorter `트리` avoids crossing the space in `테스트 리포트`.
+- `koreanInitials` accepts only Korean leading consonants and optional whitespace for this extra match. Both `ㄱㄹㅍ` and `ᄀᄅᄑ` match `그래프`. Word boundaries remain in the initials representation.
+- Fuzzy fallback searches indexed terms with edit distance one. It accepts one word of 4–32 characters, either ASCII letters or Hangul syllables. It includes full-text fields and the words from substring fields. For example, `다익스티라` can match `다익스트라`. The same reader scope and filters apply.
+
+### Filters and sorting
+
+Use a single `{"field":"tags","op":"eq","value":"graph"}` test or nest tests under `and` and `or`. Each group requires at least one child. The entire expression allows eight levels including the root, 64 nodes including groups and 256 comparison values. Readers cannot override visibility through a filter.
+
+| Operator | Query value | Matches |
+| --- | --- | --- |
+| `eq` | One scalar | The same scalar or an array containing it. |
+| `in` | A nonempty array | At least one of the supplied values. |
+| `all` | A nonempty array | Every supplied value. |
+| `gt`, `gte`, `lt`, `lte` | A signed 64-bit integer | A single integer field satisfying the comparison. Arrays do not participate in range comparisons. |
+
+Scalars are booleans, signed 64-bit integers and strings up to 1,024 bytes. Equality preserves type and case, so `7`, `"7"` and `"Seven"` are distinct. Filter fields accept one scalar or an array of at most 256 scalars per document. Missing or null fields have no filter values.
+
+Sort fields accept single scalars. Use `field:asc` or `field:desc`. Ascending order places booleans before integers, then strings in lexicographic order. Missing and null values come last in either direction.
+
+## Multi-search
+
+```sh
+printf 'Authorization: Bearer %s\n' "$READER_KEY" |
+  curl -fsS -H @- "$URL/multi-search" \
+    -H 'Content-Type: application/json' \
+    -d '{"queries":[
+      {"index":"problems","q":"ㄱㄹㅍ"},
+      {"index":"problems","q":"최단경로","offset":1}
+    ]}'
+```
+
+Submit 1–10 searches. Each entry adds `index` to a regular search request. TextQ authorizes all indexes before running the searches sequentially. The response contains one result per query in input order. The second example skips its only match. If any query fails, the request returns an error without partial results. Separate searches can see different snapshots.
+
+```json
+{
+  "results": [
+    {
+      "hits": [
+        {
+          "id": "p1", "_version": 1, "number": 101, "title": "그래프 탐색",
+          "content": "그래프를 너비 우선 탐색으로 순회한다.",
+          "tags": ["graph", "bfs"], "difficulty": 2, "visible": true
+        }
+      ],
+      "total": 1, "offset": 0, "limit": 20, "fuzzy": false
+    },
+    {"hits": [], "total": 1, "offset": 1, "limit": 20, "fuzzy": false}
+  ]
+}
+```
+
+## Delete a document
+
+```sh
+printf 'Authorization: Bearer %s\n' "$TEXTQ_MASTER_KEY" |
+  curl -fsS -H @- -X DELETE "$URL/indexes/problems/documents/p1?version=2"
+```
+
+Encode the ID as a URL path segment. Supply a positive signed 64-bit integer in `version`. The example returns `{"applied":1,"ignored":0}`. Repeating it returns `{"applied":0,"ignored":1}`.
+
+A delete records a versioned tombstone even when the document has never arrived. Deleting `p1` at version 2 suppresses inserts at versions 1 and 2. A complete replacement at version 3 restores it. Earlier storage snapshots may still contain the original data.
+
+## Optimize an index
+
+```sh
+printf 'Authorization: Bearer %s\n' "$TEXTQ_MASTER_KEY" |
+  curl -fsS -H @- -X POST "$URL/indexes/problems/optimize"
+```
+
+Send an empty body. A successful call returns `{"status":"ok"}`. This operation compacts files and updates search indexes. Changes are searchable before optimization. Run it after bulk loads or when accumulated updates affect performance. Optimization preserves older table versions.
+
+## Errors and retries
+
+TextQ application errors use a JSON object such as `{"error":"index already exists"}`. Inspect the HTTP status first. The router or a proxy may send plain text for malformed URLs, invalid query parameters or unsupported methods. To inspect a failure with `curl`, replace `-fsS` with `-sS -i`.
+
+| Status | Likely cause | Next step |
+| --- | --- | --- |
+| 400 | Invalid JSON, media type, body size, schema, query or version. | Check the payload and limits above. |
+| 401 | Missing or unrecognized bearer key. | Check the header and configured key. |
+| 403 | The key lacks admin or index access. | Check every requested index and the key scope. |
+| 404 | Index or route missing. | Verify the route and index name. |
+| 409 | Existing index, incompatible primary key or duplicate legacy IDs. | Inspect the definition. For legacy conflicts, follow the [upgrade guidance](operations.md#upgrading-older-tables). |
+| 500 | Internal search or storage failure. | Check server logs. Verify the state before replaying writes. |
+| 501 | The storage backend failed the conditional creation check. | Use storage with atomic conditional object creation. |
+| 503 | Busy process, write contention, initial indexing or unavailable dictionary. | Honor `Retry-After: 1`. For persistent failures, check the dictionary or finish index initialization. |
+
+Each process admits up to 16 concurrent authenticated requests. Use bounded retries with backoff for transient errors. Keep versions unchanged when replaying batches or deletes. For repeated initialization errors, an administrator can retry the first batch or call `optimize`.
