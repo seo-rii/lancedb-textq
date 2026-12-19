@@ -1,0 +1,12 @@
+{
+  "name": "problems",
+  "primaryKey": "id",
+  "numberField": "number",
+  "searchableAttributes": [
+    {"field": "title", "type": "substring", "ignoreSpaces": true, "koreanInitials": true},
+    {"field": "content", "type": "fulltext", "tokenizer": "ko-dic"}
+  ],
+  "filterableAttributes": ["tags", "difficulty"],
+  "sortableAttributes": ["number", "difficulty"],
+  "access": {"publicField": "visible", "ownerField": "ownerId"}
+}

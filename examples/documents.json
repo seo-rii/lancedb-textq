@@ -1,0 +1,19 @@
+{
+  "documents": [
+    {
+      "id": "p1", "_version": 1, "number": 101, "title": "그래프 탐색",
+      "content": "그래프를 너비 우선 탐색으로 순회한다.",
+      "tags": ["graph", "bfs"], "difficulty": 2, "visible": true
+    },
+    {
+      "id": "p2", "_version": 1, "number": 102, "title": "최단 경로",
+      "content": "그래프에서 두 정점 사이의 최단 경로를 구한다.",
+      "tags": ["graph"], "difficulty": 3, "visible": true
+    },
+    {
+      "id": "p3", "_version": 1, "number": 103, "title": "그래프 탐색 초안",
+      "content": "작성 중인 문제입니다.",
+      "tags": ["graph"], "difficulty": 1, "visible": false, "ownerId": "author"
+    }
+  ]
+}
