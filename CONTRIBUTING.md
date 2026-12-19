@@ -54,6 +54,8 @@ This starts a development process with only an admin key. The native server list
 | Index and request types | [model.rs](src/model.rs), [OpenAPI](docs/openapi.yaml) |
 | Text normalization, Korean initials and dictionary checks | [text.rs](src/text.rs), [installer](scripts/install-ko-dic.sh) |
 | Query planning, visibility, ranking and pagination | [search.rs](src/search.rs), [filter.rs](src/filter.rs) |
+| Snapshot identity, in-memory caching and Redis | [cache.rs](src/cache.rs), [cache settings](docs/operations.md#search-result-cache) |
+| Key loading, storage mode and encrypted object I/O | [encryption.rs](src/encryption.rs), [objects.rs](src/encryption/objects.rs), [encryption settings](docs/operations.md#encryption-at-rest) |
 | Table schema, version checks, indexes and concurrent commits | [store.rs](src/store.rs), [create.rs](src/create.rs) |
 | Benchmarks and cloud usage | [benchmark.py](scripts/benchmark.py), [cloud_usage.py](scripts/cloud_usage.py) |
 
@@ -87,6 +89,28 @@ cargo test --locked --test http large_index_smoke -- --ignored --nocapture
 ```
 
 The benchmark scripts default to printing an execution plan. Read [the measurement guide](docs/benchmark.md) before using `--execute`. Nobody needs a cloud account to run the local tests.
+
+### Storage encryption tests
+
+The default [HTTP tests](tests/http.rs) check search and permissions after reopening an encrypted database with a new HTTP administrator key. They also check for plaintext markers on disk, reject missing or incorrect storage keys and prevent enabling encryption in place on existing plaintext data.
+
+For changes to multipart writes or range reads, run this optional local test. It writes 7.5 MiB of synthetic attachments, reopens the encrypted database and checks documents on both sides of a multipart boundary.
+
+```sh
+cargo test --locked --test http encrypted_large_batch_round_trips_across_multipart_boundaries -- --ignored
+```
+
+### Optional Redis tests
+
+Point `TEXTQ_TEST_REDIS_URL` at a disposable, writable standalone Redis or Valkey. The three opt-in tests write small encrypted pages with a 3- or 15-second expiration. The library test checks expiration using Redis `PTTL`. The `shared_redis` filter runs two HTTP tests covering cross-instance updates, promotion to memory and reuse of the dedicated cache key across HTTP administrator key rotation. The tests never scan or flush the database. The example assumes a local test server listening on loopback.
+
+```sh
+export TEXTQ_TEST_REDIS_URL=redis://127.0.0.1:6379/0
+cargo test --locked --lib redis_entries_expire_without_a_flush -- --ignored
+cargo test --locked --test http shared_redis -- --ignored
+```
+
+When changing ranking, normalization, visibility or the cached response format, update the cache key version in [cache.rs](src/cache.rs) so rolling upgrades cannot reuse incompatible results.
 
 ## Submitting a pull request
 

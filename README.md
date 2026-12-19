@@ -13,6 +13,8 @@ For example, a reader can find **그래프 탐색** (graph traversal) by typing 
 | Restrict results | Read-only keys select indexes. An optional access rule gives each reader public documents and documents they own. |
 | Replay a change stream | Each document has a monotonically increasing version. Retries and out-of-order events cannot undo newer updates or deletions. |
 | Run multiple replicas | Multiple processes can share a filesystem or write directly to compatible GCS or S3 storage with atomic conditional creation. |
+| Speed up repeated searches | Each process caches results in memory by default. Set [`TEXTQ_REDIS_URL`](docs/operations.md#search-result-cache) to share results across replicas through Redis or Valkey. Each search checks the current table version and reader permissions first. |
+| Encrypt stored data | Redis results are always encrypted. For documents, search indexes and other LanceDB object contents, [enable storage encryption](docs/operations.md#encryption-at-rest) on a new, empty storage location before loading data. |
 
 ## Quickstart
 

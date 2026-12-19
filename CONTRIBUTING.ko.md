@@ -54,6 +54,8 @@ cargo run --locked
 | 인덱스와 요청 타입 | [model.rs](src/model.rs), [OpenAPI](docs/openapi.yaml) |
 | 텍스트 정규화, 한국어 초성, 사전 검사 | [text.rs](src/text.rs), [설치 스크립트](scripts/install-ko-dic.sh) |
 | 질의 계획, 공개 범위, 결과 순서, 페이지 처리 | [search.rs](src/search.rs), [filter.rs](src/filter.rs) |
+| 스냅샷 식별, 메모리 캐시와 Redis | [cache.rs](src/cache.rs), [캐시 설정](docs/operations.ko.md#검색-결과-캐시) |
+| 키 불러오기, 저장 방식과 암호화한 객체 읽기·쓰기 | [encryption.rs](src/encryption.rs), [objects.rs](src/encryption/objects.rs), [암호화 설정](docs/operations.ko.md#저장-데이터-암호화) |
 | 테이블 스키마, 버전 검사, 색인, 동시 커밋 | [store.rs](src/store.rs), [create.rs](src/create.rs) |
 | 부하 측정과 클라우드 사용량 | [benchmark.py](scripts/benchmark.py), [cloud_usage.py](scripts/cloud_usage.py) |
 
@@ -87,6 +89,28 @@ cargo test --locked --test http large_index_smoke -- --ignored --nocapture
 ```
 
 벤치마크 스크립트의 기본 동작은 실행 계획 출력입니다. `--execute`를 사용하기 전에 [측정 가이드](docs/benchmark.ko.md)를 확인하세요. 로컬 테스트는 클라우드 계정 없이 실행할 수 있습니다.
+
+### 저장소 암호화 테스트
+
+기본 [HTTP 테스트](tests/http.rs)는 HTTP 관리자 키를 교체한 뒤 암호화된 데이터베이스를 다시 열어 검색 결과와 권한을 확인합니다. 디스크에 테스트용 문자열이 평문으로 남았는지도 검사합니다. 저장소 키가 없거나 틀리면 열기를 거부하는지, 기존 평문 저장소에서 암호화를 켜려는 요청을 거부하는지도 검증합니다.
+
+멀티파트 쓰기나 범위 읽기를 바꿨다면 아래 선택 테스트를 로컬에서 실행하세요. 합성 첨부 데이터 7.5 MiB를 기록한 뒤 암호화된 데이터베이스를 다시 열어 멀티파트 경계 앞뒤의 문서를 확인합니다.
+
+```sh
+cargo test --locked --test http encrypted_large_batch_round_trips_across_multipart_boundaries -- --ignored
+```
+
+### 선택적 Redis 테스트
+
+`TEXTQ_TEST_REDIS_URL`에 쓰기 가능한 테스트 전용 단일 Redis 또는 Valkey 주소를 설정하세요. 아래 선택 테스트 세 개는 암호화된 작은 응답을 3초 또는 15초 동안 저장합니다. 라이브러리 테스트는 Redis `PTTL` 명령으로 만료를 확인합니다. `shared_redis` 필터로 실행하는 HTTP 테스트 두 개는 서버 간 변경 반영, Redis 결과의 메모리 캐시 저장, HTTP 관리자 키 교체 후에도 전용 캐시 키로 기존 결과를 읽을 수 있는지를 검증합니다. 전체 키를 조회하거나 데이터베이스를 비우지 않습니다. 예제에서는 루프백 주소에서 실행 중인 로컬 테스트 서버를 사용합니다.
+
+```sh
+export TEXTQ_TEST_REDIS_URL=redis://127.0.0.1:6379/0
+cargo test --locked --lib redis_entries_expire_without_a_flush -- --ignored
+cargo test --locked --test http shared_redis -- --ignored
+```
+
+순위, 정규화, 공개 범위 또는 캐시 응답 형식을 변경할 때는 [cache.rs](src/cache.rs)의 캐시 키 버전을 올리세요. 순차 배포 중에 서로 호환되지 않는 검색 결과를 재사용하는 일을 방지합니다.
 
 ## 풀 리퀘스트 보내기
 

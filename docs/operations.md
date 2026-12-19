@@ -19,6 +19,12 @@ TextQ reads its configuration at startup. Apply changes by restarting the binary
 | `TEXTQ_MASTER_KEY` | Required | Single administrator key for all indexes and operations. |
 | `TEXTQ_SEARCH_KEYS` | `[]` | JSON array of read-only keys, allowed indexes and optional subjects. |
 | `TEXTQ_URI` | `./data` for the binary, `/data` in the image | Database directory or object store URI. Relative paths use the working directory. |
+| `TEXTQ_ENCRYPTION_KEY` or `TEXTQ_ENCRYPTION_KEY_FILE` | Unset | Enable encryption of LanceDB object contents with a key supplied directly or in a file. |
+| `TEXTQ_REDIS_ENCRYPTION_KEY` or `TEXTQ_REDIS_ENCRYPTION_KEY_FILE` | Unset | Override the key used to derive Redis cache keys. Can be set independently of storage encryption. |
+| `TEXTQ_CACHE_MEMORY_MIB` | `16` | Per-process result cache budget in MiB (0–4096). Set to `0` to disable the memory cache. |
+| `TEXTQ_REDIS_URL` | Unset | Optional shared Redis or Valkey endpoint. Use `rediss://` for TLS with certificate verification or `redis://` for plaintext. |
+| `TEXTQ_CACHE_TTL_SECONDS` | `60` | Entry lifetime in seconds (1–86400) from insertion into each cache. |
+| `TEXTQ_REDIS_TIMEOUT_MS` | `100` | Timeout in milliseconds per Redis operation (1–10000). |
 | `LANCE_LANGUAGE_MODEL_HOME` | `/opt/textq/models` in the image | Root containing `lindera/ko-dic/config.yml`. Set explicitly for native Korean full-text search. |
 | `PORT` | `8080` | HTTP port on all IPv4 interfaces inside the process's network namespace. |
 | `TEXTQ_PORT` | `8080` | Host port in the supplied Compose file only. |
@@ -42,6 +48,78 @@ The keys must be distinct and contain 16–512 visible ASCII characters without 
 A key's subject comes from server configuration. Anyone holding that key gets its full access. Keep administrator and user-specific keys in a trusted backend. If you omit `access` from an index definition, every reader authorized for that index can see all live documents. Every hit contains the entire submitted document. Omit sensitive fields during ingestion.
 
 For production, use your runtime's secret manager. Avoid logging environment values, expanded Compose configuration, authorization headers and document payloads. To rotate a reader, add its replacement alongside it on every instance, migrate the clients, then remove the original everywhere. The server accepts one administrator key at a time. Coordinate administrator rotation with all writers.
+
+### Encryption at rest
+
+**Start with a dedicated empty directory or object store prefix.** Without a storage key, TextQ stores LanceDB objects in plaintext. With a key, TextQ encrypts each object body in fixed-size chunks using randomized AES-256-GCM-SIV. This covers documents, search indexes and postings, transactions and manifests. Read encrypted files through TextQ. Ordinary LanceDB clients cannot open them directly. See [encryption boundaries](../SECURITY.md#encryption-boundaries) for visible metadata and other limits.
+
+Generate a separate 32-byte random key for each purpose with [`openssl rand -hex 32`](https://docs.openssl.org/3.5/man1/openssl-rand/) and send its output directly to your secret manager. Each key must contain exactly 64 hexadecimal characters. Prefer a mounted secret file, which may end with one LF or CRLF. TextQ rejects empty values, empty paths and setting both a key and its `_FILE` path. Unset unused variables. Keep secrets outside the repository and database. Changing an HTTP key leaves a configured storage key unchanged.
+
+**Docker Compose.** The supplied service forwards the encryption variables you set. A `_FILE` value names a path inside the container. Mount the files using [Compose secrets](https://docs.docker.com/compose/how-tos/use-secrets/). For example, save the following override as `compose.encryption.yaml` alongside `compose.yaml`. Adjust the host paths and ensure UID `10001` can read the secrets. Omit the Redis variable and both `textq_redis` references to use the storage key for cache key derivation.
+
+```yaml
+services:
+  textq:
+    environment:
+      TEXTQ_ENCRYPTION_KEY_FILE: /run/secrets/textq_storage
+      TEXTQ_REDIS_ENCRYPTION_KEY_FILE: /run/secrets/textq_redis
+    secrets: [textq_storage, textq_redis]
+secrets:
+  textq_storage:
+    file: /etc/textq/keys/storage.hex
+  textq_redis:
+    file: /etc/textq/keys/redis.hex
+```
+
+Set the [HTTP keys](#keys-and-document-visibility), leave the direct encryption key variables unset and choose a fresh project name for a new volume. Reuse that project name and both files for subsequent commands.
+
+```sh
+docker compose -p textq-encrypted -f compose.yaml -f compose.encryption.yaml config --quiet
+docker compose -p textq-encrypted -f compose.yaml -f compose.encryption.yaml up -d --build
+```
+
+**Startup and recovery.** Supply the same storage key to every replica. TextQ reads the root marker `.textq-storage-v1` at startup. The first encrypted startup creates it on an empty URI. Plaintext stores record their mode on the first write, so an existing unmarked plaintext database can still be opened read-only. An encrypted store with a missing or incorrect key fails to open. Keep older writers away from encrypted storage.
+
+Back up the entire directory or prefix, including the marker. For encrypted storage, it holds the wrapped per-database key. Restore it together with the original relative paths of all objects. Keep the corresponding storage key separately for each retained backup. TextQ cannot recover a lost key.
+
+**Space and reads.** Each 64 KiB encrypted frame holds up to 65,508 bytes of content and 28 bytes for its tag and nonce. The last frame can be shorter. Range requests fetch the frames they need, so a small read can transfer more bytes than it would on plaintext storage. Measure latency and transfer volume on representative queries.
+
+**Migration and storage key rotation.** TextQ has no automatic migration or in-place key rotation. To change encryption settings, start another TextQ deployment at a new empty URI with the desired key. [Rebuild from the original source](#recovery-and-rebuilding), preserving versions, deletions, access rules and reader scopes. Catch up with writes, compare public and private results, verify deleted records stay hidden and test a restart before switching clients. Existing objects, historical versions and backups retain their original protection.
+
+**Rust applications.** Use `EncryptionConfig::from_env()?` or `EncryptionConfig::new(storage, redis)?` with two `Option<&str>` hex values. Pass the result to `app_with_encryption(uri, master_key, keys, cache, encryption).await?`. The `app` and `app_with_cache` constructors default to plaintext storage.
+
+### Search result cache
+
+TextQ checks permissions, validates the query and opens the current table snapshot before consulting the cache. This still requires a version lookup on GCS. Cache keys distinguish the database, index, snapshot, reader scope, normalized query, filters, sort order, page and fuzzy setting. A change to an index, such as making a document private, advances its table version. Subsequent searches skip all results from the previous version. Old entries expire without a flush.
+
+Each search, including each item in `/multi-search`, checks local memory (L1), then Redis (L2) if configured. A Redis hit fills L1. On a miss or Redis timeout, TextQ searches LanceDB. Successful results up to 256 KiB of JSON are eligible for caching. To disable both caches, set `TEXTQ_CACHE_MEMORY_MIB=0` and leave `TEXTQ_REDIS_URL` unset.
+
+With L1 enabled, simultaneous searches for the same page on one server share a single lookup. The memory budget estimates serialized page sizes plus entry overhead. Allow additional memory for the search engine and in-flight responses. On a Redis error or timeout, TextQ skips Redis for one second before trying again. For `rediss://`, it starts a TLS connection in the background at startup with a two-second deadline. Requests still use `TEXTQ_REDIS_TIMEOUT_MS` while it connects.
+
+Redis values are always encrypted. TextQ derives separate keys for hashing cache identifiers and for authenticated encryption of values. It uses the first configured secret in this order.
+
+1. `TEXTQ_REDIS_ENCRYPTION_KEY` or its file.
+2. `TEXTQ_ENCRYPTION_KEY` or its file.
+3. `TEXTQ_MASTER_KEY`.
+
+Use the same database URI, Redis endpoint and effective cache secret across replicas. Changing that secret starts a fresh cache namespace. Old entries remain until eviction or expiry. To rotate just the cache secret, change the Redis override on all replicas and restart them. Protect the connection and inject any URL containing credentials through a secret manager.
+
+#### Connecting Redis or Valkey
+
+1. Choose a standalone, writable Redis or Valkey endpoint. TextQ does not support cluster mode. For an existing [Memorystore for Valkey instance](https://docs.cloud.google.com/memorystore/docs/valkey/connect-instance) with cluster mode disabled, verify that TextQ can reach the **primary endpoint** over the private network. Check free memory and the eviction policy before sharing an instance.
+2. Set `TEXTQ_REDIS_URL` on one test process, for example `rediss://cache.example.org:6379/0` for a TLS endpoint. Match the scheme and port to the service. Compose passes the cache settings to TextQ and leaves Redis provisioning to you.
+3. Temporarily set `TEXTQ_CACHE_MEMORY_MIB=0` on that process and restart it. Use the administrator key to run the same small search twice within the TTL. A fresh query on an unchanged index should return `x-textq-cache: miss` followed by `x-textq-cache: redis`. Restore the memory budget and restart to enable `memory` hits. Monitor latency and evictions before expanding traffic.
+
+Only administrator searches return `x-textq-cache`. The header reports `memory`, `redis`, `miss` or `bypass` per query, separated by commas in request order. To revert to local caching, unset `TEXTQ_REDIS_URL` and restart. Leave shared Redis data intact.
+
+For example, after the [quickstart](../README.md), set the endpoint to a hostname reachable **from the TextQ container**. Use an existing trusted TLS endpoint in place of the placeholder below.
+
+```sh
+export TEXTQ_REDIS_URL=rediss://cache.example.org:6379/0
+export TEXTQ_CACHE_MEMORY_MIB=16
+export TEXTQ_CACHE_TTL_SECONDS=60
+docker compose up -d --build textq
+```
 
 ## Running on one host
 
@@ -109,7 +187,7 @@ export AWS_ENDPOINT=https://s3.example.org
 export AWS_REGION=us-east-1
 ```
 
-The supplied Compose service passes only the two TextQ key settings from the host into the container. To use a different URI with Compose, include an override such as `compose.storage.yaml` alongside `compose.yaml` and explicitly supply any provider-specific settings and runtime credentials as well.
+The supplied Compose service passes the TextQ authentication, encryption and cache settings from the host into the container. To use a different URI with Compose, include an override such as `compose.storage.yaml` alongside `compose.yaml` and explicitly supply any provider-specific settings and runtime credentials as well.
 
 ```yaml
 services:

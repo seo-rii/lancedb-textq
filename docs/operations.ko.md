@@ -19,6 +19,12 @@ TextQ는 시작할 때 환경 설정을 읽습니다. 설정을 바꾸면 새 �
 | `TEXTQ_MASTER_KEY` | 필수 | 모든 인덱스에서 모든 작업을 할 수 있는 관리자 키 한 개 |
 | `TEXTQ_SEARCH_KEYS` | `[]` | 읽기 전용 키, 허용한 인덱스 목록과 선택 항목인 사용자 ID를 담은 JSON 배열 |
 | `TEXTQ_URI` | 바이너리 `./data`, 이미지 `/data` | 데이터베이스 디렉터리 또는 객체 저장소 URI. 상대 경로는 작업 디렉터리를 기준으로 해석합니다. |
+| `TEXTQ_ENCRYPTION_KEY` 또는 `TEXTQ_ENCRYPTION_KEY_FILE` | 미설정 | 키를 직접 지정하거나 파일로 전달해 LanceDB 객체 내용의 암호화를 켭니다. |
+| `TEXTQ_REDIS_ENCRYPTION_KEY` 또는 `TEXTQ_REDIS_ENCRYPTION_KEY_FILE` | 미설정 | Redis 캐시에 사용할 키를 파생하는 전용 키입니다. 저장소 암호화와 별도로 설정할 수 있습니다. |
+| `TEXTQ_CACHE_MEMORY_MIB` | `16` | 프로세스별 검색 결과 캐시에 할당할 메모리(0~4096 MiB)입니다. `0`으로 설정하면 메모리 캐시를 끕니다. |
+| `TEXTQ_REDIS_URL` | 미설정 | 선택 사항인 Redis 또는 Valkey 공유 캐시의 주소입니다. 인증서를 검증하는 TLS 연결에는 `rediss://`, 평문 연결에는 `redis://`를 사용합니다. |
+| `TEXTQ_CACHE_TTL_SECONDS` | `60` | 각 캐시에 결과를 저장한 시점부터 만료까지 걸리는 시간(1~86400초)입니다. |
+| `TEXTQ_REDIS_TIMEOUT_MS` | `100` | Redis 작업 한 번당 시간 제한(1~10000밀리초)입니다. |
 | `LANCE_LANGUAGE_MODEL_HOME` | 이미지 `/opt/textq/models` | `lindera/ko-dic/config.yml`을 담은 루트 디렉터리. 바이너리에서 한국어 형태소 검색을 쓸 때 직접 설정합니다. |
 | `PORT` | `8080` | 프로세스가 속한 네트워크의 모든 IPv4 인터페이스에서 수신하는 HTTP 포트 |
 | `TEXTQ_PORT` | `8080` | 제공된 Compose 파일에서만 사용하는 호스트 포트 |
@@ -42,6 +48,78 @@ export TEXTQ_SEARCH_KEYS="$(printf \
 키의 `subject`는 서버 설정에서 결정됩니다. 키를 가진 사람은 누구나 해당 키의 모든 권한을 쓸 수 있습니다. 관리자 키와 사용자별 키는 신뢰하는 백엔드에서 관리하세요. 인덱스 정의에 `access`를 생략하면 해당 인덱스에 접근할 수 있는 모든 검색 키로 삭제되지 않은 문서 전체를 조회할 수 있습니다. 검색 결과에 원문 필드가 모두 포함되므로 민감한 필드는 적재 전에 제외하세요.
 
 운영 환경에서는 실행 환경이 제공하는 비밀 관리 도구를 사용하세요. 환경 변수 값, 변수가 치환된 Compose 설정, 인증 헤더와 문서 원문은 로그에 남기지 마세요. 검색 키를 교체할 때는 모든 서버에 새 키를 추가하고 클라이언트를 전환한 뒤 기존 키를 일괄 제거합니다. 관리자 키는 동시에 하나만 허용하므로 쓰기 요청을 보내는 모든 클라이언트와 교체 시점을 맞추세요.
+
+### 저장 데이터 암호화
+
+**새 전용 디렉터리나 객체 저장소의 빈 경로에서 시작하세요.** 저장소 키를 지정하지 않으면 TextQ는 LanceDB 객체를 평문으로 기록합니다. 키를 지정하면 객체 본문을 일정한 크기의 블록으로 나누고 블록마다 무작위 논스를 사용해 AES-256-GCM-SIV로 암호화합니다. 문서, 검색 인덱스, 역색인 목록, 트랜잭션, 매니페스트가 포함됩니다. 일반 LanceDB 클라이언트는 암호화한 파일을 직접 열 수 없으므로 TextQ를 통해 읽으세요. 노출되는 메타데이터와 보호 한계는 [암호화가 보호하는 범위](../SECURITY.ko.md#암호화가-보호하는-범위)를 참고하세요.
+
+[`openssl rand -hex 32`](https://docs.openssl.org/3.5/man1/openssl-rand/)로 용도별로 서로 다른 32바이트 무작위 키를 생성해 출력을 비밀 관리 도구로 바로 전달하세요. 키는 정확히 64자리 16진수여야 합니다. 파일을 마운트해 전달하는 방식을 권장합니다. 파일 끝에는 LF나 CRLF가 한 번 올 수 있습니다. 키 값이나 파일 경로가 비어 있거나 같은 키에 값과 `_FILE` 경로를 모두 지정하면 시작에 실패합니다. 쓰지 않는 변수는 설정을 해제하세요. 키는 코드 저장소와 데이터베이스 밖에 보관하세요. HTTP 키를 바꿔도 설정한 저장소 키는 유지됩니다.
+
+**Docker Compose**에서는 설정한 암호화 환경 변수를 컨테이너에 전달합니다. `_FILE` 값은 컨테이너 내부 경로이므로 [Compose 시크릿](https://docs.docker.com/compose/how-tos/use-secrets/)으로 파일을 마운트하세요. 아래 예시를 `compose.yaml` 옆에 `compose.encryption.yaml`로 저장합니다. 호스트 경로를 실제 위치로 바꾸고 UID `10001`에 읽기 권한이 있는지 확인하세요. 저장소 키에서 캐시 키를 파생하려면 Redis 전용 키 변수와 `textq_redis`가 들어간 두 설정을 제외합니다.
+
+```yaml
+services:
+  textq:
+    environment:
+      TEXTQ_ENCRYPTION_KEY_FILE: /run/secrets/textq_storage
+      TEXTQ_REDIS_ENCRYPTION_KEY_FILE: /run/secrets/textq_redis
+    secrets: [textq_storage, textq_redis]
+secrets:
+  textq_storage:
+    file: /etc/textq/keys/storage.hex
+  textq_redis:
+    file: /etc/textq/keys/redis.hex
+```
+
+[HTTP 키](#키와-문서-공개-범위)를 설정하고 암호화 키 값을 직접 받는 환경 변수는 설정하지 마세요. 새 볼륨에서 시작하도록 새 프로젝트 이름을 선택합니다. 이후에도 같은 프로젝트 이름과 두 설정 파일을 사용하세요.
+
+```sh
+docker compose -p textq-encrypted -f compose.yaml -f compose.encryption.yaml config --quiet
+docker compose -p textq-encrypted -f compose.yaml -f compose.encryption.yaml up -d --build
+```
+
+**시작과 복구** — 모든 서버에서 같은 저장소 키를 사용하세요. TextQ는 시작할 때 루트의 `.textq-storage-v1`을 확인합니다. 암호화를 켜고 빈 경로에서 처음 시작하면 이 파일을 만듭니다. 평문 저장소는 처음 쓸 때 저장 방식을 기록하므로, 이 파일이 없는 기존 평문 저장소도 읽기 전용으로 열 수 있습니다. 저장소 키가 없거나 틀리면 암호화한 저장소를 열 수 없습니다. 이전 버전의 서버가 암호화한 저장소에 쓰지 않도록 하세요.
+
+이 파일을 포함해 디렉터리나 경로 전체를 백업하세요. 암호화한 저장소에서는 이 파일에 데이터베이스별 키가 암호화되어 있습니다. 복원할 때는 이 파일과 함께 각 객체의 원래 상대 경로도 유지하세요. 백업마다 해당 저장소 키를 별도로 안전하게 보관하세요. 잃어버린 키는 TextQ에서 복구할 수 없습니다.
+
+**저장 공간과 읽기** — 64KiB 크기의 각 암호화 블록에는 최대 65,508바이트의 내용과 인증 태그·논스 28바이트가 들어갑니다. 마지막 블록은 더 짧을 수 있습니다. 파일 일부만 읽을 때도 해당 구간의 블록 전체를 가져오므로 작은 범위를 읽으면 평문 저장소보다 전송량이 늘 수 있습니다. 실제 검색 패턴으로 지연 시간과 전송량을 측정하세요.
+
+**데이터 이전과 저장소 키 교체** — TextQ는 데이터를 자동으로 이전하거나 기존 위치에서 키를 교체하지 않습니다. 암호화 설정을 바꾸려면 새로운 빈 URI와 원하는 키로 별도 서버를 시작하세요. 문서 버전, 삭제 이력, 접근 규칙과 읽기 권한을 유지하며 [원본 데이터로 인덱스를 재구축](#복구와-인덱스-재구축)합니다. 최신 쓰기까지 반영하고 공개 문서와 비공개 문서의 검색 결과를 비교하세요. 삭제된 문서가 계속 숨겨지는지, 재시작 후에 정상적으로 읽히는지 확인한 뒤 클라이언트를 전환하세요. 기존 객체와 과거 버전, 백업의 암호화 상태는 바뀌지 않습니다.
+
+**Rust 애플리케이션**에서는 `EncryptionConfig::from_env()?`를 호출하거나 `EncryptionConfig::new(storage, redis)?`에 `Option<&str>` 형식의 16진수 키 두 개를 전달합니다. 반환값을 `app_with_encryption(uri, master_key, keys, cache, encryption).await?`의 마지막 인수로 사용하세요. 기존 `app`과 `app_with_cache`는 기본적으로 평문 저장소를 사용합니다.
+
+### 검색 결과 캐시
+
+TextQ는 캐시를 조회하기 전에 권한과 검색 조건을 확인하고 최신 테이블 스냅샷을 엽니다. 따라서 GCS에서 버전을 조회하는 작업은 남습니다. 데이터베이스, 인덱스, 스냅샷, 읽기 권한, 정규화한 검색어, 필터, 정렬, 페이지, 오타 보정 설정에 따라 캐시 키를 구분합니다. 문서를 비공개로 바꾸는 등 인덱스에 변경이 생기면 테이블 버전이 올라갑니다. 이후 검색에서는 해당 인덱스의 이전 버전에서 얻은 결과를 모두 건너뜁니다. 이전 캐시 항목은 자동으로 만료됩니다.
+
+`/multi-search`의 개별 질의를 포함해 검색마다 로컬 메모리(L1)를 먼저 확인합니다. 결과가 없으면 설정에 따라 Redis(L2)를 조회합니다. Redis에서 찾은 결과도 L1에 저장합니다. 캐시에 결과가 없거나 Redis 응답 시간이 제한을 넘기면 LanceDB를 검색합니다. 검색에 성공한 결과 중 JSON 크기가 256 KiB 이하인 것만 캐시합니다. 두 캐시를 모두 끄려면 `TEXTQ_CACHE_MEMORY_MIB=0`으로 설정하고 `TEXTQ_REDIS_URL`은 지정하지 마세요.
+
+L1을 켜면 한 서버에서 같은 페이지를 동시에 요청해도 한 번만 조회합니다. 메모리 예산은 직렬화된 페이지 크기와 항목별 부가 비용을 기준으로 계산합니다. 검색 엔진과 처리 중인 요청에 필요한 메모리는 별도로 확보하세요. Redis 오류나 시간 초과가 발생하면 1초 동안 Redis 조회를 건너뜁니다. `rediss://`를 사용하는 경우 서버가 시작되면 백그라운드에서 최대 2초 동안 TLS 연결을 준비합니다. 이때도 검색 요청에는 `TEXTQ_REDIS_TIMEOUT_MS`로 설정한 시간 제한이 적용됩니다.
+
+Redis에 저장하는 값은 항상 암호화합니다. TextQ는 캐시 식별자를 해시하는 키와 저장할 값을 암호화하고 무결성을 검증하는 키를 따로 파생합니다. 아래 순서에서 처음 설정된 키를 사용합니다.
+
+1. `TEXTQ_REDIS_ENCRYPTION_KEY` 또는 해당 키 파일
+2. `TEXTQ_ENCRYPTION_KEY` 또는 해당 키 파일
+3. `TEXTQ_MASTER_KEY`
+
+여러 서버에서 결과를 공유하려면 데이터베이스 URI, Redis 주소와 실제로 선택되는 키가 같아야 합니다. 선택된 키가 바뀌면 새 캐시 네임스페이스를 사용합니다. 기존 항목은 제거되거나 만료될 때까지 남습니다. 캐시 키만 교체하려면 모든 서버에서 Redis 전용 키를 바꾸고 재시작하세요. 연결을 보호하고 인증 정보가 포함된 URL은 비밀 관리 도구로 주입하세요.
+
+#### Redis 또는 Valkey 연결하기
+
+1. 쓰기가 가능한 단일 Redis 또는 Valkey 엔드포인트를 선택합니다. TextQ는 클러스터 모드를 지원하지 않습니다. 클러스터 모드가 꺼진 기존 [Memorystore for Valkey 인스턴스](https://docs.cloud.google.com/memorystore/docs/valkey/connect-instance)를 쓴다면 TextQ에서 사설망을 통해 **기본 엔드포인트(primary)**에 접근할 수 있는지 확인하세요. 다른 서비스와 공유하기 전에 여유 메모리와 키 제거 정책도 점검합니다.
+2. 테스트 프로세스 한 대에 `TEXTQ_REDIS_URL`을 설정합니다. 예를 들어 TLS를 지원하는 서버라면 `rediss://cache.example.org:6379/0`처럼 실제 연결 방식과 포트에 맞게 지정합니다. Compose는 캐시 설정을 TextQ에 전달하며 Redis 서버는 별도로 준비해야 합니다.
+3. 테스트 프로세스에 일시적으로 `TEXTQ_CACHE_MEMORY_MIB=0`을 설정하고 재시작합니다. 관리자 키로 작은 결과를 반환하는 같은 검색을 만료 시간 안에 반복하세요. 인덱스가 바뀌지 않았다면 새 질의에 `x-textq-cache: miss`가, 다음 요청에는 `x-textq-cache: redis`가 반환됩니다. 메모리 할당량을 복원하고 재시작하면 `memory` 적중도 확인할 수 있습니다. 트래픽을 늘리기 전에 지연 시간과 키 제거 건수를 살펴보세요.
+
+`x-textq-cache` 헤더는 관리자 검색에만 반환됩니다. 질의별로 `memory`, `redis`, `miss`, `bypass` 중 하나를 요청 순서대로 쉼표로 구분해 표시합니다. 로컬 캐시만 사용하려면 `TEXTQ_REDIS_URL`을 제거하고 재시작합니다. 공유 Redis의 데이터는 그대로 두세요.
+
+예를 들어 [빠른 시작](../README.ko.md)을 마친 후 **TextQ 컨테이너에서 접근할 수 있는 주소**를 설정하세요. 아래 예시의 호스트는 사용 중인 신뢰할 수 있는 TLS 엔드포인트로 교체합니다.
+
+```sh
+export TEXTQ_REDIS_URL=rediss://cache.example.org:6379/0
+export TEXTQ_CACHE_MEMORY_MIB=16
+export TEXTQ_CACHE_TTL_SECONDS=60
+docker compose up -d --build textq
+```
 
 ## 단일 호스트에서 실행하기
 
@@ -109,7 +187,7 @@ export AWS_ENDPOINT=https://s3.example.org
 export AWS_REGION=us-east-1
 ```
 
-제공된 Compose 서비스가 호스트에서 컨테이너로 전달하는 값은 두 가지 TextQ 키 설정뿐입니다. 다른 URI를 사용하려면 `compose.yaml`과 함께 아래와 같은 `compose.storage.yaml`을 적용하고, 공급자별 설정과 런타임 자격 증명도 명시적으로 전달하세요.
+제공된 Compose 서비스는 호스트의 TextQ 인증, 암호화와 캐시 설정을 컨테이너로 전달합니다. 다른 URI를 사용하려면 `compose.yaml`과 함께 아래와 같은 `compose.storage.yaml`을 적용하고, 공급자별 설정과 런타임 자격 증명도 명시적으로 전달하세요.
 
 ```yaml
 services:
