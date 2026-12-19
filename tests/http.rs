@@ -1,14 +1,19 @@
+use std::{fs, path::PathBuf};
+
 use axum::{
     Router,
     body::{Body, to_bytes},
     http::{HeaderMap, Request},
 };
-use lancedb_textq::{CacheConfig, SearchKey, app, app_with_cache};
+use lancedb_textq::{
+    CacheConfig, EncryptionConfig, SearchKey, app, app_with_cache, app_with_encryption,
+};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
 
 const ADMIN: &str = "test-admin-key-for-textq-http-fixture";
+const ROTATED_ADMIN: &str = "test-rotated-admin-key-for-textq-http-fixture";
 const PUBLIC: &str = "test-public-key-for-textq-http-fixture";
 const ALICE: &str = "test-alice-key-for-textq-http-fixture";
 const BOB: &str = "test-bob-key-for-textq-http-fixture";
@@ -62,7 +67,7 @@ async fn request_with_headers(
         "{method} {path} {body}: {}",
         String::from_utf8_lossy(&bytes)
     );
-    if key != ADMIN || status != 200 {
+    if !matches!(key, ADMIN | ROTATED_ADMIN) || status != 200 {
         assert!(!parts.headers.contains_key("x-textq-cache"));
     }
     (
@@ -752,4 +757,270 @@ async fn shared_redis_promotes_hits_and_observes_cross_instance_updates() {
     let deleted = admin_search(&reader, SEARCH, q.clone(), "miss").await;
     assert_hits(&deleted, 0, &[]);
     assert_eq!(admin_search(&writer, SEARCH, q, "redis").await, deleted);
+}
+
+fn fixture_key() -> String {
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
+async fn encrypted_app(dir: &TempDir, master: &str, storage_key: &str) -> anyhow::Result<Router> {
+    app_with_encryption(
+        dir.path().to_str().unwrap(),
+        master,
+        keys(),
+        CacheConfig::default(),
+        EncryptionConfig::new(Some(storage_key), None)?,
+    )
+    .await
+}
+
+fn storage_files(dir: &TempDir) -> Vec<PathBuf> {
+    let mut pending = vec![dir.path().to_owned()];
+    let mut files = Vec::new();
+    while let Some(parent) = pending.pop() {
+        for entry in fs::read_dir(parent).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                pending.push(entry.path());
+            } else {
+                files.push(entry.path());
+            }
+        }
+    }
+    files
+}
+
+#[tokio::test]
+async fn encrypted_store_preserves_search_and_permissions_across_master_rotation() {
+    const FIELD: &str = "schemaonlyprivatemarker";
+    const TERM: &str = "confidentialbodymarker";
+    const TITLE: &str = "privatetitlemarker";
+    const ID: &str = "privateidentifiermarker";
+    let dir = TempDir::new().unwrap();
+    let key = fixture_key();
+    let writer = encrypted_app(&dir, ADMIN, &key).await.unwrap();
+    let mut schema = config();
+    // This name only occurs in the schema, never in a document.
+    schema["filterableAttributes"] = json!([FIELD]);
+    request(&writer, "POST", "/indexes", ADMIN, schema.clone(), 201).await;
+    let mut private = doc(ID, 1, TITLE, TERM);
+    private["ownerId"] = json!("alice");
+    private["visible"] = json!(false);
+    let removed = doc("removed", 2, "deletedtitlemarker", TERM);
+    let batch = json!({"documents": [private, removed]});
+    assert_eq!(post(&writer, DOCUMENTS, ADMIN, batch).await["applied"], 2);
+    let q = json!({"q": TERM, "fuzzy": false});
+    assert_hits(
+        &post(&writer, SEARCH, PUBLIC, q.clone()).await,
+        1,
+        &["removed"],
+    );
+    private["_version"] = json!(2);
+    private["number"] = json!(3);
+    post(&writer, DOCUMENTS, ADMIN, json!({"documents": [private]})).await;
+    request(
+        &writer,
+        "DELETE",
+        "/indexes/problems/documents/removed?version=2",
+        ADMIN,
+        Value::Null,
+        200,
+    )
+    .await;
+    post(&writer, OPTIMIZE, ADMIN, json!({})).await;
+    drop(writer);
+
+    let files = storage_files(&dir);
+    for folder in ["data", "_versions", "_indices"] {
+        assert!(
+            files.iter().any(|p| p.iter().any(|part| part == folder)),
+            "no files under {folder}"
+        );
+    }
+    for path in files {
+        let bytes = fs::read(&path).unwrap();
+        for marker in [
+            ID,
+            TITLE,
+            TERM,
+            FIELD,
+            "deletedtitlemarker",
+            "textq.config.v1",
+            &key,
+        ] {
+            assert!(
+                !bytes.windows(marker.len()).any(|w| w == marker.as_bytes()),
+                "plaintext marker in {}",
+                path.display()
+            );
+        }
+    }
+
+    let reader = encrypted_app(&dir, ROTATED_ADMIN, &key).await.unwrap();
+    request(&reader, "POST", SEARCH, ADMIN, q.clone(), 401).await;
+    let settings = request(
+        &reader,
+        "GET",
+        "/indexes/problems",
+        ROTATED_ADMIN,
+        Value::Null,
+        200,
+    )
+    .await;
+    assert_eq!(settings, schema);
+    for principal in [PUBLIC, BOB] {
+        assert_hits(&post(&reader, SEARCH, principal, q.clone()).await, 0, &[]);
+    }
+    let result = post(&reader, SEARCH, ALICE, q).await;
+    assert_hits(&result, 1, &[ID]);
+    assert_eq!(result["hits"][0], private);
+    let stale = post(
+        &reader,
+        DOCUMENTS,
+        ROTATED_ADMIN,
+        json!({"documents": [removed]}),
+    )
+    .await;
+    assert_eq!(stale["ignored"], 1);
+    assert_hits(
+        &post(&reader, SEARCH, ROTATED_ADMIN, json!({})).await,
+        1,
+        &[ID],
+    );
+}
+
+#[tokio::test]
+async fn encrypted_store_refuses_missing_or_wrong_keys_at_startup() {
+    let dir = TempDir::new().unwrap();
+    let key = fixture_key();
+    let writer = encrypted_app(&dir, ADMIN, &key).await.unwrap();
+    request(&writer, "POST", "/indexes", ADMIN, config(), 201).await;
+    drop(writer);
+
+    assert!(
+        app(dir.path().to_str().unwrap(), ADMIN, keys())
+            .await
+            .is_err()
+    );
+    assert!(encrypted_app(&dir, ADMIN, &fixture_key()).await.is_err());
+    let reader = encrypted_app(&dir, ADMIN, &key).await.unwrap();
+    assert_hits(&post(&reader, SEARCH, ADMIN, json!({})).await, 0, &[]);
+}
+
+#[tokio::test]
+async fn encryption_cannot_be_enabled_in_place_on_plaintext_data() {
+    let dir = TempDir::new().unwrap();
+    let plain = setup(&dir).await;
+    let row = doc("plain", 1, "archive", "retained");
+    post(&plain, DOCUMENTS, ADMIN, json!({"documents": [row]})).await;
+    drop(plain);
+
+    assert!(encrypted_app(&dir, ADMIN, &fixture_key()).await.is_err());
+    let reopened = open(&dir).await;
+    let results = post(&reopened, SEARCH, ADMIN, json!({"q": "retained"})).await;
+    assert_eq!(results["hits"], json!([row]));
+}
+
+#[tokio::test]
+#[ignore = "writes a 7.5 MiB batch and checks reads across encrypted object boundaries"]
+async fn encrypted_large_batch_round_trips_across_multipart_boundaries() {
+    let dir = TempDir::new().unwrap();
+    let key = fixture_key();
+    let writer = encrypted_app(&dir, ADMIN, &key).await.unwrap();
+    request(&writer, "POST", "/indexes", ADMIN, config(), 201).await;
+    // Make the unindexed payload hard to compress, keeping each search page below 1 MiB.
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-";
+    let mut stream = blake3::Hasher::new().finalize_xof();
+    let rows: Vec<_> = (0..10)
+        .map(|i| {
+            let mut data = vec![0; 768 * 1024];
+            stream.fill(&mut data);
+            for b in &mut data {
+                *b = alphabet[usize::from(*b & 63)];
+            }
+            let mut row = doc(&i.to_string(), i, "archive", "test");
+            row["attachment"] = Value::String(String::from_utf8(data).unwrap());
+            row
+        })
+        .collect();
+    let stats = post(&writer, DOCUMENTS, ADMIN, json!({"documents": rows})).await;
+    assert_eq!(stats["applied"], rows.len());
+    drop(writer);
+    assert!(
+        storage_files(&dir)
+            .iter()
+            .any(|path| fs::metadata(path).unwrap().len() > 5 * 1024 * 1024)
+    );
+    let reader = encrypted_app(&dir, ADMIN, &key).await.unwrap();
+    for offset in [0, 6, 9] {
+        let page = post(
+            &reader,
+            SEARCH,
+            ADMIN,
+            json!({"limit": 1, "offset": offset}),
+        )
+        .await;
+        assert_eq!(page["total"], rows.len());
+        assert!(
+            page["hits"][0] == rows[offset],
+            "wrong document at {offset}"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires TEXTQ_TEST_REDIS_URL for an explicitly selected writable Redis or Valkey"]
+async fn shared_redis_dedicated_key_is_independent_of_http_master_rotation() {
+    let dir = TempDir::new().unwrap();
+    let url = std::env::var("TEXTQ_TEST_REDIS_URL").expect("set TEXTQ_TEST_REDIS_URL");
+    let storage_key = fixture_key();
+    let redis_key = fixture_key();
+    let other_key = fixture_key();
+    let writer = encrypted_app(&dir, ADMIN, &storage_key).await.unwrap();
+    request(&writer, "POST", "/indexes", ADMIN, config(), 201).await;
+    let mut row = doc("private", 1, "archive", "retained");
+    row["visible"] = json!(false);
+    post(&writer, DOCUMENTS, ADMIN, json!({"documents": [row]})).await;
+    drop(writer);
+    for (master, key, status) in [
+        (ADMIN, None, "miss"),
+        (ROTATED_ADMIN, None, "redis"),
+        (ADMIN, Some(redis_key.as_str()), "miss"),
+        (ROTATED_ADMIN, Some(redis_key.as_str()), "redis"),
+        (ROTATED_ADMIN, Some(other_key.as_str()), "miss"),
+        (ADMIN, Some(other_key.as_str()), "redis"),
+        (ADMIN, Some(redis_key.as_str()), "redis"),
+    ] {
+        let cache = CacheConfig {
+            memory_mib: 0,
+            redis_url: Some(url.clone()),
+            ttl_seconds: 15,
+            redis_timeout_ms: 2000,
+        };
+        let encryption = EncryptionConfig::new(Some(&storage_key), key).unwrap();
+        let reader = app_with_encryption(
+            dir.path().to_str().unwrap(),
+            master,
+            keys(),
+            cache,
+            encryption,
+        )
+        .await
+        .unwrap();
+        let (headers, result) = request_with_headers(
+            &reader,
+            "POST",
+            SEARCH,
+            master,
+            json!({"q": "retained"}),
+            200,
+        )
+        .await;
+        assert_eq!(headers["x-textq-cache"], status);
+        assert_eq!(result["hits"], json!([row]));
+    }
 }

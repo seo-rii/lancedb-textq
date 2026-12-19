@@ -1,7 +1,7 @@
 use std::{env, net::Ipv4Addr};
 
 use anyhow::Context;
-use lancedb_textq::{CacheConfig, app_with_cache};
+use lancedb_textq::{CacheConfig, EncryptionConfig, app_with_encryption};
 use tokio::{net::TcpListener, signal};
 use tracing_subscriber::EnvFilter;
 
@@ -21,7 +21,14 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|_| "8080".into())
         .parse()
         .context("invalid PORT")?;
-    let api = app_with_cache(&uri, &master, keys, CacheConfig::from_env()?).await?;
+    let api = app_with_encryption(
+        &uri,
+        &master,
+        keys,
+        CacheConfig::from_env()?,
+        EncryptionConfig::from_env()?,
+    )
+    .await?;
     let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).await?;
     tracing::info!(address = %listener.local_addr()?, "TextQ listening");
     axum::serve(listener, api)

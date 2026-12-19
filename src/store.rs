@@ -10,7 +10,6 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use futures::TryStreamExt;
 use lance_core::datatypes::LANCE_UNENFORCED_PRIMARY_KEY_POSITION;
-use lance_io::object_store::ObjectStore;
 use lancedb::{
     Connection, Table,
     index::{Index, IndexConfig, IndexType, scalar::FtsIndexBuilder},
@@ -19,9 +18,9 @@ use lancedb::{
 };
 use serde_json::Value;
 use tokio::sync::{Mutex, OnceCell, RwLock};
-use uuid::Uuid;
 
 use crate::{
+    encryption::{EncryptionConfig, Storage},
     error::{self, Error, Result},
     filter,
     model::{self, Attribute, Config, Document, Tokenizer, WriteStats},
@@ -62,30 +61,7 @@ fn installed(current: &[IndexConfig], column: &str, index: &Index) -> bool {
 pub struct Store {
     db: Connection,
     open: RwLock<HashMap<String, Arc<Collection>>>,
-    checked_storage: OnceCell<()>,
-}
-
-// An XML/S3-compatible endpoint can accept a conditional PUT but silently
-// replace the current manifest. Check using the same Lance storage stack.
-async fn check_conditional_create(uri: &str) -> Result<()> {
-    let (store, base) = ObjectStore::from_uri(uri).await.map_err(Error::internal)?;
-    let path = base.join(format!(".textq-write-check-{}", Uuid::new_v4()));
-    match store.put_if_absent(&path, "1".into()).await {
-        Ok(()) => (),
-        Err(
-            object_store::Error::NotImplemented { .. } | object_store::Error::NotSupported { .. },
-        ) => return Err(Error::unsafe_storage()),
-        Err(e) => return Err(Error::internal(e)),
-    }
-    let second = store.put_if_absent(&path, "2".into()).await;
-    store.delete(&path).await.map_err(Error::internal)?;
-    match second {
-        Err(
-            object_store::Error::AlreadyExists { .. } | object_store::Error::Precondition { .. },
-        ) => Ok(()),
-        Ok(()) | Err(object_store::Error::NotSupported { .. }) => Err(Error::unsafe_storage()),
-        Err(e) => Err(Error::internal(e)),
-    }
+    storage: Storage,
 }
 
 pub struct Collection {
@@ -97,7 +73,7 @@ pub struct Collection {
 }
 
 impl Store {
-    pub async fn connect(uri: &str) -> anyhow::Result<Self> {
+    pub async fn connect(uri: &str, encryption: &EncryptionConfig) -> anyhow::Result<Self> {
         let db = lancedb::connect(uri)
             .read_consistency_interval(Duration::ZERO)
             .execute()
@@ -105,29 +81,19 @@ impl Store {
         Ok(Self {
             db,
             open: RwLock::new(HashMap::new()),
-            checked_storage: OnceCell::new(),
+            storage: Storage::open(uri, encryption).await?,
         })
-    }
-
-    async fn check_storage(&self) -> Result<()> {
-        let uri = self.db.uri();
-        if uri.starts_with("gs://") || uri.starts_with("s3://") {
-            self.checked_storage
-                .get_or_try_init(|| check_conditional_create(uri))
-                .await?;
-        }
-        Ok(())
     }
 
     pub async fn create(&self, config: Config) -> Result<()> {
         config.validate()?;
         config.check_models()?;
-        self.check_storage().await?;
+        self.storage.writable().await?;
         // The creation handle has a first-version-only commit handler.
         // Normal readers and writers open the winner through get().
         self.db
             .create_empty_table(format!("textq_{}", config.name), schema(&config)?)
-            .write_options(crate::create::options(self.db.uri()).await?)
+            .write_options(crate::create::options(self.db.uri(), self.storage.params()).await?)
             .execute()
             .await?;
         Ok(())
@@ -135,7 +101,7 @@ impl Store {
 
     pub async fn writable(&self, name: &str) -> Result<Arc<Collection>> {
         let index = self.get(name).await?;
-        self.check_storage().await?;
+        self.storage.writable().await?;
         Ok(index)
     }
 
@@ -147,6 +113,10 @@ impl Store {
         let table = self
             .db
             .open_table(format!("textq_{name}"))
+            .lance_read_params(lancedb::table::ReadParams {
+                store_options: self.storage.params(),
+                ..Default::default()
+            })
             .execute()
             .await?;
         let schema = table.schema().await?;
@@ -584,7 +554,9 @@ mod tests {
     use tempfile::TempDir;
 
     async fn legacy_table(dir: &TempDir, count: usize) -> Arc<Collection> {
-        let store = Store::connect(dir.path().to_str().unwrap()).await.unwrap();
+        let store = Store::connect(dir.path().to_str().unwrap(), &EncryptionConfig::default())
+            .await
+            .unwrap();
         let config = serde_json::from_value(json!({
             "name":"items", "searchableAttributes":[{"field":"body","type":"fulltext"}]
         }))
@@ -616,7 +588,9 @@ mod tests {
     async fn simultaneous_upgrades_keep_legacy_tombstones() {
         let dir = TempDir::new().unwrap();
         let a = legacy_table(&dir, 1).await;
-        let peer = Store::connect(dir.path().to_str().unwrap()).await.unwrap();
+        let peer = Store::connect(dir.path().to_str().unwrap(), &EncryptionConfig::default())
+            .await
+            .unwrap();
         let b = peer.get("items").await.unwrap();
         assert!(!a.has_document_key().await.unwrap());
         assert!(!b.has_document_key().await.unwrap());
@@ -670,14 +644,5 @@ mod tests {
         let response = Error::from(exhausted).into_response();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(response.headers()["retry-after"], "1");
-    }
-
-    #[tokio::test]
-    async fn storage_check_cleans_its_probe() {
-        let dir = TempDir::new().unwrap();
-        check_conditional_create(dir.path().to_str().unwrap())
-            .await
-            .unwrap();
-        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
     }
 }

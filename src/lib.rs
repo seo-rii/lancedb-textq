@@ -11,5 +11,6 @@ mod search;
 mod store;
 mod text;
 
-pub use api::{SearchKey, app, app_with_cache};
+pub use api::{SearchKey, app, app_with_cache, app_with_encryption};
 pub use cache::CacheConfig;
+pub use encryption::EncryptionConfig;

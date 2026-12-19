@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use lance_io::object_store::ObjectStore;
+use lance_io::object_store::{ObjectStore, ObjectStoreParams};
 use lance_table::{
     format::{IndexMetadata, Manifest, Transaction},
     io::commit::{
@@ -13,10 +13,14 @@ use lance_table::{
 use lancedb::table::WriteOptions;
 use object_store::path::Path;
 
-pub async fn options(uri: &str) -> lancedb::Result<WriteOptions> {
+pub async fn options(
+    uri: &str,
+    storage: Option<ObjectStoreParams>,
+) -> lancedb::Result<WriteOptions> {
     let inner = commit_handler_from_url(uri, &None).await?;
     let mut options = WriteOptions::default();
     let params = options.lance_write_params.get_or_insert_default();
+    params.store_params = storage;
     params.commit_handler = Some(Arc::new(CreateOnly(inner)));
     Ok(options)
 }
@@ -86,7 +90,7 @@ mod tests {
 
         // Keep the outer LanceDB operation in Create mode and force Lance's
         // internal Overwrite transaction, as happens after a stale preflight.
-        let mut late = options(db.uri()).await.unwrap();
+        let mut late = options(db.uri(), None).await.unwrap();
         late.lance_write_params.as_mut().unwrap().mode = "overwrite".try_into().unwrap();
         let result = db
             .create_empty_table("items", schema)

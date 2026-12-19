@@ -4082,6 +4082,7 @@ dependencies = [
  "aws-lc-rs",
  "axum",
  "blake3",
+ "bytes",
  "futures",
  "hex",
  "lance-core",

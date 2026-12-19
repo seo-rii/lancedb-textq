@@ -14,6 +14,7 @@ use subtle::ConstantTimeEq;
 use tokio::sync::Semaphore;
 
 use crate::{
+    EncryptionConfig,
     cache::{CacheConfig, SearchCache},
     error::{Error, Result},
     model::{self, Config, Deletion, Documents, MultiSearch, Search, WriteStats},
@@ -85,6 +86,17 @@ pub async fn app_with_cache(
     keys: Vec<SearchKey>,
     cache: CacheConfig,
 ) -> anyhow::Result<Router> {
+    app_with_encryption(uri, master_key, keys, cache, EncryptionConfig::default()).await
+}
+
+/// Build a router with explicit storage and Redis encryption keys.
+pub async fn app_with_encryption(
+    uri: &str,
+    master_key: &str,
+    keys: Vec<SearchKey>,
+    cache: CacheConfig,
+    encryption: EncryptionConfig,
+) -> anyhow::Result<Router> {
     validate_key(master_key)?;
     let mut auth = vec![(master_key.to_owned(), Principal::Admin)];
     let mut unique = HashSet::from([master_key.to_owned()]);
@@ -112,8 +124,8 @@ pub async fn app_with_cache(
         ));
     }
     let state = Arc::new(Service {
-        cache: SearchCache::new(cache, master_key.as_bytes())?,
-        store: Store::connect(uri).await?,
+        cache: SearchCache::new(cache, encryption.cache_key(master_key))?,
+        store: Store::connect(uri, &encryption).await?,
         keys: auth,
         permits: Semaphore::new(16),
         writer_id: uuid::Uuid::new_v4().to_string(),
