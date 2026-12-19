@@ -1,0 +1,269 @@
+use std::collections::HashSet;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::{
+    error::{Error, Result},
+    filter::Filter,
+    text,
+};
+
+pub type Document = Map<String, Value>;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Config {
+    pub name: String,
+    #[serde(default = "default_key")]
+    pub primary_key: String,
+    pub number_field: Option<String>,
+    pub searchable_attributes: Vec<Attribute>,
+    #[serde(default)]
+    pub filterable_attributes: Vec<String>,
+    #[serde(default)]
+    pub sortable_attributes: Vec<String>,
+    pub access: Option<Access>,
+}
+
+fn default_key() -> String {
+    "id".into()
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Access {
+    pub public_field: String,
+    pub owner_field: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(
+    tag = "type",
+    rename_all = "lowercase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum Attribute {
+    Substring {
+        field: String,
+        #[serde(default)]
+        ignore_spaces: bool,
+        #[serde(default)]
+        korean_initials: bool,
+    },
+    Fulltext {
+        field: String,
+        #[serde(default)]
+        tokenizer: Tokenizer,
+    },
+}
+
+impl Attribute {
+    pub fn field(&self) -> &str {
+        match self {
+            Self::Substring { field, .. } | Self::Fulltext { field, .. } => field,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Tokenizer {
+    #[default]
+    Simple,
+    KoDic,
+}
+
+impl Tokenizer {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Simple => "simple",
+            Self::KoDic => "lindera/ko-dic",
+        }
+    }
+}
+
+pub fn check_index(name: &str) -> Result<()> {
+    if !(1..=64).contains(&name.len())
+        || !name.as_bytes()[0].is_ascii_lowercase()
+        || !name
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'-'))
+    {
+        return Err(Error::bad("index names must match [a-z][a-z0-9_-]{0,63}"));
+    }
+    Ok(())
+}
+
+fn check_field(field: &str) -> Result<()> {
+    if field.trim().is_empty()
+        || field.len() > 128
+        || field == "_version"
+        || field.chars().any(char::is_control)
+    {
+        return Err(Error::bad("invalid field name or reserved _version field"));
+    }
+    Ok(())
+}
+
+pub fn identifier(value: &Value) -> Result<String> {
+    let id = match value {
+        Value::String(v) => v.clone(),
+        Value::Number(n) if n.is_i64() || n.is_u64() => n.to_string(),
+        _ => return Err(Error::bad("expected a string or integer identifier")),
+    };
+    check_id(&id)?;
+    Ok(id)
+}
+
+pub fn check_id(id: &str) -> Result<()> {
+    if id.trim().is_empty() || id.len() > 256 || id.chars().any(char::is_control) {
+        return Err(Error::bad("invalid identifier (expected 1 to 256 bytes)"));
+    }
+    Ok(())
+}
+
+impl Config {
+    pub fn validate(&self) -> Result<()> {
+        check_index(&self.name)?;
+        check_field(&self.primary_key)?;
+        if let Some(field) = &self.number_field {
+            check_field(field)?;
+        }
+        if let Some(access) = &self.access {
+            check_field(&access.public_field)?;
+            if let Some(owner) = &access.owner_field {
+                check_field(owner)?;
+                if owner == &access.public_field {
+                    return Err(Error::bad("publicField and ownerField must be different"));
+                }
+            }
+        }
+        if !(1..=8).contains(&self.searchable_attributes.len()) {
+            return Err(Error::bad("specify 1 to 8 searchable attributes"));
+        }
+        let mut seen = HashSet::new();
+        for attr in &self.searchable_attributes {
+            check_field(attr.field())?;
+            if !seen.insert((attr.field(), std::mem::discriminant(attr))) {
+                return Err(Error::bad("duplicate searchable field and type"));
+            }
+        }
+        for attrs in [&self.filterable_attributes, &self.sortable_attributes] {
+            if attrs.len() > 32 || attrs.iter().collect::<HashSet<_>>().len() != attrs.len() {
+                return Err(Error::bad(
+                    "specify at most 32 distinct fields per attribute list",
+                ));
+            }
+            for field in attrs {
+                check_field(field)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn check_models(&self) -> Result<()> {
+        if self.searchable_attributes.iter().any(|a| {
+            matches!(
+                a,
+                Attribute::Fulltext {
+                    tokenizer: Tokenizer::KoDic,
+                    ..
+                }
+            )
+        }) {
+            text::verify_ko_dic().map_err(|e| {
+                tracing::error!(error = %e, "ko-dic missing or invalid");
+                Error::unavailable(
+                    "install ko-dic and set LANCE_LANGUAGE_MODEL_HOME before using this index",
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    pub fn has_substring(&self) -> bool {
+        self.searchable_attributes
+            .iter()
+            .any(|a| matches!(a, Attribute::Substring { .. }))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Documents {
+    pub documents: Vec<Document>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Deletion {
+    pub version: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Search {
+    #[serde(default)]
+    pub q: String,
+    pub filter: Option<Filter>,
+    #[serde(default)]
+    pub sort: Vec<String>,
+    #[serde(default)]
+    pub offset: usize,
+    #[serde(default = "default_limit")]
+    pub limit: usize,
+    #[serde(default = "default_fuzzy")]
+    pub fuzzy: bool,
+}
+
+fn default_limit() -> usize {
+    20
+}
+fn default_fuzzy() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+pub struct IndexedSearch {
+    pub index: String,
+    #[serde(flatten)]
+    pub request: Search,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MultiSearch {
+    pub queries: Vec<IndexedSearch>,
+}
+
+#[derive(Serialize)]
+pub struct Results {
+    pub hits: Vec<Value>,
+    pub total: usize,
+    pub offset: usize,
+    pub limit: usize,
+    pub fuzzy: bool,
+}
+
+#[derive(Serialize)]
+pub struct WriteStats {
+    pub applied: u64,
+    pub ignored: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identifiers_and_config_names() {
+        for bad in ["", ".", "1foo", "hello/world", "../bad", "Bad", "a.b"] {
+            assert!(check_index(bad).is_err());
+        }
+        assert!(check_index("a-3_books").is_ok());
+        assert!(identifier(&Value::Null).is_err());
+        assert!(check_id("abc\n").is_err());
+    }
+}

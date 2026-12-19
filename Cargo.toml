@@ -1,0 +1,39 @@
+[package]
+name = "lancedb-textq"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "Self-hosted, Korean-aware full-text search API backed by LanceDB"
+publish = false
+
+[features]
+default = ["gcs", "s3"]
+gcs = ["lancedb/gcs"]
+s3 = ["lancedb/aws"]
+
+[dependencies]
+anyhow = "1"
+arrow-array = "59.2"
+arrow-schema = "59.2"
+axum = "0.8"
+futures = "0.3"
+lance-index = "=15.0.0"
+lancedb = "=0.42.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+subtle = "2"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+unicode-normalization = "0.1"
+
+[dev-dependencies]
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.release]
+strip = "debuginfo"
