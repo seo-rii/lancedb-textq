@@ -1,6 +1,6 @@
 # lancedb-textq
 
-A standalone Rust search server for Korean and multilingual text. Run one container with a local volume, Google Cloud Storage or S3. No embedding API is required.
+A standalone Rust search server for Korean and multilingual text. Multiple instances can share a local volume, Google Cloud Storage or S3. No embedding API is required.
 
 한국어 제목 검색과 본문 검색을 한 API로 제공합니다. 제목은 기호, 띄어쓰기, 초성에 맞게 찾고 본문은 LanceDB의 BM25로 정렬합니다. 문서 원문과 검색 설정, 색인을 같은 Lance 테이블에 보관합니다. 서비스에 특정 애플리케이션이나 데이터베이스의 스키마가 들어 있지 않습니다.
 
@@ -73,7 +73,9 @@ curl -fsS "$URL/multi-search" \
 
 한 요청에 1~1,000개의 문서를 넣을 수 있습니다. 요청 본문 한도는 8 MiB입니다. 각 문서에 `_version`으로 양의 부호 있는 64비트 정수를 지정합니다. ID마다 증가하는 원본의 변경 순번을 사용하고, 재시도할 때 같은 번호를 유지하세요. 같은 ID를 한 배치에 두 번 넣을 수 없습니다.
 
-새 버전이 더 클 때만 문서 전체를 변경합니다. 성공 응답은 `{"applied":2,"ignored":1}` 형식입니다. 삭제도 버전을 보관하므로 오래된 갱신 이벤트가 뒤늦게 도착해도 문서를 복원하지 않습니다. 삭제보다 높은 버전으로 다시 쓰면 복원됩니다.
+새 버전이 더 클 때만 문서 전체를 변경합니다. 성공 응답은 `{"applied":2,"ignored":1}` 형식입니다. 같은 ID에 같은 버전의 이벤트를 동시에 보내면 먼저 커밋된 내용이 유지됩니다. 삭제도 버전을 보관하므로 오래된 갱신 이벤트가 뒤늦게 도착해도 문서를 복원하지 않습니다. 삭제보다 높은 버전으로 다시 쓰면 복원됩니다.
+
+문서 배치 응답의 `X-TextQ-Writer` 헤더는 서버 시작 시 무작위로 부여한 식별자입니다. 부하 테스트에서 서로 다른 서버가 쓰기를 처리했는지 확인할 수 있습니다.
 
 ```sh
 curl -fsS -X DELETE "$URL/indexes/problems/documents/p1?version=2" \
@@ -128,8 +130,8 @@ curl -fsS -X POST "$URL/indexes/problems/optimize" \
 ### 서버리스와 객체 저장소
 
 1. 동일한 이미지를 Cloud Run에 배포할 경우 `TEXTQ_URI`에 서비스 전용 GCS 경로를 지정합니다. 비밀 값은 런타임에서 주입하고 서비스 계정에 필요한 저장소 권한만 부여합니다. 컨테이너의 기본 `/data`는 Cloud Run의 영구 볼륨이 아닙니다.
-2. [Lance 객체 저장소 설정](https://lance.org/guide/object_store/)을 따릅니다. S3 호환 서비스는 엔드포인트, 인증 방식, 조건부 쓰기를 해당 서비스에서 검증한 뒤 사용하세요.
-3. 같은 인덱스에 대한 쓰기와 최적화는 한 프로세스에서 직렬화합니다. **인덱스마다 쓰기 주체를 하나로 유지하세요.** 여러 인스턴스에서 읽는 경우 관리 요청을 한 인스턴스로 보내거나 쓰기 큐를 사용합니다. 별도의 분산 쓰기 잠금은 제공하지 않습니다.
+2. [Lance 객체 저장소 설정](https://lance.org/guide/object_store/)을 따릅니다. 저장소는 일관된 읽기와 목록 조회, 동일 경로에 대한 원자적 조건부 생성을 보장해야 합니다. Cloud Run에서는 버킷의 `gs://` 경로를 직접 사용하세요.
+3. 여러 서버가 같은 인덱스에 쓰기와 최적화를 요청할 수 있습니다. 모든 서버가 동일한 저장소 경로와 권한 설정, 사전을 사용해야 합니다. 로컬 디스크를 공유하려면 모든 프로세스가 같은 파일 시스템을 봐야 합니다.
 4. 최초 배치가 검색 인덱스를 생성합니다. 이후 변경분도 바로 조회하며 `optimize`가 미색인 데이터를 병합합니다. 대량 적재 후 또는 변경량에 맞춰 관리자가 실행하세요. 쓰기 중 일시적 실패가 있으면 같은 버전의 배치를 재시도할 수 있습니다.
 5. 하나의 검색은 같은 테이블 버전에서 수행합니다. 서로 다른 페이지 요청 사이에는 데이터가 바뀔 수 있습니다. 정확한 총건수와 정렬을 위해 일치 행의 ID를 조회하고, 응답 페이지의 원문만 추가로 가져옵니다. 매우 넓은 질의와 객체 저장소 왕복 비용은 실제 데이터로 측정하세요.
 
@@ -141,7 +143,15 @@ export AWS_ENDPOINT=https://s3.example.org
 export AWS_REGION=us-east-1
 ```
 
-로컬 검증에는 파일 시스템, GCS XML API 에뮬레이터, RustFS를 사용했습니다. 실제 클라우드에서 권한, 조건부 쓰기, 응답 시간과 비용을 확인한 뒤 트래픽을 이전하세요.
+### 여러 서버에서 쓰기
+
+- 인덱스를 동시에 생성하면 첫 번째 커밋만 성공하고 나머지는 HTTP 409를 받습니다. 각 서버 안에서는 인덱스별로 쓰기를 직렬화합니다. 서버 간에는 Lance의 조건부 커밋과 기본 키 기반 충돌 감지를 사용해, 경합한 변경을 새 테이블 버전에서 다시 평가합니다.
+- 일시적인 경합이 계속되거나 최초 색인을 만드는 중이면 HTTP 503과 `Retry-After`를 반환할 수 있습니다. 쓰기가 먼저 반영된 뒤 색인 생성이 실패할 수도 있습니다. 같은 문서와 버전으로 재시도하면 반영된 변경은 `ignored`로 집계됩니다.
+- `gs://`와 `s3://`는 프로세스의 첫 쓰기 전에 전용 경로 아래 `.textq-write-check-<UUID>`를 조건부로 생성하고 같은 경로에 대한 두 번째 생성을 거부하는지 확인한 후 삭제합니다. 읽기 전용 요청에는 검사를 수행하지 않습니다. 생성·삭제 권한이 필요하며, 조건을 무시하는 저장소는 HTTP 501로 쓰기를 거절합니다. 이 검사는 저장소의 동시성 보장을 대체하지 않습니다.
+- 기본 키 선언이 없는 이전 버전에서 업그레이드할 때는 기존 서버의 쓰기를 중단하고 새 버전으로 교체하세요. 첫 쓰기 또는 비어 있지 않은 인덱스의 `optimize`가 문서 ID만 읽어 중복을 확인한 후 기본 키를 등록합니다. 기존 ID 수에 비례해 일시적으로 메모리가 필요합니다. 중복이 있으면 HTTP 409를 반환하고 원본을 보존합니다. 원본 데이터로 새 인덱스를 만들어 복구하세요.
+- [Lance의 기본 키](https://github.com/lancedb/lancedb/blob/b21c885fcced6deeaa8b13111d09eb06742c1361/rust/lancedb/src/table/primary_key.rs)는 그 자체로 중복을 차단하지 않습니다. 같은 테이블은 이 버전의 TextQ API를 통해서만 수정하세요.
+
+로컬 검증에는 파일 시스템, GCS XML API 에뮬레이터와 S3 호환 RustFS를 사용합니다. 실제 트래픽을 옮기기 전에 [Cloud Run과 GCS 측정 가이드](docs/benchmark.md)에 따라 쓰기가 여러 인스턴스에 분산되는지, 검색 지연과 사용량이 어느 정도인지 확인하세요.
 
 ## 로컬 개발
 
@@ -162,6 +172,7 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo test --locked --test http korean_morphology -- --ignored
 cargo test --locked --test http large_index_smoke -- --ignored --nocapture
+python3 -B -m unittest discover -s tests -p 'test_*.py'
 ```
 
 한국어 형태소 분석은 [Lindera 3.0.7](https://github.com/lindera/lindera/releases/tag/v3.0.7)과 [mecab-ko-dic](https://github.com/lindera/mecab-ko-dic) 사전을 사용합니다. 설치 스크립트는 SHA-256을 검증하고 사전 디렉터리에 출처와 라이선스 고지를 함께 저장합니다.
