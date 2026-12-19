@@ -1,0 +1,13 @@
+services:
+  textq:
+    build: .
+    ports:
+      - "127.0.0.1:${TEXTQ_PORT:-8080}:8080"
+    environment:
+      TEXTQ_MASTER_KEY: "${TEXTQ_MASTER_KEY:?Set TEXTQ_MASTER_KEY to a strong random value}"
+      TEXTQ_SEARCH_KEYS: "${TEXTQ_SEARCH_KEYS:-[]}"
+    volumes:
+      - textq-data:/data
+    restart: unless-stopped
+volumes:
+  textq-data:
