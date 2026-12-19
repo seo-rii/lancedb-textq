@@ -7,7 +7,7 @@ use serde_json::json;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Error(StatusCode, String);
 
 impl Error {

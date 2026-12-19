@@ -272,6 +272,12 @@ paths:
       responses:
         '200':
           description: Visible matches from one table snapshot
+          headers:
+            X-TextQ-Cache:
+              description: Admin only. Cache hit source, LanceDB search on miss, or bypass for disabled or ineligible pages.
+              schema:
+                type: string
+                enum: [memory, redis, miss, bypass]
           content:
             application/json:
               schema:
@@ -330,6 +336,13 @@ paths:
       responses:
         '200':
           description: One result per query in input order
+          headers:
+            X-TextQ-Cache:
+              description: Admin only. Comma-separated cache statuses in query order.
+              schema:
+                type: string
+                pattern: '^(memory|redis|miss|bypass)(,(memory|redis|miss|bypass)){0,9}$'
+              example: redis,memory
           content:
             application/json:
               schema:

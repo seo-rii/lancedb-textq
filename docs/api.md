@@ -156,6 +156,8 @@ Both public documents match. Sorting by difficulty puts `p2` first even though `
 
 Each search ranks and retrieves documents from one table snapshot. Writes between page requests may shift results. Broad queries can be expensive because exact totals require examining all matching row IDs even for small pages.
 
+Successful admin searches include an `X-TextQ-Cache` response header. Reader responses omit it. A `memory` or `redis` value identifies the cache that supplied the page. A `miss` means TextQ searched LanceDB, including when Redis was unavailable. A `bypass` means caching was disabled or the page was ineligible, for example because it exceeded 256 KiB. See [cache configuration](operations.md#search-result-cache).
+
 ### Matching and ranking
 
 TextQ normalizes searchable text and queries using Unicode NFC, lowercasing, then NFC again. It trims and collapses whitespace to single spaces. Stored response fields retain their original values.
@@ -202,6 +204,8 @@ printf 'Authorization: Bearer %s\n' "$READER_KEY" |
 ```
 
 Submit 1–10 searches. Each entry adds `index` to a regular search request. TextQ authorizes all indexes before running the searches sequentially. The response contains one result per query in input order. The second example skips its only match. If any query fails, the request returns an error without partial results. Separate searches can see different snapshots.
+
+For admin requests, `X-TextQ-Cache` lists each query's status in input order, for example `redis,memory`.
 
 ```json
 {

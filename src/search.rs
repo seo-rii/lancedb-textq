@@ -15,6 +15,7 @@ use serde_json::Value;
 
 use crate::{
     api::Principal,
+    cache::{Page, SearchCache},
     error::{Error, Result},
     filter::{self, Sort},
     model::{Attribute, Config, Results, Search},
@@ -282,7 +283,12 @@ fn fulltext(q: &str, columns: &[String], distance: u32) -> Result<FullTextSearch
 }
 
 impl Collection {
-    pub async fn search(&self, who: &Principal, request: Search) -> Result<Results> {
+    pub async fn search(
+        &self,
+        who: &Principal,
+        request: Search,
+        cache: &SearchCache,
+    ) -> Result<Page> {
         let q = text::normalize(&request.q);
         if request.q.len() > 1024 || q.split_whitespace().count() > 16 || q.contains('\0') {
             return Err(Error::bad(
@@ -295,7 +301,7 @@ impl Collection {
             ));
         }
         let gate = gate(who, &request, &self.config)?;
-        let mut window = Window {
+        let window = Window {
             keep: request.offset + request.limit,
             sorted: !request.sort.is_empty(),
             sort: Sort::parse(&request.sort, &self.config.sortable_attributes)
@@ -303,8 +309,24 @@ impl Collection {
             hits: Vec::new(),
             seen: HashSet::new(),
         };
-        let plan = Plan::new(&q, &self.config);
         let table = self.snapshot().await?;
+        // The gate contains both the effective visibility predicate and the typed filter.
+        // Only a validated query against this exact pinned revision may reuse a page.
+        let key = cache.key(&table, &self.config, &q, &gate, &request).await;
+        cache
+            .resolve(key, self.execute(&table, &q, gate, window, request))
+            .await
+    }
+
+    async fn execute(
+        &self,
+        table: &Table,
+        q: &str,
+        gate: String,
+        mut window: Window,
+        request: Search,
+    ) -> Result<Results> {
+        let plan = Plan::new(q, &self.config);
         let base = table.query().only_if(gate);
         let mut fuzzy = false;
         if q.is_empty() {
@@ -320,7 +342,7 @@ impl Collection {
                     let body = any(plan
                         .bodies
                         .iter()
-                        .map(|c| contains(col(c), lit(q.clone())))
+                        .map(|c| contains(col(c), lit(q.to_owned())))
                         .collect())
                     .expect("body columns checked");
                     window
@@ -331,23 +353,21 @@ impl Collection {
                         )
                         .await?;
                 } else {
-                    let body = base
-                        .clone()
-                        .full_text_search(fulltext(&q, &plan.bodies, 0)?);
+                    let body = base.clone().full_text_search(fulltext(q, &plan.bodies, 0)?);
                     window.scan(body, &plan, Mode::Scored).await?;
                 }
             }
-            if request.fuzzy && window.seen.is_empty() && text::allow_fuzzy(&q) {
+            if request.fuzzy && window.seen.is_empty() && text::allow_fuzzy(q) {
                 let mut fields = plan.bodies.clone();
                 if self.config.has_substring() {
                     fields.push("spelling".into());
                 }
-                let correction = base.full_text_search(fulltext(&q, &fields, 1)?);
+                let correction = base.full_text_search(fulltext(q, &fields, 1)?);
                 window.scan(correction, &plan, Mode::Scored).await?;
                 fuzzy = !window.seen.is_empty();
             }
         }
-        let hits = window.documents(&table, request.offset).await?;
+        let hits = window.documents(table, request.offset).await?;
         Ok(Results {
             hits,
             total: window.seen.len(),

@@ -2,6 +2,7 @@
 x-env: &env
   TEXTQ_URI: gs://textq-test/isolated
   TEXTQ_MASTER_KEY: &key local-test-fixture-only
+  TEXTQ_CACHE_MEMORY_MIB: "${TEXTQ_CACHE_MEMORY_MIB:-0}"
   GOOGLE_BASE_URL: http://127.0.0.1:4444
   GOOGLE_ALLOW_HTTP: "true"
   GOOGLE_SKIP_SIGNATURE: "true"

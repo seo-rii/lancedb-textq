@@ -8,14 +8,15 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
-use serde::{Deserialize, de::DeserializeOwned};
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json, value::RawValue};
 use subtle::ConstantTimeEq;
 use tokio::sync::Semaphore;
 
 use crate::{
+    cache::{CacheConfig, SearchCache},
     error::{Error, Result},
-    model::{self, Config, Deletion, Documents, MultiSearch, Results, Search, WriteStats},
+    model::{self, Config, Deletion, Documents, MultiSearch, Search, WriteStats},
     store::Store,
 };
 
@@ -57,6 +58,7 @@ impl Principal {
 
 struct Service {
     store: Store,
+    cache: SearchCache,
     keys: Vec<(String, Principal)>,
     permits: Semaphore,
     writer_id: String,
@@ -73,6 +75,16 @@ fn validate_key(key: &str) -> anyhow::Result<()> {
 }
 
 pub async fn app(uri: &str, master_key: &str, keys: Vec<SearchKey>) -> anyhow::Result<Router> {
+    app_with_cache(uri, master_key, keys, CacheConfig::default()).await
+}
+
+/// Build a router with an instance-local cache and optional shared Redis cache.
+pub async fn app_with_cache(
+    uri: &str,
+    master_key: &str,
+    keys: Vec<SearchKey>,
+    cache: CacheConfig,
+) -> anyhow::Result<Router> {
     validate_key(master_key)?;
     let mut auth = vec![(master_key.to_owned(), Principal::Admin)];
     let mut unique = HashSet::from([master_key.to_owned()]);
@@ -100,6 +112,7 @@ pub async fn app(uri: &str, master_key: &str, keys: Vec<SearchKey>) -> anyhow::R
         ));
     }
     let state = Arc::new(Service {
+        cache: SearchCache::new(cache, master_key.as_bytes())?,
         store: Store::connect(uri).await?,
         keys: auth,
         permits: Semaphore::new(16),
@@ -224,18 +237,32 @@ async fn search(
     Extension(who): Extension<Principal>,
     Path(index): Path<String>,
     Body(request): Body<Search>,
-) -> Result<Json<Results>> {
+) -> Result<Response> {
     who.authorize(&index)?;
-    Ok(Json(
-        app.store.get(&index).await?.search(&who, request).await?,
-    ))
+    let page = app
+        .store
+        .get(&index)
+        .await?
+        .search(&who, request, &app.cache)
+        .await?;
+    response(&who, page.status, &*page.body)
+}
+
+fn response(who: &Principal, status: &str, body: impl Serialize) -> Result<Response> {
+    let mut response = Json(body).into_response();
+    if matches!(who, Principal::Admin) {
+        response
+            .headers_mut()
+            .insert("x-textq-cache", status.parse().map_err(Error::internal)?);
+    }
+    Ok(response)
 }
 
 async fn multi_search(
     State(app): State<App>,
     Extension(who): Extension<Principal>,
     Body(batch): Body<MultiSearch>,
-) -> Result<Json<Value>> {
+) -> Result<Response> {
     if !(1..=10).contains(&batch.queries.len()) {
         return Err(Error::bad("expected 1 to 10 queries"));
     }
@@ -248,9 +275,24 @@ async fn multi_search(
             app.store
                 .get(&query.index)
                 .await?
-                .search(&who, query.request)
+                .search(&who, query.request, &app.cache)
                 .await?,
         );
     }
-    Ok(Json(json!({"results":results})))
+    #[derive(Serialize)]
+    struct Batch<'a> {
+        results: Vec<&'a RawValue>,
+    }
+    let statuses = results
+        .iter()
+        .map(|page| page.status)
+        .collect::<Vec<_>>()
+        .join(",");
+    response(
+        &who,
+        &statuses,
+        Batch {
+            results: results.iter().map(|page| page.body.as_ref()).collect(),
+        },
+    )
 }

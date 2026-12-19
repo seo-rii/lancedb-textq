@@ -1,9 +1,9 @@
 use axum::{
     Router,
     body::{Body, to_bytes},
-    http::Request,
+    http::{HeaderMap, Request},
 };
-use lancedb_textq::{SearchKey, app};
+use lancedb_textq::{CacheConfig, SearchKey, app, app_with_cache};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
@@ -11,32 +11,36 @@ use tower::ServiceExt;
 const ADMIN: &str = "test-admin-key-for-textq-http-fixture";
 const PUBLIC: &str = "test-public-key-for-textq-http-fixture";
 const ALICE: &str = "test-alice-key-for-textq-http-fixture";
+const BOB: &str = "test-bob-key-for-textq-http-fixture";
 const SEARCH: &str = "/indexes/problems/search";
 const DOCUMENTS: &str = "/indexes/problems/documents";
 const OPTIMIZE: &str = "/indexes/problems/optimize";
 
-async fn open(dir: &TempDir) -> Router {
-    let keys = [(PUBLIC, None), (ALICE, Some("alice"))]
+fn keys() -> Vec<SearchKey> {
+    [(PUBLIC, None), (ALICE, Some("alice")), (BOB, Some("bob"))]
         .into_iter()
         .map(|(key, subject)| SearchKey {
             key: key.into(),
             indexes: vec!["problems".into()],
             subject: subject.map(str::to_owned),
         })
-        .collect();
-    app(dir.path().to_str().unwrap(), ADMIN, keys)
+        .collect()
+}
+
+async fn open(dir: &TempDir) -> Router {
+    app(dir.path().to_str().unwrap(), ADMIN, keys())
         .await
         .unwrap()
 }
 
-async fn request(
+async fn request_with_headers(
     app: &Router,
     method: &str,
     path: &str,
     key: &str,
     body: Value,
     status: u16,
-) -> Value {
+) -> (HeaderMap, Value) {
     let mut builder = Request::builder().method(method).uri(path);
     if !key.is_empty() {
         builder = builder.header("authorization", format!("Bearer {key}"));
@@ -50,15 +54,40 @@ async fn request(
     }
     .unwrap();
     let response = app.clone().oneshot(request).await.unwrap();
-    let actual = response.status();
-    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    let (parts, response_body) = response.into_parts();
+    let bytes = to_bytes(response_body, 1024 * 1024).await.unwrap();
     assert_eq!(
-        actual,
+        parts.status,
         status,
         "{method} {path} {body}: {}",
         String::from_utf8_lossy(&bytes)
     );
-    serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    if key != ADMIN || status != 200 {
+        assert!(!parts.headers.contains_key("x-textq-cache"));
+    }
+    (
+        parts.headers,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+async fn request(
+    app: &Router,
+    method: &str,
+    path: &str,
+    key: &str,
+    body: Value,
+    status: u16,
+) -> Value {
+    request_with_headers(app, method, path, key, body, status)
+        .await
+        .1
+}
+
+async fn admin_search(app: &Router, path: &str, body: Value, expected_cache: &str) -> Value {
+    let (headers, result) = request_with_headers(app, "POST", path, ADMIN, body, 200).await;
+    assert_eq!(headers["x-textq-cache"], expected_cache);
+    result
 }
 
 async fn post(app: &Router, path: &str, key: &str, body: Value) -> Value {
@@ -86,6 +115,18 @@ async fn setup(dir: &TempDir) -> Router {
     app
 }
 
+async fn setup_uncached(dir: &TempDir) -> Router {
+    let cache = CacheConfig {
+        memory_mib: 0,
+        ..Default::default()
+    };
+    let app = app_with_cache(dir.path().to_str().unwrap(), ADMIN, keys(), cache)
+        .await
+        .unwrap();
+    request(&app, "POST", "/indexes", ADMIN, config(), 201).await;
+    app
+}
+
 fn doc(id: &str, number: i64, title: &str, content: &str) -> Value {
     json!({
         "id": id, "_version": 1, "number": number, "title": title, "content": content,
@@ -102,6 +143,102 @@ fn assert_hits(response: &Value, total: usize, ids: &[&str]) {
         .map(|hit| hit["id"].as_str().unwrap())
         .collect();
     assert_eq!(actual, ids, "{response}");
+}
+
+#[tokio::test]
+async fn cache_reuses_normalized_queries_and_distinguishes_search_options() {
+    let dir = TempDir::new().unwrap();
+    let app = setup(&dir).await;
+    let batch = json!({"documents": [doc("a", 1, "graph", "a"), doc("b", 2, "graph", "b")]});
+    post(&app, DOCUMENTS, ADMIN, batch).await;
+    let first = admin_search(&app, SEARCH, json!({"q": "  GrApH\t"}), "miss").await;
+    assert_hits(&first, 2, &["a", "b"]);
+    let query = json!({"q": "graph"});
+    assert_eq!(
+        admin_search(&app, SEARCH, query.clone(), "memory").await,
+        first
+    );
+
+    // The raw request is invalid even though normalization gives a cached query.
+    let overlong = json!({"q": format!("graph{}", " ".repeat(1024))});
+    request(&app, "POST", SEARCH, ADMIN, overlong, 400).await;
+    request(&app, "POST", SEARCH, "", query, 401).await;
+
+    for mut query in [
+        json!({"limit": 1}),
+        json!({"offset": 1}),
+        json!({"sort": ["number:desc"]}),
+        json!({"filter": {"field": "difficulty", "op": "eq", "value": 5}}),
+        json!({"filter": {"field": "difficulty", "op": "eq", "value": "5"}}),
+        json!({"fuzzy": false}),
+    ] {
+        query["q"] = json!("graph");
+        let result = admin_search(&app, SEARCH, query.clone(), "miss").await;
+        assert_eq!(admin_search(&app, SEARCH, query, "memory").await, result);
+    }
+
+    let multi = json!({"queries": [
+        {"index": "problems", "q": "graph"},
+        {"index": "problems", "q": "no matches"},
+        {"index": "problems", "q": "NO MATCHES"}
+    ]});
+    let batch = admin_search(&app, "/multi-search", multi, "memory,miss,memory").await;
+    assert_eq!(batch["results"][0], first);
+    assert_hits(&batch["results"][1], 0, &[]);
+    assert_eq!(batch["results"][1], batch["results"][2]);
+}
+
+#[tokio::test]
+async fn cache_isolates_subjects_and_tracks_commits_from_other_instances() {
+    let dir = TempDir::new().unwrap();
+    let reader = setup(&dir).await;
+    let writer = open(&dir).await;
+    let mut a = doc("a", 1, "graph", "alice");
+    a["ownerId"] = json!("alice");
+    let mut b = doc("b", 2, "graph", "bob");
+    b["visible"] = json!(false);
+    post(&writer, DOCUMENTS, ADMIN, json!({"documents": [a, b]})).await;
+    let q = json!({"q": "graph"});
+    for status in ["miss", "memory"] {
+        let all = admin_search(&reader, SEARCH, q.clone(), status).await;
+        assert_hits(&all, 2, &["a", "b"]);
+        assert_hits(&post(&reader, SEARCH, PUBLIC, q.clone()).await, 1, &["a"]);
+        assert_hits(&post(&reader, SEARCH, ALICE, q.clone()).await, 1, &["a"]);
+        assert_hits(&post(&reader, SEARCH, BOB, q.clone()).await, 2, &["a", "b"]);
+    }
+
+    a["_version"] = json!(2);
+    a["visible"] = json!(false);
+    post(&writer, DOCUMENTS, ADMIN, json!({"documents": [a]})).await;
+    assert_hits(&post(&reader, SEARCH, PUBLIC, q.clone()).await, 0, &[]);
+    assert_hits(&post(&reader, SEARCH, ALICE, q.clone()).await, 1, &["a"]);
+    assert_hits(&post(&reader, SEARCH, BOB, q.clone()).await, 1, &["b"]);
+    let updated = admin_search(&reader, SEARCH, q.clone(), "miss").await;
+    assert_eq!(updated["hits"][0]["visible"], false);
+
+    request(
+        &writer,
+        "DELETE",
+        "/indexes/problems/documents/a?version=3",
+        ADMIN,
+        Value::Null,
+        200,
+    )
+    .await;
+    assert_hits(&post(&reader, SEARCH, ALICE, q.clone()).await, 0, &[]);
+    assert_hits(&admin_search(&reader, SEARCH, q, "miss").await, 1, &["b"]);
+}
+
+#[tokio::test]
+async fn disabling_both_cache_layers_bypasses_repeated_searches() {
+    let dir = TempDir::new().unwrap();
+    let app = setup_uncached(&dir).await;
+    let batch = json!({"documents": [doc("a", 1, "graph", "")]});
+    post(&app, DOCUMENTS, ADMIN, batch).await;
+    for _ in 0..2 {
+        let result = admin_search(&app, SEARCH, json!({"q":"graph"}), "bypass").await;
+        assert_hits(&result, 1, &["a"]);
+    }
 }
 
 #[tokio::test]
@@ -449,7 +586,8 @@ async fn korean_morphology_works_before_and_after_optimization() {
 async fn large_index_smoke() {
     use std::time::Instant;
     let dir = TempDir::new().unwrap();
-    let app = setup(&dir).await;
+    // Keep repeated latency samples representative of direct LanceDB searches.
+    let app = setup_uncached(&dir).await;
     let titles = [
         "트리",
         "이진트리순회",
@@ -504,4 +642,114 @@ async fn large_index_smoke() {
             expected, elapsed[5], elapsed[10]
         );
     }
+}
+
+#[tokio::test]
+async fn oversized_pages_are_returned_intact_but_never_cached() {
+    let dir = TempDir::new().unwrap();
+    let app = setup(&dir).await;
+    let mut large = doc("big", 1, "graph", "content");
+    large["unindexed"] = json!("X".repeat(256 * 1024));
+    post(&app, DOCUMENTS, ADMIN, json!({"documents": [large]})).await;
+    for _ in 0..2 {
+        let page = admin_search(&app, SEARCH, json!({"q":"graph"}), "bypass").await;
+        assert_eq!(page["hits"][0], large);
+    }
+}
+
+#[tokio::test]
+async fn unresponsive_redis_does_not_block_search_or_memory_caching() {
+    let dir = TempDir::new().unwrap();
+    // A real listening socket that never replies to any Redis commands.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let cache = CacheConfig {
+        redis_url: Some(format!("redis://{}", listener.local_addr().unwrap())),
+        redis_timeout_ms: 20,
+        ..Default::default()
+    };
+    let app = app_with_cache(dir.path().to_str().unwrap(), ADMIN, keys(), cache)
+        .await
+        .unwrap();
+    request(&app, "POST", "/indexes", ADMIN, config(), 201).await;
+    post(
+        &app,
+        DOCUMENTS,
+        ADMIN,
+        json!({"documents":[doc("a", 1, "graph", "")]}),
+    )
+    .await;
+    let q = json!({"q":"graph"});
+    let page = admin_search(&app, SEARCH, q.clone(), "miss").await;
+    assert_hits(&page, 1, &["a"]);
+    assert_eq!(admin_search(&app, SEARCH, q, "memory").await, page);
+    listener.set_nonblocking(true).unwrap();
+    assert!(
+        listener.accept().is_ok(),
+        "the Redis connection was never attempted"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires TEXTQ_TEST_REDIS_URL for an explicitly selected writable Redis or Valkey"]
+async fn shared_redis_promotes_hits_and_observes_cross_instance_updates() {
+    let dir = TempDir::new().unwrap();
+    let url = std::env::var("TEXTQ_TEST_REDIS_URL").expect("set TEXTQ_TEST_REDIS_URL");
+    let open_cached = |memory_mib| {
+        app_with_cache(
+            dir.path().to_str().unwrap(),
+            ADMIN,
+            keys(),
+            CacheConfig {
+                memory_mib,
+                redis_url: Some(url.clone()),
+                ttl_seconds: 15,
+                ..Default::default()
+            },
+        )
+    };
+    let writer = open_cached(0).await.unwrap();
+    let reader = open_cached(1).await.unwrap();
+    request(&writer, "POST", "/indexes", ADMIN, config(), 201).await;
+    let mut a = doc("a", 1, "graph", "old");
+    post(&writer, DOCUMENTS, ADMIN, json!({"documents":[a]})).await;
+    let q = json!({"q":"graph"});
+    let original = admin_search(&writer, SEARCH, q.clone(), "miss").await;
+    assert_hits(&original, 1, &["a"]);
+    assert_eq!(
+        admin_search(&reader, SEARCH, q.clone(), "redis").await,
+        original
+    );
+    assert_eq!(
+        admin_search(&reader, SEARCH, q.clone(), "memory").await,
+        original
+    );
+    assert_hits(&post(&reader, SEARCH, PUBLIC, q.clone()).await, 1, &["a"]);
+
+    a["_version"] = json!(2);
+    a["visible"] = json!(false);
+    a["content"] = json!("new");
+    post(&writer, DOCUMENTS, ADMIN, json!({"documents":[a]})).await;
+    assert_hits(&post(&reader, SEARCH, PUBLIC, q.clone()).await, 0, &[]);
+    let latest = admin_search(&reader, SEARCH, q.clone(), "miss").await;
+    assert_eq!(latest["hits"][0]["content"], "new");
+    assert_eq!(
+        admin_search(&writer, SEARCH, q.clone(), "redis").await,
+        latest
+    );
+    assert_hits(&post(&writer, SEARCH, PUBLIC, q.clone()).await, 0, &[]);
+    assert_hits(&post(&writer, SEARCH, ALICE, q.clone()).await, 0, &[]);
+    assert_hits(&post(&writer, SEARCH, BOB, q.clone()).await, 1, &["a"]);
+
+    request(
+        &writer,
+        "DELETE",
+        "/indexes/problems/documents/a?version=3",
+        ADMIN,
+        Value::Null,
+        200,
+    )
+    .await;
+    let deleted = admin_search(&reader, SEARCH, q.clone(), "miss").await;
+    assert_hits(&deleted, 0, &[]);
+    assert_eq!(admin_search(&writer, SEARCH, q, "redis").await, deleted);
 }
