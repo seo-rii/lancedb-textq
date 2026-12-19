@@ -1,6 +1,7 @@
 //! A self-hosted HTTP search service with versioned documents and scoped readers.
 
 mod api;
+mod create;
 mod error;
 mod filter;
 mod model;

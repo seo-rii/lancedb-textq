@@ -5,7 +5,7 @@ use axum::{
     extract::{DefaultBodyLimit, FromRequest, Path, Query, Request, State},
     http::{StatusCode, header},
     middleware::{self, Next},
-    response::Response,
+    response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
 use serde::{Deserialize, de::DeserializeOwned};
@@ -59,6 +59,7 @@ struct Service {
     store: Store,
     keys: Vec<(String, Principal)>,
     permits: Semaphore,
+    writer_id: String,
 }
 
 type App = Arc<Service>;
@@ -102,6 +103,7 @@ pub async fn app(uri: &str, master_key: &str, keys: Vec<SearchKey>) -> anyhow::R
         store: Store::connect(uri).await?,
         keys: auth,
         permits: Semaphore::new(16),
+        writer_id: uuid::Uuid::new_v4().to_string(),
     });
     Ok(Router::new()
         .route("/indexes", post(create))
@@ -182,10 +184,13 @@ async fn upsert(
     Extension(who): Extension<Principal>,
     Path(index): Path<String>,
     Body(batch): Body<Documents>,
-) -> Result<Json<WriteStats>> {
+) -> Result<impl IntoResponse> {
     who.admin()?;
-    let collection = app.store.get(&index).await?;
-    Ok(Json(collection.upsert(batch.documents).await?))
+    let collection = app.store.writable(&index).await?;
+    let stats = collection.upsert(batch.documents).await?;
+    // Admin-only, random per process. A load test can distinguish concurrent
+    // requests served by one instance from writes routed to multiple instances.
+    Ok(([("x-textq-writer", app.writer_id.clone())], Json(stats)))
 }
 
 async fn remove(
@@ -197,7 +202,7 @@ async fn remove(
     who.admin()?;
     Ok(Json(
         app.store
-            .get(&index)
+            .writable(&index)
             .await?
             .delete(id, delete.version)
             .await?,
@@ -210,7 +215,7 @@ async fn optimize(
     Path(index): Path<String>,
 ) -> Result<Json<Value>> {
     who.admin()?;
-    app.store.get(&index).await?.optimize().await?;
+    app.store.writable(&index).await?.optimize().await?;
     Ok(Json(json!({"status":"ok"})))
 }
 

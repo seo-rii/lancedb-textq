@@ -1,6 +1,6 @@
 use axum::{
     Json,
-    http::StatusCode,
+    http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
 use serde_json::json;
@@ -15,8 +15,24 @@ impl Error {
         Self(StatusCode::BAD_REQUEST, message.into())
     }
 
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self(StatusCode::CONFLICT, message.into())
+    }
+
+    fn contention(other: lancedb::Error) -> Self {
+        tracing::warn!(error = %other, "concurrent write exceeded retry budget");
+        Self::unavailable("write contention, retry with the same document versions")
+    }
+
     pub fn unavailable(message: impl Into<String>) -> Self {
         Self(StatusCode::SERVICE_UNAVAILABLE, message.into())
+    }
+
+    pub fn unsafe_storage() -> Self {
+        Self(
+            StatusCode::NOT_IMPLEMENTED,
+            "storage does not enforce conditional object creation, writes disabled".into(),
+        )
     }
 
     pub fn unauthorized() -> Self {
@@ -42,6 +58,19 @@ impl Error {
     }
 }
 
+pub fn can_replan(error: &lancedb::Error) -> bool {
+    use lance_core::Error as LanceError;
+    matches!(
+        error,
+        lancedb::Error::Lance {
+            source: LanceError::CommitConflict { .. }
+                | LanceError::RetryableCommitConflict { .. }
+                | LanceError::IncompatibleTransaction { .. }
+                | LanceError::VersionConflict { .. }
+        }
+    )
+}
+
 impl From<lancedb::Error> for Error {
     fn from(error: lancedb::Error) -> Self {
         match error {
@@ -51,6 +80,10 @@ impl From<lancedb::Error> for Error {
             lancedb::Error::TableAlreadyExists { .. } => {
                 Self(StatusCode::CONFLICT, "index already exists".into())
             }
+            other @ lancedb::Error::Lance {
+                source: lance_core::Error::TooMuchWriteContention { .. },
+            } => Self::contention(other),
+            other if can_replan(&other) => Self::contention(other),
             other => Self::internal(other),
         }
     }
@@ -58,6 +91,12 @@ impl From<lancedb::Error> for Error {
 
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
-        (self.0, Json(json!({"error": self.1}))).into_response()
+        let mut response = (self.0, Json(json!({"error": self.1}))).into_response();
+        if self.0 == StatusCode::SERVICE_UNAVAILABLE {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+        }
+        response
     }
 }

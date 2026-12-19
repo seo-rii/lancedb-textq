@@ -8,32 +8,91 @@ use arrow_array::{
     ArrayRef, BooleanArray, Int64Array, RecordBatch, RecordBatchIterator, StringArray,
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use futures::TryStreamExt;
+use lance_core::datatypes::LANCE_UNENFORCED_PRIMARY_KEY_POSITION;
+use lance_io::object_store::ObjectStore;
 use lancedb::{
     Connection, Table,
-    index::{Index, scalar::FtsIndexBuilder},
+    index::{Index, IndexConfig, IndexType, scalar::FtsIndexBuilder},
+    query::{ExecutableQuery, QueryBase, Select},
     table::OptimizeAction,
 };
 use serde_json::Value;
 use tokio::sync::{Mutex, OnceCell, RwLock};
+use uuid::Uuid;
 
 use crate::{
-    error::{Error, Result},
+    error::{self, Error, Result},
     filter,
     model::{self, Attribute, Config, Document, Tokenizer, WriteStats},
     text,
 };
 
 const CONFIG: &str = "textq.config.v1";
+const DOC_KEY: &str = "doc_key";
+
+// Lance retries row conflicts itself. A concurrent schema/index change can
+// instead require planning the entire operation again on a fresh snapshot.
+async fn retry_conflicts<T, F: Future<Output = lancedb::Result<T>>>(
+    mut operation: impl FnMut() -> F,
+) -> lancedb::Result<T> {
+    for delay in [15, 40, 100, 250] {
+        match operation().await {
+            Err(e) if error::can_replan(&e) => {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+            result => return result,
+        }
+    }
+    operation().await
+}
+
+fn installed(current: &[IndexConfig], column: &str, index: &Index) -> bool {
+    let expected = match index {
+        Index::BTree(_) => IndexType::BTree,
+        Index::NGram(_) => IndexType::NGram,
+        Index::FTS(_) => IndexType::FTS,
+        _ => return false,
+    };
+    current
+        .iter()
+        .any(|c| c.columns.len() == 1 && c.columns[0] == column && c.index_type == expected)
+}
 
 pub struct Store {
     db: Connection,
     open: RwLock<HashMap<String, Arc<Collection>>>,
+    checked_storage: OnceCell<()>,
+}
+
+// An XML/S3-compatible endpoint can accept a conditional PUT but silently
+// replace the current manifest. Check using the same Lance storage stack.
+async fn check_conditional_create(uri: &str) -> Result<()> {
+    let (store, base) = ObjectStore::from_uri(uri).await.map_err(Error::internal)?;
+    let path = base.join(format!(".textq-write-check-{}", Uuid::new_v4()));
+    match store.put_if_absent(&path, "1".into()).await {
+        Ok(()) => (),
+        Err(
+            object_store::Error::NotImplemented { .. } | object_store::Error::NotSupported { .. },
+        ) => return Err(Error::unsafe_storage()),
+        Err(e) => return Err(Error::internal(e)),
+    }
+    let second = store.put_if_absent(&path, "2".into()).await;
+    store.delete(&path).await.map_err(Error::internal)?;
+    match second {
+        Err(
+            object_store::Error::AlreadyExists { .. } | object_store::Error::Precondition { .. },
+        ) => Ok(()),
+        Ok(()) | Err(object_store::Error::NotSupported { .. }) => Err(Error::unsafe_storage()),
+        Err(e) => Err(Error::internal(e)),
+    }
 }
 
 pub struct Collection {
     pub config: Config,
     table: Table,
     writer: Mutex<()>,
+    keyed: OnceCell<()>,
     ready: OnceCell<()>,
 }
 
@@ -46,21 +105,38 @@ impl Store {
         Ok(Self {
             db,
             open: RwLock::new(HashMap::new()),
+            checked_storage: OnceCell::new(),
         })
+    }
+
+    async fn check_storage(&self) -> Result<()> {
+        let uri = self.db.uri();
+        if uri.starts_with("gs://") || uri.starts_with("s3://") {
+            self.checked_storage
+                .get_or_try_init(|| check_conditional_create(uri))
+                .await?;
+        }
+        Ok(())
     }
 
     pub async fn create(&self, config: Config) -> Result<()> {
         config.validate()?;
         config.check_models()?;
-        let name = config.name.clone();
-        let table = self
-            .db
-            .create_empty_table(format!("textq_{name}"), schema(&config)?)
+        self.check_storage().await?;
+        // The creation handle has a first-version-only commit handler.
+        // Normal readers and writers open the winner through get().
+        self.db
+            .create_empty_table(format!("textq_{}", config.name), schema(&config)?)
+            .write_options(crate::create::options(self.db.uri()).await?)
             .execute()
             .await?;
-        let collection = Arc::new(Collection::new(config, table));
-        self.open.write().await.insert(name, collection);
         Ok(())
+    }
+
+    pub async fn writable(&self, name: &str) -> Result<Arc<Collection>> {
+        let index = self.get(name).await?;
+        self.check_storage().await?;
+        Ok(index)
     }
 
     pub async fn get(&self, name: &str) -> Result<Arc<Collection>> {
@@ -158,7 +234,12 @@ fn text_columns(config: &Config) -> Vec<TextColumn> {
 
 fn schema(config: &Config) -> Result<SchemaRef> {
     let mut fields = vec![
-        Field::new("doc_key", DataType::Utf8, false),
+        // Match the ON clause exactly. Lance only tracks new-key conflicts
+        // across simultaneous merge_insert commits for a declared key.
+        Field::new(DOC_KEY, DataType::Utf8, false).with_metadata(HashMap::from([(
+            LANCE_UNENFORCED_PRIMARY_KEY_POSITION.to_owned(),
+            "1".to_owned(),
+        )])),
         Field::new("revision", DataType::Int64, false),
         Field::new("deleted", DataType::Boolean, false),
         Field::new("doc_public", DataType::Boolean, false),
@@ -295,12 +376,13 @@ impl Collection {
             config,
             table,
             writer: Mutex::new(()),
+            keyed: OnceCell::new(),
             ready: OnceCell::new(),
         }
     }
 
     fn indexes(&self) -> Vec<(String, Index)> {
-        let mut indexes = vec![("doc_key".into(), Index::BTree(Default::default()))];
+        let mut indexes = vec![(DOC_KEY.into(), Index::BTree(Default::default()))];
         if self.config.number_field.is_some() {
             indexes.push(("doc_number".into(), Index::BTree(Default::default())));
         }
@@ -326,7 +408,7 @@ impl Collection {
             if self
                 .indexes()
                 .iter()
-                .any(|(column, _)| !current.iter().any(|c| c.columns.first() == Some(column)))
+                .any(|(column, index)| !installed(&current, column, index))
             {
                 return Err(Error::unavailable(
                     "index is initializing, retry or run optimize",
@@ -365,17 +447,74 @@ impl Collection {
         .await
     }
 
+    async fn has_document_key(&self) -> Result<bool> {
+        let table = self
+            .table
+            .as_native()
+            .ok_or_else(|| Error::internal("native table required"))?;
+        let manifest = table.manifest().await?;
+        match manifest.schema.unenforced_primary_key().as_slice() {
+            [] => Ok(false),
+            [field] if field.name == DOC_KEY => Ok(true),
+            _ => Err(Error::conflict("index has an incompatible primary key")),
+        }
+    }
+
+    // v0.1 tables predate the key declaration. Only writers migrate them.
+    // Validate keys once because Lance's key metadata does not enforce uniqueness.
+    async fn ensure_document_key(&self) -> Result<()> {
+        self.keyed
+            .get_or_try_init(|| async {
+                if self.has_document_key().await? {
+                    return Ok::<(), Error>(());
+                }
+                let snapshot = self.table.checkout_current().await?;
+                let mut batches = snapshot
+                    .query()
+                    .select(Select::columns(&[DOC_KEY]))
+                    .execute()
+                    .await?;
+                let mut keys = HashSet::new();
+                while let Some(batch) = batches.try_next().await? {
+                    let values = batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .ok_or_else(|| Error::internal("invalid doc_key column"))?;
+                    for id in values.iter().flatten() {
+                        if !keys.insert(id.to_owned()) {
+                            return Err(Error::conflict(
+                                "legacy index has duplicate IDs, rebuild it from source",
+                            ));
+                        }
+                    }
+                }
+                if let Err(e) = self.table.set_unenforced_primary_key([DOC_KEY]).await
+                    && !self.has_document_key().await?
+                {
+                    return Err(e.into());
+                }
+                Ok(())
+            })
+            .await?;
+        Ok(())
+    }
+
     async fn merge(&self, rows: Vec<Row>) -> Result<WriteStats> {
         let total = rows.len() as u64;
         let batch = batch(&self.config, &rows)?;
-        let schema = batch.schema();
-        let reader = RecordBatchIterator::new(std::iter::once(Ok(batch)), schema);
         let _guard = self.writer.lock().await;
-        let mut merge = self.table.merge_insert(&["doc_key"]);
-        merge
-            .when_matched_update_all(Some("source.revision > target.revision".into()))
-            .when_not_matched_insert_all();
-        let stats = merge.execute(Box::new(reader)).await?;
+        self.ensure_document_key().await?;
+        let stats = retry_conflicts(|| {
+            let reader =
+                RecordBatchIterator::new(std::iter::once(Ok(batch.clone())), batch.schema());
+            let mut merge = self.table.merge_insert(&[DOC_KEY]);
+            merge
+                .when_matched_update_all(Some("source.revision > target.revision".into()))
+                .when_not_matched_insert_all();
+            merge.execute(Box::new(reader))
+        })
+        .await?;
         self.ensure_indexes().await?;
         let applied = stats.num_inserted_rows + stats.num_updated_rows;
         Ok(WriteStats {
@@ -388,14 +527,25 @@ impl Collection {
     async fn ensure_indexes(&self) -> Result<()> {
         self.ready
             .get_or_try_init(|| async {
-                let current = self.table.list_indices().await?;
+                let mut current = self.table.list_indices().await?;
                 for (column, index) in self.indexes() {
-                    if !current.iter().any(|c| c.columns.first() == Some(&column)) {
+                    if installed(&current, &column, &index) {
+                        continue;
+                    }
+                    let result = retry_conflicts(|| {
                         self.table
-                            .create_index(&[column.as_str()], index)
+                            .create_index(&[column.as_str()], index.clone())
                             .replace(false)
                             .execute()
-                            .await?;
+                    })
+                    .await;
+                    if let Err(e) = result {
+                        // A peer can finish any of the remaining indexes while
+                        // this process builds one. Confirm the type before reuse.
+                        current = self.table.list_indices().await?;
+                        if !installed(&current, &column, &index) {
+                            return Err(e.into());
+                        }
                     }
                 }
                 Ok::<(), Error>(())
@@ -407,17 +557,127 @@ impl Collection {
     pub async fn optimize(&self) -> Result<()> {
         let _guard = self.writer.lock().await;
         if self.table.count_rows(None).await? != 0 {
+            self.ensure_document_key().await?;
             self.ensure_indexes().await?;
-            self.table
-                .optimize(OptimizeAction::Compact {
+            retry_conflicts(|| {
+                self.table.optimize(OptimizeAction::Compact {
                     options: Default::default(),
                     remap_options: None,
                 })
-                .await?;
-            self.table
-                .optimize(OptimizeAction::Index(Default::default()))
-                .await?;
+            })
+            .await?;
+            retry_conflicts(|| {
+                self.table
+                    .optimize(OptimizeAction::Index(Default::default()))
+            })
+            .await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{http::StatusCode, response::IntoResponse};
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    async fn legacy_table(dir: &TempDir, count: usize) -> Arc<Collection> {
+        let store = Store::connect(dir.path().to_str().unwrap()).await.unwrap();
+        let config = serde_json::from_value(json!({
+            "name":"items", "searchableAttributes":[{"field":"body","type":"fulltext"}]
+        }))
+        .unwrap();
+        // Old versions wrote unkeyed schemas, including for tombstones.
+        let rows = (0..count)
+            .map(|_| Row {
+                key: "deleted".into(),
+                version: 5,
+                document: None,
+            })
+            .collect::<Vec<_>>();
+        let data = batch(&config, &rows).unwrap();
+        let schema = data.schema();
+        let mut fields = schema.fields().to_vec();
+        fields[0] = Arc::new(Field::new(DOC_KEY, DataType::Utf8, false));
+        let legacy = Schema::new_with_metadata(fields, schema.metadata().clone());
+        let data = RecordBatch::try_new(Arc::new(legacy), data.columns().to_vec()).unwrap();
+        store
+            .db
+            .create_table("textq_items", data)
+            .execute()
+            .await
+            .unwrap();
+        store.get("items").await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn simultaneous_upgrades_keep_legacy_tombstones() {
+        let dir = TempDir::new().unwrap();
+        let a = legacy_table(&dir, 1).await;
+        let peer = Store::connect(dir.path().to_str().unwrap()).await.unwrap();
+        let b = peer.get("items").await.unwrap();
+        assert!(!a.has_document_key().await.unwrap());
+        assert!(!b.has_document_key().await.unwrap());
+        tokio::try_join!(a.ensure_document_key(), b.ensure_document_key()).unwrap();
+        for collection in [a, b] {
+            assert!(collection.has_document_key().await.unwrap());
+            let replay = serde_json::from_value(json!({"id":"deleted","_version":4})).unwrap();
+            assert_eq!(collection.upsert(vec![replay]).await.unwrap().ignored, 1);
+            assert_eq!(collection.table.count_rows(None).await.unwrap(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn duplicate_legacy_ids_prevent_mutation_and_key_declaration() {
+        let dir = TempDir::new().unwrap();
+        let collection = legacy_table(&dir, 2).await;
+        let before = collection.table.version().await.unwrap();
+        let Err(error) = collection.delete("other".into(), 1).await else {
+            panic!("duplicate keys must be rejected");
+        };
+        assert_eq!(error.into_response().status(), StatusCode::CONFLICT);
+        assert_eq!(collection.table.version().await.unwrap(), before);
+        assert!(!collection.has_document_key().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn retries_only_replannable_conflicts() {
+        let mut calls = 0;
+        retry_conflicts(|| {
+            calls += 1;
+            std::future::ready(if calls == 1 {
+                Err(lance_core::Error::retryable_commit_conflict_source(1, "race".into()).into())
+            } else {
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls, 2);
+
+        let mut calls = 0;
+        let exhausted = retry_conflicts(|| {
+            calls += 1;
+            std::future::ready(Err::<(), _>(
+                lance_core::Error::too_much_write_contention("busy").into(),
+            ))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(calls, 1);
+        let response = Error::from(exhausted).into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()["retry-after"], "1");
+    }
+
+    #[tokio::test]
+    async fn storage_check_cleans_its_probe() {
+        let dir = TempDir::new().unwrap();
+        check_conditional_create(dir.path().to_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
     }
 }
