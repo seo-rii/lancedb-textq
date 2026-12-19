@@ -12,6 +12,12 @@ Choose the test that answers your question.
 
 Run the commands from the repository root. [`benchmark.py`](../scripts/benchmark.py) sends HTTP requests and [`cloud_usage.py`](../scripts/cloud_usage.py) reads Cloud Monitoring counters for a run. Both use the Python 3.10+ standard library. **Without `--execute`, both scripts print a JSON plan without making network requests or fetching credentials.** Provisioning and deleting cloud resources is up to you.
 
+## Comparing cache settings
+
+We disabled the [search result cache](operations.md#search-result-cache) for the local timing example and the four-server cost estimates. To reproduce that setup, set `TEXTQ_CACHE_MEMORY_MIB=0` and leave `TEXTQ_REDIS_URL` unset **on every TextQ server** before startup. The four-server test fixture already defaults to this configuration. The standard Compose service enables the memory cache by default.
+
+Repeat `--search-only` against the same index with memory alone, then with a shared Redis or Valkey endpoint. Restart the servers after changing settings. To isolate Redis hits, keep the URL and set `TEXTQ_CACHE_MEMORY_MIB=0`. Compare `cacheStatuses` with `warmMs` and storage operations. These six queries repeat frequently. Estimate production hit rates separately with realistic reader scopes, queries and writes. Cache hits still check the latest table version, and `cloud_usage.py` excludes Redis charges.
+
 ## Local volume
 
 Start a disposable server with [Docker Compose](../README.md). Export its `TEXTQ_MASTER_KEY` in the shell where you run the client. Use a trusted HTTPS origin or HTTP on loopback. Each load creates a persistent, randomly named `bench_` index. If the name already exists, the client stops before sending documents. Use a dedicated test volume or bucket.
@@ -66,6 +72,7 @@ One client sent 100 sequential searches per query after warm-up, averaging **44.
 | `ingestIncludingProbeMs`, `optimizeMs` | Ingestion including the checks, then optimization, timed separately. |
 | `warmMs`, `warmReadsPerSecond` | Per-query median and p95, plus sequential throughput. Each request uses a new connection, so latency includes network time and TLS for HTTPS. |
 | `requests`, `statuses` | Total requests and status counts across all phases, including the health check. |
+| `cacheStatuses` | Counts by `x-textq-cache` value across all search responses, including ingestion checks and warm-ups. Missing headers count as `unknown`. |
 
 ## Four local servers
 
@@ -100,6 +107,18 @@ These three runs used four release containers and the same synthetic dataset. On
 | 3 | 133 | 133 | 1,204 | $8.62 |
 
 Using those rates, the cost in USD per million searches is `(Class A count × 5 + Class B count × 0.4) / searches`. Each search listed objects once to check the latest table version. That listing alone costs $5 per million searches in this example. Reads depend on index file layout and cache state. Response bodies from storage to TextQ averaged about 537 KiB per search. The estimate excludes Cloud Run, storage capacity and data transfer.
+
+### Storage requests on cache hits
+
+In a separate emulator run, three local TextQ processes opened the same optimized index of 32,000 synthetic documents. One bypassed the result cache, one used only Redis and one used both tiers. We warmed all six queries, reset the storage counters, then ran each query twice per process. Each process returned identical pages.
+
+| Source | Searches | Listings | Object reads | Response bytes from storage |
+| --- | ---: | ---: | ---: | ---: |
+| LanceDB, cache disabled | 12 | 12 | 110 | 6,574,928 |
+| Redis hits | 12 | 12 | 0 | 192,720 |
+| Memory hits | 12 | 12 | 0 | 192,720 |
+
+All cached requests hit in this test. Both tiers reduced storage response bytes by 97.1% while retaining the version check. Using the example rates above, GCS operations alone would cost about $8.67 per million uncached searches or $5.00 per million hits. Actual savings depend on the hit rate, including how often writes change the snapshot. Account for Redis and compute costs separately.
 
 ## Cloud Run and GCS
 

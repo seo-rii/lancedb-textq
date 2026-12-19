@@ -24,8 +24,12 @@ def invoke(*argv):
     return rc, json.loads(output.getvalue())
 
 
-def response(status, data):
-    return Mock(status=status, read=Mock(return_value=json.dumps(data).encode()))
+def response(status, data, cache_status=None):
+    return Mock(
+        status=status,
+        read=Mock(return_value=json.dumps(data).encode()),
+        getheader=Mock(side_effect={"X-TextQ-Cache": cache_status}.get),
+    )
 
 
 class BenchmarkTests(unittest.TestCase):
@@ -126,11 +130,59 @@ class BenchmarkTests(unittest.TestCase):
                 "--url", URL, "--execute", "--search-only", index, "--documents", "8", "--iterations", "1"
             )
         self.assertEqual((rc, out["index"], out["searchRequests"], out["requests"]), (0, index, 13, 14))
+        # Servers predating the cache header still produce a complete report.
+        self.assertEqual(out["cacheStatuses"], {"unknown": 13})
         self.assertNotIn("ingestIncludingProbeMs", out)
         self.assertEqual(
             [c.args[:2] for c in conn.request.call_args_list],
             [("GET", "/health")] + [("POST", f"/indexes/{index}/search")] * 13,
         )
+
+    def test_cache_statuses_include_probes_and_warmups_and_exclude_other_requests(self):
+        suffix = "b" * 24
+        totals = list(benchmark.cases(8).values())
+        statuses = ["bypass"] + ["miss"] * 6 + ["memory", "redis", "memory", "redis", None, KEY]
+        conn = Mock()
+        conn.getresponse.side_effect = [
+            response(200, {"status": "ok"}, "memory"),
+            response(201, {"name": "bench_" + suffix}),
+            response(200, {"applied": 2}),
+            response(200, {"applied": 2}),
+            response(200, {"total": 1, "hits": [{"id": "probe", "_version": 2}]}, "miss"),
+            response(200, {}),
+            response(200, {"applied": 0, "ignored": 1}),
+            response(200, {"total": 0, "hits": []}, "miss"),
+            response(200, {"applied": 6}),
+            response(200, {"status": "ok"}),
+        ] + [
+            response(200, {"total": n, "hits": [{"id": str(i)} for i in range(n)]}, cache)
+            for n, cache in zip([8, *totals, *totals], statuses, strict=True)
+        ]
+        with (
+            patch.dict(os.environ, TEXTQ_MASTER_KEY=KEY),
+            patch.object(benchmark.secrets, "token_hex", return_value=suffix),
+            patch.object(benchmark.http.client, "HTTPSConnection", return_value=conn),
+        ):
+            rc, out = invoke(
+                "--url", URL, "--execute", "--documents", "8", "--writers", "2", "--iterations", "1"
+            )
+        self.assertEqual((rc, out["searchRequests"]), (0, 13))
+        self.assertEqual(
+            out["cacheStatuses"], {"miss": 8, "memory": 2, "redis": 2, "bypass": 1, "unknown": 2}
+        )
+        self.assertNotIn(KEY, json.dumps(out))
+
+    def test_failed_search_counts_only_safe_cache_statuses(self):
+        conn = Mock()
+        conn.getresponse.side_effect = [response(200, {"status": "ok"}), response(503, {}, KEY)]
+        with (
+            patch.dict(os.environ, TEXTQ_MASTER_KEY=KEY),
+            patch.object(benchmark.http.client, "HTTPSConnection", return_value=conn),
+        ):
+            rc, out = invoke("--url", URL, "--execute", "--search-only", "bench_" + "0" * 24)
+        self.assertEqual(rc, 1)
+        self.assertEqual(out["cacheStatuses"], {"unknown": 1})
+        self.assertNotIn(KEY, json.dumps(out))
 
     def test_invalid_results_are_failures(self):
         for result in [{"total": 1, "hits": []}, {"total": 2, "hits": [{"id": "x"}] * 2}]:
@@ -143,7 +195,7 @@ class BenchmarkTests(unittest.TestCase):
         args = benchmark.parse_args(["--url", URL, "--writers", "2", "--require-multiple-instances"])
         for writers, expected in [(["one", "one", "other"], 1), ([None, None], None), (["one", "two"], 2)]:
             report = {"index": "bench", "expectedTotals": {}}
-            client = Mock(writer_ids=writers)
+            client = Mock(writer_ids=writers, records=[])
             client.call.side_effect = [{"status": "ok"}, {"name": "bench"}, {"status": "ok"}]
             with (
                 self.subTest(writers=writers),

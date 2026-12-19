@@ -134,11 +134,15 @@ class Client:
             headers["Authorization"] = "Bearer " + self.key
         body = json.dumps(payload, ensure_ascii=False).encode() if payload is not None else b""
         status, raw = "transport_error", b""
+        cache_status = None
         try:
             with closing(connection(self.url.hostname, self.url.port, timeout=300)) as conn:
                 conn.request(method, path, body, headers)
                 response = conn.getresponse()
                 status = str(response.status)
+                if method == "POST" and path.endswith("/search"):
+                    value = response.getheader("X-TextQ-Cache")
+                    cache_status = value if value in ("memory", "redis", "miss", "bypass") else "unknown"
                 require(response.status == expected, f"{method} {path} returned HTTP {status}")
                 if method == "POST" and path.endswith("/documents"):
                     self.writer_ids.append(response.getheader("X-TextQ-Writer"))
@@ -149,7 +153,12 @@ class Client:
         except (OSError, http.client.HTTPException, ValueError):
             raise Failure(f"request or JSON decoding failed for {method} {path}") from None
         finally:
-            self.records.append((status, len(body), len(raw)))
+            self.records.append((status, len(body), len(raw), cache_status))
+
+
+def cache_statuses(records):
+    # Include probe searches and warm-ups even though only measured reads contribute to warmMs.
+    return Counter(row[3] for row in records if row[3] is not None)
 
 
 def document(i):
@@ -279,6 +288,7 @@ def benchmark(client, report, args):
             times.append(elapsed)
     report["warmReadsPerSecond"] = round(len(samples) * args.iterations / (time.perf_counter() - start), 2)
     report["searchRequests"] = 1 + len(samples) * (args.iterations + 1)
+    report["cacheStatuses"] = cache_statuses(client.records)
     report["warmMs"] = {
         q: {
             "median": round(statistics.median(times), 2),
@@ -311,6 +321,7 @@ def main(argv=None):
             report["status"] = "ok"
         except Failure as error:
             report.update(status="failed", error=str(error))
+            report["cacheStatuses"] = cache_statuses(client.records) if client else {}
         records = client.records if client else []
         report["finishedAt"] = datetime.now(timezone.utc).isoformat()
         report["elapsedMs"] = round((time.perf_counter() - start) * 1000, 2)
