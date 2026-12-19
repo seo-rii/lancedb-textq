@@ -1,0 +1,683 @@
+openapi: 3.1.0
+info:
+  title: lancedb-textq
+  version: 0.1.0
+  license:
+    name: MIT
+    identifier: MIT
+  description: >-
+    Search JSON documents in LanceDB. Use the admin key for management.
+    For searches, use a reader key scoped to the requested indexes.
+    JSON bodies are limited to 8 MiB. The server also checks UTF-8 byte
+    limits, field names, and the index-specific document shape.
+externalDocs:
+  description: HTTP examples and ranking rules
+  url: https://github.com/seo-rii/lancedb-textq/blob/main/docs/api.md
+servers:
+  - url: http://127.0.0.1:8080
+    description: Local Docker Compose
+security:
+  - bearer: []
+tags:
+  - name: Health
+  - name: Indexes
+  - name: Documents
+  - name: Search
+paths:
+  /health:
+    get:
+      tags: [Health]
+      operationId: health
+      summary: Check that the HTTP process is responding
+      description: Storage and dictionary readiness are checked when opening an index.
+      security: []
+      responses:
+        '200':
+          $ref: '#/components/responses/Ok'
+  /indexes:
+    post:
+      tags: [Indexes]
+      operationId: createIndex
+      summary: Create an index with an immutable definition
+      description: Requires the admin key. An existing index is never replaced.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Index'
+            example:
+              name: problems
+              primaryKey: id
+              numberField: number
+              searchableAttributes:
+                - {field: title, type: substring, koreanInitials: true, ignoreSpaces: true}
+                - {field: content, type: fulltext, tokenizer: ko-dic}
+              filterableAttributes: [tags, difficulty]
+              sortableAttributes: [number, difficulty]
+              access: {publicField: visible, ownerField: ownerId}
+      responses:
+        '201':
+          description: Index created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [name]
+                properties:
+                  name:
+                    $ref: '#/components/schemas/IndexName'
+              example: {name: problems}
+        '400':
+          $ref: '#/components/responses/Invalid'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '501':
+          $ref: '#/components/responses/UnsupportedStorage'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /indexes/{index}:
+    get:
+      tags: [Indexes]
+      operationId: getIndex
+      summary: Read an index definition with defaults applied
+      description: Requires the admin key.
+      parameters:
+        - $ref: '#/components/parameters/Index'
+      responses:
+        '200':
+          description: Stored configuration
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Index'
+        '400':
+          $ref: '#/components/responses/Invalid'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /indexes/{index}/documents:
+    post:
+      tags: [Documents]
+      operationId: upsertDocuments
+      summary: Insert or replace whole documents in a batch
+      description: >-
+        Requires the admin key. A higher version wins per ID. Use the original
+        versions when retrying. The first batch also builds search indexes.
+      parameters:
+        - $ref: '#/components/parameters/Index'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [documents]
+              additionalProperties: false
+              properties:
+                documents:
+                  type: array
+                  minItems: 1
+                  maxItems: 1000
+                  description: Each document must have a distinct primary key in the batch.
+                  items:
+                    $ref: '#/components/schemas/Document'
+            example:
+              documents:
+                - id: p1
+                  _version: 1
+                  number: 101
+                  title: 그래프 탐색
+                  content: 그래프를 너비 우선 탐색으로 순회한다.
+                  tags: [graph, bfs]
+                  difficulty: 2
+                  visible: true
+      responses:
+        '200':
+          description: Counts of changed and ignored documents
+          headers:
+            X-TextQ-Writer:
+              description: Random ID of the serving process
+              schema: {type: string, format: uuid}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WriteStats'
+              example: {applied: 1, ignored: 0}
+        '400':
+          $ref: '#/components/responses/Invalid'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '501':
+          $ref: '#/components/responses/UnsupportedStorage'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /indexes/{index}/documents/{id}:
+    delete:
+      tags: [Documents]
+      operationId: deleteDocument
+      summary: Record a deletion at a specific version
+      description: >-
+        Requires the admin key. The version is retained even if the document
+        was never inserted. A later write must have a higher version to restore it.
+      parameters:
+        - $ref: '#/components/parameters/Index'
+        - name: id
+          in: path
+          required: true
+          description: URL-encode the string form of the primary key as one path segment.
+          schema: {type: string, minLength: 1, maxLength: 256}
+          example: p1
+        - name: version
+          in: query
+          required: true
+          schema:
+            $ref: '#/components/schemas/Version'
+          example: 2
+      responses:
+        '200':
+          description: A new deletion applies once. A stale or repeated version is ignored.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WriteStats'
+              example: {applied: 1, ignored: 0}
+        '400':
+          $ref: '#/components/responses/Invalid'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '501':
+          $ref: '#/components/responses/UnsupportedStorage'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /indexes/{index}/optimize:
+    post:
+      tags: [Indexes]
+      operationId: optimizeIndex
+      summary: Compact data files and refresh search indexes
+      description: Requires the admin key. Previous table versions are retained.
+      parameters:
+        - $ref: '#/components/parameters/Index'
+      responses:
+        '200':
+          $ref: '#/components/responses/Ok'
+        '400':
+          $ref: '#/components/responses/Invalid'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '501':
+          $ref: '#/components/responses/UnsupportedStorage'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /indexes/{index}/search:
+    post:
+      tags: [Search]
+      operationId: search
+      summary: Search one index
+      description: Requires a reader key for this index or the admin key.
+      parameters:
+        - $ref: '#/components/parameters/Index'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Search'
+            example:
+              q: ㄱㄹㅍ
+              filter:
+                and:
+                  - {field: tags, op: in, value: [graph, tree]}
+                  - {field: difficulty, op: gte, value: 2}
+              sort: ['difficulty:desc', 'number:asc']
+              limit: 10
+              fuzzy: false
+      responses:
+        '200':
+          description: Visible matches from one table snapshot
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Results'
+              example:
+                hits:
+                  - id: p1
+                    _version: 1
+                    number: 101
+                    title: 그래프 탐색
+                    content: 그래프를 너비 우선 탐색으로 순회한다.
+                    tags: [graph, bfs]
+                    difficulty: 2
+                    visible: true
+                total: 1
+                offset: 0
+                limit: 10
+                fuzzy: false
+        '400':
+          $ref: '#/components/responses/Invalid'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /multi-search:
+    post:
+      tags: [Search]
+      operationId: multiSearch
+      summary: Search up to ten indexes or queries in request order
+      description: The supplied key must cover every index. Each query gets its own snapshot.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [queries]
+              additionalProperties: false
+              properties:
+                queries:
+                  type: array
+                  minItems: 1
+                  maxItems: 10
+                  items:
+                    $ref: '#/components/schemas/IndexedSearch'
+            example:
+              queries:
+                - {index: problems, q: ㄱㄹㅍ}
+                - {index: problems, q: '101'}
+      responses:
+        '200':
+          description: One result per query in input order
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [results]
+                properties:
+                  results:
+                    type: array
+                    minItems: 1
+                    maxItems: 10
+                    items:
+                      $ref: '#/components/schemas/Results'
+        '400':
+          $ref: '#/components/responses/Invalid'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+        '500':
+          $ref: '#/components/responses/Internal'
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+      description: Static TextQ admin or reader key. Reader keys have a fixed scope.
+  parameters:
+    Index:
+      name: index
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/IndexName'
+      example: problems
+  schemas:
+    IndexName:
+      type: string
+      pattern: '^[a-z][a-z0-9_-]{0,63}$'
+    Field:
+      type: string
+      minLength: 1
+      maxLength: 128
+      pattern: '\S'
+      not:
+        const: _version
+      description: A literal top-level key, at most 128 UTF-8 bytes, with no control characters.
+    FieldList:
+      type: array
+      maxItems: 32
+      uniqueItems: true
+      default: []
+      items:
+        $ref: '#/components/schemas/Field'
+    Index:
+      type: object
+      additionalProperties: false
+      required: [name, searchableAttributes]
+      properties:
+        name:
+          $ref: '#/components/schemas/IndexName'
+        primaryKey:
+          $ref: '#/components/schemas/Field'
+          default: id
+        numberField:
+          description: Field to match exactly for queries containing only ASCII digits.
+          anyOf:
+            - $ref: '#/components/schemas/Field'
+            - type: 'null'
+        searchableAttributes:
+          type: array
+          description: Each pair of field and search type must be distinct.
+          minItems: 1
+          maxItems: 8
+          items:
+            oneOf:
+              - $ref: '#/components/schemas/Substring'
+              - $ref: '#/components/schemas/Fulltext'
+        filterableAttributes:
+          $ref: '#/components/schemas/FieldList'
+        sortableAttributes:
+          $ref: '#/components/schemas/FieldList'
+        access:
+          description: >-
+            Omit to make every active document visible to readers of this index.
+            Otherwise a reader needs a true public field or a matching owner.
+          anyOf:
+            - $ref: '#/components/schemas/Access'
+            - type: 'null'
+    Access:
+      type: object
+      additionalProperties: false
+      required: [publicField]
+      properties:
+        publicField:
+          $ref: '#/components/schemas/Field'
+        ownerField:
+          description: Must differ from publicField. Compared with the reader's subject.
+          anyOf:
+            - $ref: '#/components/schemas/Field'
+            - type: 'null'
+    Substring:
+      type: object
+      required: [type, field]
+      additionalProperties: false
+      properties:
+        type: {type: string, const: substring}
+        field:
+          $ref: '#/components/schemas/Field'
+        ignoreSpaces:
+          type: boolean
+          default: false
+          description: Also match compact queries with at least four Hangul syllables.
+        koreanInitials: {type: boolean, default: false}
+    Fulltext:
+      type: object
+      required: [type, field]
+      additionalProperties: false
+      properties:
+        type: {type: string, const: fulltext}
+        field:
+          $ref: '#/components/schemas/Field'
+        tokenizer:
+          type: string
+          enum: [simple, ko-dic]
+          default: simple
+          description: ko-dic requires the Korean dictionary on every server.
+    Int64:
+      type: integer
+      format: int64
+      minimum: -9223372036854775808
+      maximum: 9223372036854775807
+    Version:
+      type: integer
+      format: int64
+      minimum: 1
+      maximum: 9223372036854775807
+      description: Monotonically increasing revision assigned by the source for this document.
+    Document:
+      type: object
+      required: [_version]
+      minProperties: 2
+      description: >-
+        Include the configured primary key (id by default) as an integer or a
+        nonblank string of up to 256 UTF-8 bytes. Its string form identifies the
+        document. Searchable fields are strings. Hits include the entire input
+        document. Dynamic field requirements are checked against the index.
+      properties:
+        _version:
+          $ref: '#/components/schemas/Version'
+      additionalProperties: true
+    WriteStats:
+      type: object
+      required: [applied, ignored]
+      properties:
+        applied: {type: integer, minimum: 0}
+        ignored: {type: integer, minimum: 0}
+    Scalar:
+      description: Strings are limited to 1024 UTF-8 bytes. Equality preserves type and case.
+      oneOf:
+        - type: string
+          maxLength: 1024
+        - type: boolean
+        - $ref: '#/components/schemas/Int64'
+    Filter:
+      description: >-
+        Only declared filterable fields are allowed. The complete expression
+        may have at most 8 levels, 64 nodes and 256 comparison values.
+      oneOf:
+        - type: object
+          required: [and]
+          additionalProperties: false
+          properties:
+            and:
+              $ref: '#/components/schemas/Clauses'
+        - type: object
+          required: [or]
+          additionalProperties: false
+          properties:
+            or:
+              $ref: '#/components/schemas/Clauses'
+        - type: object
+          required: [field, op, value]
+          additionalProperties: false
+          properties:
+            field:
+              $ref: '#/components/schemas/Field'
+            op: {type: string, const: eq}
+            value:
+              $ref: '#/components/schemas/Scalar'
+        - type: object
+          required: [field, op, value]
+          additionalProperties: false
+          properties:
+            field:
+              $ref: '#/components/schemas/Field'
+            op: {type: string, enum: [in, all]}
+            value:
+              type: array
+              minItems: 1
+              maxItems: 256
+              items:
+                $ref: '#/components/schemas/Scalar'
+        - type: object
+          required: [field, op, value]
+          additionalProperties: false
+          properties:
+            field:
+              $ref: '#/components/schemas/Field'
+            op: {type: string, enum: [gt, gte, lt, lte]}
+            value:
+              $ref: '#/components/schemas/Int64'
+    Clauses:
+      type: array
+      minItems: 1
+      maxItems: 63
+      items:
+        $ref: '#/components/schemas/Filter'
+    SearchFields:
+      type: object
+      properties:
+        q:
+          type: string
+          default: ''
+          maxLength: 1024
+          pattern: '^[^\u0000]*$'
+          description: At most 1024 UTF-8 bytes and 16 terms. An empty query lists accessible documents.
+        filter:
+          anyOf:
+            - $ref: '#/components/schemas/Filter'
+            - type: 'null'
+        sort:
+          type: array
+          maxItems: 8
+          uniqueItems: true
+          default: []
+          description: Distinct sortable fields in priority order. Missing values always come last.
+          items:
+            type: string
+            pattern: '^[^:]+:(asc|desc)$'
+        offset: {type: integer, minimum: 0, maximum: 100000, default: 0}
+        limit: {type: integer, minimum: 1, maximum: 100, default: 20}
+        fuzzy:
+          type: boolean
+          default: true
+          description: Allow a spelling fallback on eligible single words when the first pass has no hits.
+    Search:
+      type: object
+      allOf:
+        - $ref: '#/components/schemas/SearchFields'
+      unevaluatedProperties: false
+    IndexedSearch:
+      type: object
+      allOf:
+        - $ref: '#/components/schemas/SearchFields'
+      required: [index]
+      properties:
+        index:
+          $ref: '#/components/schemas/IndexName'
+      unevaluatedProperties: false
+    Results:
+      type: object
+      required: [hits, total, offset, limit, fuzzy]
+      properties:
+        hits:
+          type: array
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/Document'
+        total:
+          type: integer
+          minimum: 0
+          description: Distinct matches after access checks and filters, before pagination.
+        offset: {type: integer, minimum: 0, maximum: 100000}
+        limit: {type: integer, minimum: 1, maximum: 100}
+        fuzzy:
+          type: boolean
+          description: True only when the fallback found matches.
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: {type: string}
+  responses:
+    Ok:
+      description: Success
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [status]
+            properties:
+              status: {type: string, const: ok}
+          example: {status: ok}
+    Invalid:
+      description: Invalid body, parameters, index definition or query
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+        text/plain:
+          schema: {type: string}
+    Unauthorized:
+      description: Missing or invalid bearer key
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Forbidden:
+      description: The key lacks admin or index access
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    NotFound:
+      description: The requested index does not exist
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Conflict:
+      description: An index already exists or legacy data needs migration
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    UnsupportedStorage:
+      description: The object store failed the conditional creation check
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Unavailable:
+      description: Busy process, write conflict, index initialization or missing dictionary
+      headers:
+        Retry-After:
+          description: Suggested delay in seconds
+          schema: {type: integer, const: 1}
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Internal:
+      description: Internal storage or search failure
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
