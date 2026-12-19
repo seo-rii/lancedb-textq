@@ -1,0 +1,179 @@
+# Operating TextQ
+
+[Home](../README.md) · **English** · [한국어](operations.ko.md)
+
+Each TextQ index is a Lance table containing the index definition, documents, revisions and derived search data. Pick a durable storage location before loading data. Keep the original documents and their change history available for recovery.
+
+| Deployment | Storage choice | What to check |
+| --- | --- | --- |
+| Single Docker host | The named volume in [compose.yaml](../compose.yaml) | Reuse the Compose project name and back up the volume. |
+| Native processes on one host | A shared absolute directory | All processes must see the same files and support atomic commits. |
+| Replicas on different hosts | Direct `gs://` or `s3://` URI | Verify conditional writes, read and list consistency, credentials and latency. |
+
+## Configuration
+
+TextQ reads its configuration at startup. Apply changes by restarting the binary or recreating the container with the new environment.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `TEXTQ_MASTER_KEY` | Required | Single administrator key for all indexes and operations. |
+| `TEXTQ_SEARCH_KEYS` | `[]` | JSON array of read-only keys, allowed indexes and optional subjects. |
+| `TEXTQ_URI` | `./data` for the binary, `/data` in the image | Database directory or object store URI. Relative paths use the working directory. |
+| `LANCE_LANGUAGE_MODEL_HOME` | `/opt/textq/models` in the image | Root containing `lindera/ko-dic/config.yml`. Set explicitly for native Korean full-text search. |
+| `PORT` | `8080` | HTTP port on all IPv4 interfaces inside the process's network namespace. |
+| `TEXTQ_PORT` | `8080` | Host port in the supplied Compose file only. |
+| `RUST_LOG` | `lancedb_textq=info` | Rust tracing filter. |
+
+### Keys and document visibility
+
+For an isolated local test, generate an administrator key and two readers for the [sample index](../examples/index.json). Run the commands in one shell from the repository root.
+
+```sh
+export TEXTQ_MASTER_KEY="$(openssl rand -hex 32)"
+export READER_KEY="$(openssl rand -hex 32)"
+export OWNER_KEY="$(openssl rand -hex 32)"
+export TEXTQ_SEARCH_KEYS="$(printf \
+  '[{"key":"%s","indexes":["problems"]},{"key":"%s","indexes":["problems"],"subject":"author"}]' \
+  "$READER_KEY" "$OWNER_KEY")"
+```
+
+The keys must be distinct and contain 16–512 visible ASCII characters without spaces. Each reader needs at least one valid index name. With the unmodified [sample documents](../examples/documents.json), a search with an empty query returns two public documents for `READER_KEY`. The `OWNER_KEY` reader has the subject `author` and also sees the private draft, for a total of three.
+
+A key's subject comes from server configuration. Anyone holding that key gets its full access. Keep administrator and user-specific keys in a trusted backend. If you omit `access` from an index definition, every reader authorized for that index can see all live documents. Every hit contains the entire submitted document. Omit sensitive fields during ingestion.
+
+For production, use your runtime's secret manager. Avoid logging environment values, expanded Compose configuration, authorization headers and document payloads. To rotate a reader, add its replacement alongside it on every instance, migrate the clients, then remove the original everywhere. The server accepts one administrator key at a time. Coordinate administrator rotation with all writers.
+
+## Running on one host
+
+### Docker Compose
+
+With the environment above, start the service and check the process.
+
+```sh
+export TEXTQ_PORT=8080
+export URL="http://127.0.0.1:$TEXTQ_PORT"
+docker compose config --quiet
+docker compose up --build -d
+docker compose ps
+curl -fsS --retry 10 --retry-connrefused "$URL/health"
+```
+
+On a fresh database, [create the sample index](api.md#create-an-index) and [load its documents](api.md#insert-or-replace-documents) using the keys from this session. To check visibility, send the same query with each reader key and compare `total`.
+
+```sh
+(
+  for key in "$READER_KEY" "$OWNER_KEY"
+  do
+    printf 'Authorization: Bearer %s\n' "$key" |
+      curl -fsS -H @- -H 'Content-Type: application/json' \
+        "$URL/indexes/problems/search" -d '{"q":""}'
+    printf '\n'
+  done
+)
+```
+
+The supplied configuration publishes HTTP on the host's loopback address and mounts `textq-data` at `/data`. The [image](../Dockerfile) runs as UID and GID `10001`. Grant that identity access if you supply a bind mount. Keep the same Compose project name when restarting. A different project can select a new volume and make existing indexes appear missing.
+
+Use `docker compose down` to stop and remove the service while keeping the named volume. **Adding `--volumes` removes the project's data volume.** See [Docker's shutdown options](https://docs.docker.com/reference/cli/docker/compose/down/). Keep `TEXTQ_MASTER_KEY` available when running Compose commands because Compose validates the configuration each time.
+
+### Native binary and Korean dictionary
+
+Prepare the [build prerequisites](../CONTRIBUTING.md) and set the keys first. If Compose is already running, choose a different `PORT` for the binary. The binary listens on `0.0.0.0`, so restrict inbound access on the host. Use TLS termination and request limits at a trusted proxy when offering remote access.
+
+```sh
+export TEXTQ_URI="$PWD/data"
+export LANCE_LANGUAGE_MODEL_HOME="$PWD/.models"
+./scripts/install-ko-dic.sh
+cargo run --release --locked
+```
+
+The [installer](../scripts/install-ko-dic.sh) uses Python 3, verifies download checksums and records an absolute dictionary path. Install at the final runtime path. If the installer refuses to overwrite a directory, select a fresh model root and reinstall. Use the same dictionary on each replica. The image already includes it. Substring matching, Hangul initials and `simple` full-text search work without it.
+
+The default build includes GCS and S3 support. For local storage only, use `cargo run --release --locked --no-default-features`. On Unix, Ctrl+C or `SIGTERM` initiates graceful shutdown. Allow time for in-flight requests to finish.
+
+## Object storage and serverless deployments
+
+Use a dedicated prefix with the same URI, key configuration and dictionary across replicas. Grant the runtime identity the necessary object read, list, create and delete permissions. Supply provider credentials through the runtime. See [Lance object store configuration](https://lance.org/guide/object_store/) for provider options.
+
+Set one storage target in the **server process**. For Google Cloud Storage, replace the example bucket name.
+
+```sh
+export TEXTQ_URI=gs://example-bucket/textq
+```
+
+For an S3-compatible endpoint, set the endpoint and region to match the service.
+
+```sh
+export TEXTQ_URI=s3://example-bucket/textq
+export AWS_ENDPOINT=https://s3.example.org
+export AWS_REGION=us-east-1
+```
+
+The supplied Compose service passes only the two TextQ key settings from the host into the container. To use a different URI with Compose, include an override such as `compose.storage.yaml` alongside `compose.yaml` and explicitly supply any provider-specific settings and runtime credentials as well.
+
+```yaml
+services:
+  textq:
+    environment:
+      TEXTQ_URI: "${TEXTQ_URI:?Set a storage URI}"
+```
+
+Validate the merged configuration with `docker compose -f compose.yaml -f compose.storage.yaml config --quiet`. Use the same file arguments for subsequent Compose commands. Changing the URI selects another database. Existing data stays in its original location.
+
+### Storage requirements
+
+The backend must provide consistent reads and listings and atomic creation of an object only if absent. Before a process first writes to GCS or S3, it creates `.textq-write-check-<UUID>` under the configured prefix, checks that a second conditional creation fails and deletes the probe. Reads skip this check. A backend that silently overwrites the probe receives no table writes from that request. This check alone cannot establish correct behavior under concurrency.
+
+For Cloud Run, use the direct `gs://` URI. Files in the container's writable filesystem disappear when the instance stops, as described in the [runtime contract](https://docs.cloud.google.com/run/docs/container-contract). Allow Cloud Run to set `PORT`. For a private service, send the [Cloud Run ID token](https://docs.cloud.google.com/run/docs/authenticating/service-to-service) in `X-Serverless-Authorization` and the TextQ key in `Authorization`, each with the `Bearer ` prefix.
+
+Local validation covered a filesystem, a GCS XML API emulator and S3-compatible RustFS. Test representative data and concurrent writes with your actual provider before switching traffic. The [benchmark guide](benchmark.md) separates local results from Cloud Run and GCS measurement procedures.
+
+## Writing and maintaining indexes
+
+- **Concurrent writers** share an index through Lance commits. A process serializes writes per index. Across processes, TextQ uses the declared document key to detect conflicting merges and retries eligible conflicts. Use the TextQ API for every write. The Lance key declaration alone does not enforce uniqueness.
+- **Retries** must preserve the original document IDs, payloads and `_version` values. Use an increasing positive integer per ID from the source, including for deletions. An equal or older version is ignored. A newer update can restore a deleted document.
+- **Initial indexing** happens after the first data commit. A peer can return HTTP 503 during this interval. If a writer stops after committing, retry the original batch or run `optimize` to finish indexing. A successful replay can report every document as `ignored`.
+- **Maintenance** is explicit. Later writes are searchable before optimization. After a bulk load or when frequent changes slow queries, compact files and update indexes. The request waits for completion. Allow enough time in the client and any proxy.
+
+For the existing `problems` index, the [API](api.md) returns `{"status":"ok"}` on successful optimization.
+
+```sh
+printf 'Authorization: Bearer %s\n' "$TEXTQ_MASTER_KEY" |
+  curl -fsS -X POST -H @- "$URL/indexes/problems/optimize"
+```
+
+Deletion records a versioned tombstone. Previous table versions can still contain the document. Optimization does not purge old versions. Include historical data and backups in your retention plan. Deleting individual Lance files by age can break active tables.
+
+### Upgrading older tables
+
+1. Stop all older writers and wait for pending writes to finish. Preserve a consistent backup before upgrading.
+2. Start the new version. The first document mutation, or `optimize` on a nonempty index, checks for the internal document key. If missing, TextQ scans IDs, including tombstones, and declares the key after checking uniqueness. Allow temporary memory proportional to the ID set.
+3. If TextQ reports duplicate IDs or an incompatible key with HTTP 409, keep the original table intact and rebuild from the source. Verify sample searches and versioned updates before resuming traffic.
+
+### Recovery and rebuilding
+
+An index definition is fixed at creation. For schema, tokenizer or visibility changes, create a new index name and plan the switch in your application.
+
+1. Save the original definition with `GET /indexes/{index}`. Pause writes or record a consistent source snapshot and its change-stream position.
+2. Load the new index in batches of up to 1,000 documents and 8 MiB per request. Preserve versions and replay deletions so delayed events cannot recreate removed documents.
+3. Catch up on changes and run `optimize`. Compare counts and representative searches as both administrator and scoped readers. Test private and deleted records explicitly.
+4. Update reader scopes on every replica and switch reads and writes together. Keep the old index until rollback is no longer needed. Replay intervening changes before switching back.
+
+For a storage-level backup, pause all writers and maintenance, then snapshot the full database directory or prefix. Restore into a separate location and verify it before changing `TEXTQ_URI`. Keep keys and model configuration available separately.
+
+## Health and troubleshooting
+
+`GET /health` returns `{"status":"ok"}` when the process responds. Check a known document with a scoped search to verify the storage path, index and permissions. Record response status, latency and retry counts in the caller or proxy.
+
+| Symptom | Action |
+| --- | --- |
+| Startup fails | Check key length, key uniqueness, reader JSON and `PORT`. Inspect local logs with `docker compose logs --tail 50 textq` and redact before sharing. |
+| HTTP 401 or 403 | Check the bearer key, allowed index names and whether the operation requires the administrator. |
+| HTTP 404 after restart | Check the URI, working directory and Compose project name before creating anything. |
+| HTTP 409 on creation | Another request may have succeeded. Read the definition and verify it matches the intended schema. |
+| HTTP 501 on writes | Use a backend that honors conditional creation. Check the provider's behavior with concurrent clients. |
+| HTTP 503 | Inspect the message. Restore missing `ko-dic` files, complete initial indexing or reduce concurrency. Honor `Retry-After` and use bounded backoff for transient errors. |
+| HTTP 500 | Inspect server logs, storage permissions and available space. Determine whether data was committed before retrying with the same versions. |
+| Slow queries | Measure broad queries, large offsets and storage round trips. Exact totals require processing matching row IDs even for short pages. |
+
+Each process admits 16 authenticated requests at once. Additional requests receive HTTP 503. A search uses one table snapshot, while later page requests can observe new commits.
