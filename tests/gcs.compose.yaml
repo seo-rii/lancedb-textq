@@ -1,0 +1,56 @@
+# Self-contained fixture. All ports are private to the emulator's network namespace.
+x-env: &env
+  TEXTQ_URI: gs://textq-test/isolated
+  TEXTQ_MASTER_KEY: &key local-test-fixture-only
+  GOOGLE_BASE_URL: http://127.0.0.1:4444
+  GOOGLE_ALLOW_HTTP: "true"
+  GOOGLE_SKIP_SIGNATURE: "true"
+  GOOGLE_SERVICE_ACCOUNT_KEY: '{"gcs_base_url":"http://127.0.0.1:4444","disable_oauth":true,"private_key":"","private_key_id":"","client_email":""}'
+  TOKIO_WORKER_THREADS: 2
+  RAYON_NUM_THREADS: 2
+
+x-worker: &worker
+  image: ${TEXTQ_TEST_IMAGE:-lancedb-textq:local}
+  pull_policy: never
+  network_mode: service:gcs
+  depends_on:
+    probe:
+      condition: service_healthy
+  read_only: true
+  tmpfs: [/tmp]
+
+services:
+  gcs:
+    image: shiroemons/gcs-mimic@sha256:615c9f02fe4819b089a62339224780265184134ed44d9b47ecfb63b64108468a
+    network_mode: none
+    command: ["--scheme", "http", "--buckets", "textq-test"]
+  probe:
+    image: python:3.11-slim-bookworm@sha256:239247b4474bd06f64928957080b8b3f0e6b889288c1d1c9cbe77ad489628254
+    network_mode: service:gcs
+    read_only: true
+    working_dir: /check
+    environment:
+      TEXTQ_MASTER_KEY: *key
+      PYTHONPATH: /check/scripts
+    command: ["python3", "-Bu", "gcs_cluster.py"]
+    volumes:
+      - ./gcs_cluster.py:/check/gcs_cluster.py:ro
+      - ../scripts/benchmark.py:/check/scripts/benchmark.py:ro
+      - ../scripts/cloud_usage.py:/check/scripts/cloud_usage.py:ro
+    healthcheck:
+      test: ["CMD", "python3", "-Bc", "import socket; socket.create_connection(('127.0.0.1',4444),1).close()"]
+      interval: 2s
+      timeout: 4s
+      retries: 15
+  first:
+    <<: *worker
+    environment: {<<: *env, PORT: 8200}
+  second:
+    <<: *worker
+    environment: {<<: *env, PORT: 8201}
+  third:
+    <<: *worker
+    environment: {<<: *env, PORT: 8202}
+  fourth:
+    <<: *worker
+    environment: {<<: *env, PORT: 8203}
