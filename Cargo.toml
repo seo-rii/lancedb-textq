@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
 description = "Self-hosted, Korean-aware full-text search API backed by LanceDB"
+license = "MIT"
+repository = "https://github.com/seo-rii/lancedb-textq"
+readme = "README.md"
 publish = false
 
 [features]

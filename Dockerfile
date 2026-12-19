@@ -23,6 +23,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && install -d -m 750 -o 10001 -g 10001 /data
 COPY --from=build /usr/local/bin/lancedb-textq /usr/local/bin/lancedb-textq
 COPY --from=dictionary /opt/textq/models /opt/textq/models
+COPY LICENSE /usr/local/share/doc/lancedb-textq/LICENSE
+LABEL org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.source="https://github.com/seo-rii/lancedb-textq"
 ENV TEXTQ_URI=/data LANCE_LANGUAGE_MODEL_HOME=/opt/textq/models PORT=8080
 USER 10001:10001
 EXPOSE 8080
