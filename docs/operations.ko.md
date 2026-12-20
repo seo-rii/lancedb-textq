@@ -19,6 +19,10 @@ TextQ는 시작할 때 환경 설정을 읽습니다. 설정을 바꾸면 새 �
 | `TEXTQ_MASTER_KEY` | 필수 | 모든 인덱스에서 모든 작업을 할 수 있는 관리자 키 한 개 |
 | `TEXTQ_SEARCH_KEYS` | `[]` | 읽기 전용 키, 허용한 인덱스 목록과 선택 항목인 사용자 ID를 담은 JSON 배열 |
 | `TEXTQ_WRITE_KEYS` | `[]` | 문서 쓰기 키와 허용한 인덱스 목록을 담은 JSON 배열 |
+| `TEXTQ_SEARCH_PROFILES` | 미설정 | [인덱스별 자연어 검색 규칙과 임베딩 설정](natural-search.ko.md)을 담은 최대 4 MiB의 JSON 파일 경로 |
+| `TEXTQ_EMBEDDING_URL` | 미설정 | 자동 임베딩을 설정한 경우 필요한 전체 엔드포인트 URL입니다. HTTPS나 루프백 HTTP를 사용하세요. |
+| `TEXTQ_EMBEDDING_KEY` | 미설정 | 지정한 임베딩 서버에만 전달할 선택 사항인 Bearer 토큰 |
+| `TEXTQ_EMBEDDING_TIMEOUT_MS` | `2000` | 임베딩 요청 한 번당 시간 제한(1~120000밀리초)입니다. |
 | `TEXTQ_URI` | 바이너리 `./data`, 이미지 `/data` | 데이터베이스 디렉터리 또는 객체 저장소 URI. 상대 경로는 작업 디렉터리를 기준으로 해석합니다. |
 | `TEXTQ_ENCRYPTION_KEY` 또는 `TEXTQ_ENCRYPTION_KEY_FILE` | 미설정 | 키를 직접 지정하거나 파일로 전달해 LanceDB 객체 내용의 암호화를 켭니다. |
 | `TEXTQ_REDIS_ENCRYPTION_KEY` 또는 `TEXTQ_REDIS_ENCRYPTION_KEY_FILE` | 미설정 | Redis 캐시에 사용할 키를 파생하는 전용 키입니다. 저장소 암호화와 별도로 설정할 수 있습니다. |
@@ -94,6 +98,8 @@ docker compose -p textq-encrypted -f compose.yaml -f compose.encryption.yaml up 
 **Rust 애플리케이션**에서는 `EncryptionConfig::from_env()?`를 호출하거나 `EncryptionConfig::new(storage, redis)?`에 `Option<&str>` 형식의 16진수 키 두 개를 전달합니다. 반환값을 `app_with_encryption(uri, master_key, keys, cache, encryption).await?`의 마지막 인수로 사용하세요. 기존 `app`과 `app_with_cache`는 기본적으로 평문 저장소를 사용합니다.
 
 ### 검색 결과 캐시
+
+하이브리드 검색이 임베딩 서버를 호출하면 검색어 벡터도 같은 메모리 한도, TTL과 암호화된 Redis 캐시를 사용합니다. 데이터셋, 벡터 정의, 입력 텍스트, 인코더 설정별로 키를 구분합니다. 결과 페이지 키에는 자연어 옵션과 규칙 버전도 반영합니다. 임베딩 서버의 일시적인 장애로 반환한 키워드 검색 결과는 캐시하지 않습니다. 배포와 데이터 처리 시 주의 사항은 [자연어 검색](natural-search.ko.md)을 참조하세요.
 
 TextQ는 캐시를 조회하기 전에 권한과 검색 조건을 확인하고 최신 테이블 스냅샷을 엽니다. 따라서 GCS에서 버전을 조회하는 작업은 남습니다. 데이터베이스, 인덱스, 스냅샷, 읽기 권한, 정규화한 `q`, 구조화된 `query`, 검색 대상 필드, 필터, 집계 설정, 정렬, 선택한 응답 필드, 페이지, 오타 보정 설정에 따라 캐시 키를 구분합니다. 문서를 비공개로 바꾸는 등 인덱스에 변경이 생기면 테이블 버전이 올라갑니다. 이후 검색에서는 해당 인덱스의 이전 버전에서 얻은 결과를 모두 건너뜁니다. 이전 캐시 항목은 자동으로 만료됩니다.
 

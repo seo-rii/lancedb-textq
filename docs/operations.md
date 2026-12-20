@@ -19,6 +19,10 @@ TextQ reads its configuration at startup. Apply changes by restarting the binary
 | `TEXTQ_MASTER_KEY` | Required | Single administrator key for all indexes and operations. |
 | `TEXTQ_SEARCH_KEYS` | `[]` | JSON array of read-only keys, allowed indexes and optional subjects. |
 | `TEXTQ_WRITE_KEYS` | `[]` | JSON array of document writer keys and their allowed indexes. |
+| `TEXTQ_SEARCH_PROFILES` | Unset | Path to [per-index natural search rules and embedding settings](natural-search.md), up to 4 MiB of JSON. |
+| `TEXTQ_EMBEDDING_URL` | Unset | Full embeddings endpoint. Required only for profiles with automatic embedding. Use HTTPS or loopback HTTP. |
+| `TEXTQ_EMBEDDING_KEY` | Unset | Optional bearer token supplied only to the configured embedding endpoint. |
+| `TEXTQ_EMBEDDING_TIMEOUT_MS` | `2000` | Timeout per provider request, 1–120000 ms. |
 | `TEXTQ_URI` | `./data` for the binary, `/data` in the image | Database directory or object store URI. Relative paths use the working directory. |
 | `TEXTQ_ENCRYPTION_KEY` or `TEXTQ_ENCRYPTION_KEY_FILE` | Unset | Enable encryption of LanceDB object contents with a key supplied directly or in a file. |
 | `TEXTQ_REDIS_ENCRYPTION_KEY` or `TEXTQ_REDIS_ENCRYPTION_KEY_FILE` | Unset | Override the key used to derive Redis cache keys. Can be set independently of storage encryption. |
@@ -94,6 +98,8 @@ Back up the entire directory or prefix, including the marker. For encrypted stor
 **Rust applications.** Use `EncryptionConfig::from_env()?` or `EncryptionConfig::new(storage, redis)?` with two `Option<&str>` hex values. Pass the result to `app_with_encryption(uri, master_key, keys, cache, encryption).await?`. The `app` and `app_with_cache` constructors default to plaintext storage.
 
 ### Search result cache
+
+When hybrid retrieval calls an embedding endpoint, query vectors share the same memory budget, TTL and encrypted Redis cache. Keys separate datasets, vector definitions, input text and encoder settings. Page keys also include the natural search options and rule revision. A temporary embedding failure returns an uncached lexical page. See [natural search](natural-search.md) for rollout and privacy considerations.
 
 TextQ checks permissions, validates the query and opens the current table snapshot before consulting the cache. This still requires a version lookup on GCS. Cache keys distinguish the database, index, snapshot, reader scope, normalized `q`, structured `query`, search fields, filters, facet settings, sort order, selected response fields, page and fuzzy setting. A change to an index, such as making a document private, advances its table version. Subsequent searches skip all results from the previous version. Old entries expire without a flush.
 
