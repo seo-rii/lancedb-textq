@@ -8,7 +8,7 @@ use arrow_array::{
     builder::{Int64Builder, ListBuilder, StringBuilder},
 };
 use arrow_schema::{DataType, Field};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 const MAX_DEPTH: usize = 8;
@@ -19,24 +19,29 @@ const MAX_SORT_TERMS: usize = 8;
 
 type Document = Map<String, Value>;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(transparent)]
 pub(crate) struct Filter(Clause);
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum Clause {
     And { and: Vec<Clause> },
     Or { or: Vec<Clause> },
+    Not { not: Box<Clause> },
     Test { field: String, op: Op, value: Value },
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Op {
     Eq,
+    Ne,
     In,
+    Nin,
     All,
+    Exists,
+    Between,
     Gt,
     Gte,
     Lt,
@@ -45,13 +50,13 @@ enum Op {
 
 // The variant order defines the ascending order for mixed-type columns.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
-enum Scalar<'a> {
+pub(crate) enum Scalar<'a> {
     Bool(bool),
     Number(i64),
     Text(&'a str),
 }
 
-fn scalar(value: &Value) -> Option<Scalar<'_>> {
+pub(crate) fn scalar(value: &Value) -> Option<Scalar<'_>> {
     match value {
         Value::Bool(v) => Some(Scalar::Bool(*v)),
         Value::Number(n) => n.as_i64().map(Scalar::Number),
@@ -135,6 +140,18 @@ pub(crate) fn predicate(filter: &Filter, allowed: &[String]) -> Result<String, S
     filter.0.compile(allowed, 1, &mut Budget::default())
 }
 
+// SQL NOT would leave an absent numeric value UNKNOWN. A negated filter
+// must include every row that did not match the positive filter.
+fn complement(condition: String) -> String {
+    format!("({condition}) IS NOT TRUE")
+}
+
+// Existing indexes encode missing fields, explicit nulls and [] identically.
+fn presence(i: usize, present: bool) -> String {
+    let comparison = if present { ">" } else { "=" };
+    format!("array_length(f{i}) {comparison} 0")
+}
+
 impl Clause {
     fn compile(
         &self,
@@ -164,6 +181,7 @@ impl Clause {
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(format!("({})", clauses.join(joiner)))
             }
+            Self::Not { not } => not.compile(allowed, depth + 1, budget).map(complement),
             Self::Test { field, op, value } => {
                 let i = allowed
                     .iter()
@@ -182,12 +200,23 @@ impl Clause {
 impl Op {
     fn compile(&self, i: usize, value: &Value) -> Result<String, String> {
         let comparison = match self {
+            Self::Eq | Self::Ne if value.is_null() => {
+                return Ok(presence(i, matches!(self, Self::Ne)));
+            }
+            Self::Exists => {
+                return Ok(presence(
+                    i,
+                    value.as_bool().ok_or("exists requires a boolean")?,
+                ));
+            }
+            Self::Ne => return Self::Eq.compile(i, value).map(complement),
+            Self::Nin => return Self::In.compile(i, value).map(complement),
             Self::Eq => return Ok(format!("array_has(f{i}, '{}')", token(value)?)),
             Self::In | Self::All => {
                 let list = value
                     .as_array()
                     .filter(|v| !v.is_empty())
-                    .ok_or("in and all require a nonempty array")?;
+                    .ok_or("in, nin and all require a nonempty array")?;
                 let mode = if matches!(self, Self::In) {
                     "any"
                 } else {
@@ -198,6 +227,18 @@ impl Op {
                     .map(|v| token(v).map(|s| format!("'{s}'")))
                     .collect::<Result<Vec<_>, _>>()?;
                 return Ok(format!("array_has_{mode}(f{i}, [{}])", items.join(", ")));
+            }
+            Self::Between => {
+                let Some([lo, hi]) = value.as_array().map(Vec::as_slice) else {
+                    return Err("between requires exactly two bounds".into());
+                };
+                let (Some(lo), Some(hi)) = (lo.as_i64(), hi.as_i64()) else {
+                    return Err("between requires signed 64-bit integers".into());
+                };
+                if lo > hi {
+                    return Err("between bounds must be in ascending order".into());
+                }
+                return Ok(format!("(f{i}_num >= {lo} AND f{i}_num <= {hi})"));
             }
             Self::Gt => ">",
             Self::Gte => ">=",
@@ -332,10 +373,94 @@ mod tests {
     }
 
     #[test]
+    fn negation_preserves_nested_groups_and_missing_ranges() {
+        let input = json!({"not": {"or": [
+            {"field": "level", "op": "between", "value": [-2, 5]},
+            {"field": "tags", "op": "eq", "value": "a'b"}
+        ]}});
+        let filter: Filter = serde_json::from_value(input.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&filter).unwrap(), input);
+        assert_eq!(
+            compile(input).unwrap(),
+            "(((f1_num >= -2 AND f1_num <= 5) OR array_has(f0, 's612762'))) IS NOT TRUE"
+        );
+        let range = json!({"field": "level", "op": "gt", "value": 0});
+        assert_eq!(
+            compile(json!({"not": range})).unwrap(),
+            "(f1_num > 0) IS NOT TRUE"
+        );
+        for (positive, negative, value) in
+            [("eq", "ne", json!(7)), ("in", "nin", json!(["7", true, 7]))]
+        {
+            let test = |op| json!({"field": "tags", "op": op, "value": value});
+            assert_eq!(
+                compile(test(negative)).unwrap(),
+                compile(json!({"not": test(positive)})).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn existence_and_null_compare_the_indexed_values() {
+        let docs = [
+            json!({}),
+            json!({"tags": null}),
+            json!({"tags": []}),
+            json!({"tags": false}),
+            json!({"tags": 0}),
+            json!({"tags": ""}),
+        ];
+        let docs = docs.each_ref().map(|doc| doc.as_object().unwrap());
+        let arrays = columns(&["tags".into()], &docs).unwrap();
+        assert_eq!(
+            arrays[0].as_list::<i32>().value_offsets(),
+            &[0, 0, 0, 0, 1, 2, 3]
+        );
+        for (op, present, sql) in [
+            ("eq", false, "array_length(f0) = 0"),
+            ("ne", true, "array_length(f0) > 0"),
+        ] {
+            assert_eq!(
+                compile(json!({"field":"tags", "op":op, "value":null})).unwrap(),
+                sql
+            );
+            assert_eq!(
+                compile(json!({"field":"tags", "op":"exists", "value":present})).unwrap(),
+                sql
+            );
+        }
+    }
+
+    #[test]
+    fn between_is_inclusive_and_accepts_equal_endpoints() {
+        for (lo, hi) in [(i64::MIN, i64::MAX), (0, 0)] {
+            let query = json!({"field":"level", "op":"between", "value":[lo, hi]});
+            assert_eq!(
+                compile(query).unwrap(),
+                format!("(f1_num >= {lo} AND f1_num <= {hi})")
+            );
+        }
+    }
+
+    #[test]
     fn rejects_ambiguous_unknown_and_invalid_filters() {
         for bad in [
             json!({"and":[]}),
             json!({"and":[],"or":[]}),
+            json!({"not":[]}),
+            json!({"not":null}),
+            json!({"not":{"field":"hidden","op":"ne","value":null}}),
+            json!({"not":{"field":"tags","op":"ne","value":"x"},"and":[]}),
+            json!({"field":"tags","op":"ne","value":[]}),
+            json!({"field":"tags","op":"nin","value":[]}),
+            json!({"field":"tags","op":"nin","value":[null]}),
+            json!({"field":"tags","op":"exists","value":1}),
+            json!({"field":"tags","op":"exists","value":null}),
+            json!({"field":"level","op":"between","value":[1]}),
+            json!({"field":"level","op":"between","value":[0,1,2]}),
+            json!({"field":"level","op":"between","value":[1,0]}),
+            json!({"field":"level","op":"between","value":[0,1.5]}),
+            json!({"field":"level","op":"between","value":[0,u64::MAX]}),
             json!({"field":"tags","op":"eq","value":1,"unknown":true}),
             json!({"field":"tags","op":"nope","value":"x"}),
             json!({"field":"hidden","op":"eq","value":"x"}),
@@ -358,12 +483,17 @@ mod tests {
         let many = json!({"field":"tags","op":"in","value":vec![0;MAX_VALUES]});
         assert!(compile(many.clone()).is_ok());
         assert!(compile(json!({"and":[many, leaf]})).is_err());
+        let between = json!({"field":"level","op":"between","value":[0,1]});
+        let almost = json!({"field":"tags","op":"nin","value":vec![0;MAX_VALUES-1]});
+        assert!(compile(json!({"or":[almost, {"not":between}]})).is_err());
+        assert!(compile(json!({"not":{"and": vec![leaf.clone(); MAX_NODES-1]}})).is_err());
         let mut nested = leaf;
         for _ in 1..MAX_DEPTH {
             nested = json!({"and":[nested]});
         }
         assert!(compile(nested.clone()).is_ok());
         assert!(compile(json!({"or":[nested]})).is_err());
+        assert!(compile(json!({"not":nested})).is_err());
     }
 
     #[test]
