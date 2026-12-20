@@ -4093,6 +4093,7 @@ dependencies = [
  "moka",
  "object_store 0.14.3",
  "redis",
+ "reqwest 0.13.5",
  "rustls",
  "serde",
  "serde_json",

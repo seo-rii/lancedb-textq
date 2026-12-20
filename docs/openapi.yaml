@@ -518,6 +518,8 @@ components:
           $ref: '#/components/schemas/FieldList'
         sortableAttributes:
           $ref: '#/components/schemas/FieldList'
+        vector:
+          $ref: '#/components/schemas/VectorConfig'
         access:
           description: >-
             Omit to make every active document visible to readers of this index.
@@ -525,6 +527,33 @@ components:
           anyOf:
             - $ref: '#/components/schemas/Access'
             - type: 'null'
+    VectorConfig:
+      type: object
+      description: Immutable vector space. Only indexes with this setting reserve _vector.
+      additionalProperties: false
+      required: [model, dimensions, fields]
+      properties:
+        model:
+          type: string
+          minLength: 1
+          maxLength: 256
+          pattern: '\S'
+          description: Stable model identifier of up to 256 UTF-8 bytes without control characters.
+        dimensions: {type: integer, minimum: 1, maximum: 4096}
+        fields:
+          type: array
+          description: Search fields represented in every vector, in embedding input order.
+          minItems: 1
+          maxItems: 8
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/Field'
+    Vector:
+      type: array
+      minItems: 1
+      maxItems: 4096
+      items: {type: number, format: float}
+      description: Finite, nonzero vector in the index's model space with exactly the configured dimensions.
     Access:
       type: object
       additionalProperties: false
@@ -582,7 +611,10 @@ components:
         Include the configured primary key (id by default) as an integer or a
         nonblank string of up to 256 UTF-8 bytes. Its string form identifies the
         document. Searchable fields are strings. By default, hits include the
-        entire input document. Dynamic field requirements are checked against the index.
+        entire input document except a vector-enabled index's internal _vector.
+        On such indexes _vector accepts a Vector. Omit it for automatic generation
+        if configured, or lexical-only indexing otherwise. On existing indexes
+        without vector configuration it remains an ordinary JSON field.
       properties:
         _version:
           $ref: '#/components/schemas/Version'
@@ -750,8 +782,48 @@ components:
               description: >-
                 All or any terms across selected fields, or a normalized literal
                 substring, field prefix or complete field respectively.
+    Natural:
+      type: object
+      additionalProperties: false
+      description: Analyze a nonempty q using the index's operator-defined profile.
+      properties:
+        minimumMatch:
+          type: integer
+          minimum: 1
+          maximum: 16
+          description: Minimum number of distinct lexical concepts. Defaults to all. Vector neighbors can match independently.
+        hybrid:
+          $ref: '#/components/schemas/Hybrid'
+    Hybrid:
+      type: object
+      additionalProperties: false
+      description: Requires a vector-enabled index and all vector source fields in the selection.
+      properties:
+        vector:
+          $ref: '#/components/schemas/Vector'
+        when:
+          type: string
+          enum: [auto, always, noHits]
+          description: Defaults to always with an explicit vector and auto with a server-side provider.
+        k: {type: integer, minimum: 1, maximum: 1000, default: 50}
+        minScore:
+          type: number
+          minimum: -1
+          maximum: 1
+          default: 0.5
+          description: Inclusive minimum cosine similarity.
     SearchFields:
       type: object
+      allOf:
+        - if:
+            required: [natural]
+          then:
+            required: [q]
+            not:
+              required: [query]
+            properties:
+              q: {pattern: '\S'}
+              fuzzy: {const: false}
       if:
         required: [query]
       then:
@@ -771,6 +843,8 @@ components:
           $ref: '#/components/schemas/SearchAttributes'
         query:
           $ref: '#/components/schemas/Query'
+        natural:
+          $ref: '#/components/schemas/Natural'
         filter:
           anyOf:
             - $ref: '#/components/schemas/Filter'
@@ -815,7 +889,7 @@ components:
         limit: {type: integer, minimum: 1, maximum: 100, default: 20}
         fuzzy:
           type: boolean
-          description: Defaults to true for q. Omit or set to false for query.
+          description: Defaults to true for plain q. Omit or set to false for query or natural.
     Search:
       type: object
       allOf:
@@ -864,12 +938,16 @@ components:
         total:
           type: integer
           minimum: 0
-          description: Distinct matches after access checks and filters, before pagination.
+          description: Distinct matches after access checks and filters, before pagination. Hybrid counts the union with up to k eligible neighbors.
         offset: {type: integer, minimum: 0, maximum: 100000}
         limit: {type: integer, minimum: 1, maximum: 100}
         fuzzy:
           type: boolean
           description: True only when the fallback found matches.
+        semantic:
+          type: string
+          enum: [used, skipped, unavailable]
+          description: Only present for hybrid requests. Unavailable means lexical results after an embedding failure.
     Error:
       type: object
       required: [error]

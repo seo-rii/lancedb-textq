@@ -8,6 +8,7 @@ For example, a reader can find **그래프 탐색** (graph traversal) by typing 
 
 | Search task | How TextQ handles it |
 | --- | --- |
+| Understand a request in everyday language | Opt in to [natural and hybrid search](docs/natural-search.md). Supply per-index phrases and typed filters, then optionally combine keyword results with cosine neighbors using your own vectors or a self-hosted embedding endpoint. |
 | Combine conditions and count results | Use [Boolean queries](docs/api.md#boolean-queries) to combine field-specific text and filters with `and`, `or` and `not`. Request facets such as counts by brand over all matches. |
 | Match part of a name, a symbol or an ID | Substring search preserves `C++` and `A+B`. An optional number field promotes exact numeric matches. |
 | Search titles and articles together | Exact and partial title matches come before body matches by default. Use `simple` tokenization or the bundled Korean `ko-dic` dictionary for full text. |

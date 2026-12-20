@@ -1,3 +1,5 @@
+pub(crate) mod hybrid;
+
 use std::{
     cmp::Ordering,
     collections::{HashMap, HashSet},
@@ -28,7 +30,7 @@ use crate::{
     text,
 };
 
-fn column<'a, T: Array + 'static>(batch: &'a RecordBatch, name: &str) -> Result<&'a T> {
+pub(crate) fn column<'a, T: Array + 'static>(batch: &'a RecordBatch, name: &str) -> Result<&'a T> {
     batch
         .column_by_name(name)
         .and_then(|arr| arr.as_any().downcast_ref::<T>())
@@ -231,20 +233,22 @@ impl Window {
         &mut self,
         table: &Table,
         base: &Query,
-        program: &Program,
+        program: Option<&Program>,
         mut evidence: HashMap<u64, Evidence>,
     ) -> Result<()> {
         let projection = Select::columns(&self.columns());
         let options = self.options();
         let counting = self.facets.columns().len() != 0;
         let mut accepted = Vec::new();
-        let complement = program.matches(0);
+        // Natural and hybrid candidates already have their final membership.
+        let matches = |mask| program.is_none_or(|p| p.matches(mask));
+        let complement = program.is_some_and(|p| p.matches(0));
         let mut rows = Vec::new();
         if !complement {
             rows.extend(
                 evidence
                     .iter()
-                    .filter_map(|(&row, item)| program.matches(item.mask).then_some(row)),
+                    .filter_map(|(&row, item)| matches(item.mask).then_some(row)),
             );
             rows.sort_unstable();
         }
@@ -276,10 +280,12 @@ impl Window {
                 for i in 0..batch.num_rows() {
                     let row = row_ids.value(i);
                     let mut item = evidence.remove(&row).unwrap_or_default();
-                    if !program.matches(item.mask) {
+                    if !matches(item.mask) {
                         continue;
                     }
-                    item.mask &= program.positive_text;
+                    if let Some(program) = program {
+                        item.mask &= program.positive_text;
+                    }
                     if self.add(ids.value(i), row, sort.map(|s| s.value(i)), item)? && counting {
                         accepted.push(i);
                     }
@@ -365,8 +371,18 @@ impl Default for Evidence {
     }
 }
 
+fn check_candidate_limit<T>(rows: &HashMap<u64, T>, row: u64) -> Result<()> {
+    if rows.len() >= 1_000_000 && !rows.contains_key(&row) {
+        return Err(Error::bad(
+            "query exceeds one million candidate rows, narrow the top-level filter",
+        ));
+    }
+    Ok(())
+}
+
 enum Collector<'a> {
     Page(&'a mut Window),
+    Concept(&'a mut (dyn FnMut(u64, Rank, f32) -> Result<()> + Send)),
     Leaf {
         rows: &'a mut HashMap<u64, Evidence>,
         bit: u16,
@@ -385,6 +401,10 @@ impl Collector<'_> {
         score: f32,
     ) -> Result<bool> {
         match self {
+            Self::Concept(record) => {
+                record(row, rank, score)?;
+                Ok(false)
+            }
             Self::Page(window) => window.add(
                 id,
                 row,
@@ -400,11 +420,7 @@ impl Collector<'_> {
                 bit,
                 score: scoring,
             } => {
-                if rows.len() >= 1_000_000 && !rows.contains_key(&row) {
-                    return Err(Error::bad(
-                        "query exceeds one million candidate rows, narrow the top-level filter",
-                    ));
-                }
+                check_candidate_limit(rows, row)?;
                 let item = rows.entry(row).or_default();
                 // An indexed term may match through both substring and full-text
                 // scans. The higher-priority substring scan always runs first.
@@ -428,12 +444,9 @@ impl Collector<'_> {
                 w.facets.columns().len() != 0,
                 w.options(),
             ),
-            Self::Leaf { .. } => (
-                vec!["doc_key"],
-                false,
-                false,
-                QueryExecutionOptions::default(),
-            ),
+            Self::Leaf { .. } | Self::Concept(_) => {
+                (Vec::new(), false, false, QueryExecutionOptions::default())
+            }
         };
         let columns = match source {
             Source::Substring(plan) | Source::ScopedSpelling(plan) => plan.substrings.as_slice(),
@@ -458,7 +471,11 @@ impl Collector<'_> {
         let mut accepted = Vec::new();
         while let Some(batch) = batches.try_next().await? {
             accepted.clear();
-            let ids = column::<StringArray>(&batch, "doc_key")?;
+            // Intermediate scans need only row IDs. Resolve keys just once
+            // for the authorized union before pagination.
+            let ids = matches!(self, Self::Page(_))
+                .then(|| column::<StringArray>(&batch, "doc_key"))
+                .transpose()?;
             let rows = column::<UInt64Array>(&batch, "_rowid")?;
             let sort_data = sorted
                 .then(|| column::<StringArray>(&batch, "sort_data"))
@@ -500,7 +517,7 @@ impl Collector<'_> {
                 };
                 let score = scores.map_or(0., |s| s.value(i));
                 if self.collect(
-                    ids.value(i),
+                    ids.map_or("", |ids| ids.value(i)),
                     rows.value(i),
                     sort_data.map(|s| s.value(i)),
                     rank,
@@ -619,6 +636,7 @@ fn word_matches(value: &str, q: &str) -> bool {
 enum Input<'a> {
     Simple(&'a str, Fields),
     Boolean(Program),
+    Natural(hybrid::Analyzed<'a>),
 }
 
 impl Collection {
@@ -639,14 +657,16 @@ impl Collection {
                 "limit must be 1 to 100 and offset at most 100000",
             ));
         }
+        let mut gate = gate(who, &request, &self.config)?;
         let input = match &mut request.query {
             Some(query) => {
-                if !q.is_empty()
+                if request.natural.is_some()
+                    || !q.is_empty()
                     || request.restrict_searchable_attributes.is_some()
                     || request.fuzzy == Some(true)
                 {
                     return Err(Error::bad(
-                        "query cannot be combined with q, restrictSearchableAttributes or fuzzy:true",
+                        "query cannot be combined with natural, q, restrictSearchableAttributes or fuzzy:true",
                     ));
                 }
                 Input::Boolean(query.compile(&self.config)?)
@@ -654,7 +674,15 @@ impl Collection {
             None => {
                 let names = request.restrict_searchable_attributes.as_deref_mut();
                 let fields = Fields::select(&self.config, names)?;
-                Input::Simple(&q, fields)
+                if let Some(options) = &mut request.natural {
+                    if request.fuzzy == Some(true) {
+                        return Err(Error::bad("natural cannot be combined with fuzzy:true"));
+                    }
+                    let plan = options.analyze(self, &q, fields, &mut gate)?;
+                    Input::Natural(plan)
+                } else {
+                    Input::Simple(&q, fields)
+                }
             }
         };
         let facets = Facets::new(
@@ -663,7 +691,6 @@ impl Collection {
             &self.config.filterable_attributes,
         )?;
         request.facets.sort_unstable();
-        let gate = gate(who, &request, &self.config)?;
         let window = Window {
             keep: request.offset + request.limit,
             sorted: !request.sort.is_empty(),
@@ -676,10 +703,20 @@ impl Collection {
         let table = self.snapshot().await?;
         // The gate contains both the effective visibility predicate and the typed filter.
         // Only a validated query against this exact pinned revision may reuse a page.
-        let key = cache.key(&table, &self.config, &q, &gate, &request).await;
-        cache
-            .resolve(key, self.execute(&table, gate, window, request, input))
-            .await
+        let key = cache
+            .key(
+                &table,
+                &self.config,
+                &q,
+                &gate,
+                &request,
+                &self.profile.revision,
+            )
+            .await;
+        // Keep the full query plan off the handler stack while the cache
+        // coalesces misses, including the nested embedding-cache operation.
+        let run = Box::pin(self.execute(&table, gate, window, request, input, cache));
+        cache.resolve(key, run).await
     }
 
     async fn execute(
@@ -689,9 +726,11 @@ impl Collection {
         mut window: Window,
         request: Search,
         input: Input<'_>,
+        cache: &SearchCache,
     ) -> Result<Results> {
         let base = table.query().only_if(gate);
         let mut fuzzy = false;
+        let mut semantic = request.natural.as_ref().and_then(|n| n.initial_status());
         match input {
             Input::Simple("", _) => {
                 Collector::Page(&mut window)
@@ -699,6 +738,9 @@ impl Collection {
                     .await?;
             }
             _ if table.count_rows(None).await? == 0 => {}
+            Input::Natural(plan) => {
+                semantic = plan.run(self, table, &base, &mut window, cache).await?;
+            }
             Input::Simple(q, fields) => {
                 let plan = Plan::new(q, &self.config, fields);
                 Collector::Page(&mut window).term(&base, &plan).await?;
@@ -738,7 +780,7 @@ impl Collection {
                         }
                     }
                 }
-                window.resolve(table, &base, &program, rows).await?;
+                window.resolve(table, &base, Some(&program), rows).await?;
             }
         }
         let hits = window.documents(table, &request).await?;
@@ -750,6 +792,7 @@ impl Collection {
             offset: request.offset,
             limit: request.limit,
             fuzzy,
+            semantic,
         })
     }
 }

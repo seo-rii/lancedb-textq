@@ -1,0 +1,10 @@
+{
+  "documents": [
+    {"id":"a","_version":1,"title":"Hiking by lakes","price":20,"published":true,"_vector":[0,1]},
+    {"id":"b","_version":1,"title":"Trekking gear","price":15,"published":true,"_vector":[4,3]},
+    {"id":"c","_version":1,"title":"Forest paths","price":12,"published":true,"_vector":[1,0]},
+    {"id":"d","_version":1,"title":"Walking in the hills","price":10,"published":true,"_vector":[-1,0]},
+    {"id":"e","_version":1,"title":"Hiking abroad","price":60,"published":true,"_vector":[1,0]},
+    {"id":"f","_version":1,"title":"Hiking draft","price":10,"published":false,"_vector":[1,0]}
+  ]
+}

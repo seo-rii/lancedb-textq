@@ -58,6 +58,7 @@ The [example definition](../examples/index.json) creates `problems` and returns 
 | `filterableAttributes` | `[]` | Up to 32 distinct field names. |
 | `sortableAttributes` | `[]` | Up to 32 distinct field names. Avoid `:` in sort field names because it separates the direction. |
 | `access` | `null` | An object with required `publicField` and optional `ownerField`. They must name different fields. |
+| `vector` | Omitted | Immutable `{model, dimensions, fields}` for [hybrid search](natural-search.md). Only needed to store embeddings. |
 
 Field names are literal top-level JSON keys, 1–128 bytes. They must contain a non-whitespace character and cannot contain control characters. `_version` is reserved.
 
@@ -94,6 +95,7 @@ The [request body](../examples/documents.json) is an object with a `documents` a
 | --- | --- |
 | Primary key | Required string or integer. Integer `123` and string `"123"` refer to the same ID. `"0123"` is distinct. |
 | `_version` | Required integer between 1 and 9,223,372,036,854,775,807 inclusive. Preserve integer precision in your client. |
+| `_vector` | On vector-enabled indexes only, an optional finite, nonzero array matching the configured dimensions. TextQ stores it separately and omits it from hits. On other indexes this is an ordinary field. |
 | Searchable fields | Strings. Missing or null fields contribute empty text. |
 | Number and owner fields | Optional string or integer identifiers. Missing or null values produce no match. |
 | Public field | Boolean. Missing or null values count as `false` when access control is enabled. |
@@ -150,6 +152,7 @@ Both public documents match. Sorting by difficulty puts `p2` first even though `
 | `q` | `""` | Up to 1,024 bytes before normalization and 16 whitespace-separated terms. No NUL characters. An empty query lists visible documents that pass the filter. |
 | `restrictSearchableAttributes` | All search fields | Restrict which fields a simple `q` searches, including spelling fallback. |
 | `query` | Omitted | A [Boolean query](#boolean-queries) with field-specific text or filter clauses. |
+| `natural` | Omitted | Opt in to [natural language analysis and optional hybrid retrieval](natural-search.md) with a nonempty `q`. Accepts `minimumMatch` and `hybrid`. Incompatible with `query` and `fuzzy:true`. |
 | `filter` | `null` | A structured condition over declared filter fields. |
 | `facets` | `[]` | [Count values](#facets) for up to eight distinct filterable fields. |
 | `maxValuesPerFacet` | `10` | Return the top 1–100 values per requested field. |
@@ -157,7 +160,7 @@ Both public documents match. Sorting by difficulty puts `p2` first even though `
 | `attributesToRetrieve` | All fields | Return only the listed top-level keys. Supply 1–32 distinct, nonblank names of up to 128 UTF-8 bytes each, without control characters. |
 | `offset` | `0` | Number of matches to skip, from 0 to 100,000. |
 | `limit` | `20` | Page size from 1 to 100. |
-| `fuzzy` | `true` for `q`, `false` for `query` | Allow a spelling fallback if the initial search finds no eligible matches. |
+| `fuzzy` | `true` for plain `q`, `false` for `query` or `natural` | Allow a spelling fallback if the initial search finds no eligible matches. |
 
 `total` counts distinct matches after access control and filtering, before pagination. A document matching several fields appears once. An offset at or beyond `total` returns an empty `hits` array. The response's `fuzzy` flag is true only when the fallback found matches.
 
@@ -170,6 +173,8 @@ Each search ranks and retrieves documents from one table snapshot. Writes betwee
 Successful admin searches include an `X-TextQ-Cache` response header. Reader responses omit it. A `memory` or `redis` value identifies the cache that supplied the page. A `miss` means TextQ searched LanceDB, including when Redis was unavailable. A `bypass` means caching was disabled or the page was ineligible, for example because it exceeded 256 KiB. See [cache configuration](operations.md#search-result-cache).
 
 ### Matching and ranking
+
+With `natural.hybrid`, `semantic` reports `used`, `skipped` or `unavailable`. Totals and facets cover the union of all lexical matches and at most `k` filtered neighbors. See [natural and hybrid ranking](natural-search.md) for this opt-in mode. Plain queries follow the rules below.
 
 TextQ normalizes searchable text and queries using Unicode NFC, lowercasing, then NFC again. It trims and collapses whitespace to single spaces. Stored response fields retain their original values.
 

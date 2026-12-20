@@ -1,0 +1,5 @@
+{
+  "q": "please show me affordable hiking",
+  "natural": {"hybrid": {"vector": [1, 0], "k": 2, "minScore": 0.5}},
+  "attributesToRetrieve": ["id", "title"]
+}

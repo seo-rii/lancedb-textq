@@ -15,6 +15,8 @@ use tower::ServiceExt;
 
 #[path = "http/general.rs"]
 mod general;
+#[path = "http/natural.rs"]
+mod natural;
 #[path = "http/query.rs"]
 mod query;
 

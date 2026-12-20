@@ -8,7 +8,9 @@ use crate::{
     facets::FacetResults,
     filter::Filter,
     query::{Query, provided},
+    search::hybrid::{Natural, Semantic},
     text,
+    vector::VectorConfig,
 };
 
 pub type Document = Map<String, Value>;
@@ -26,6 +28,12 @@ pub struct Config {
     #[serde(default)]
     pub sortable_attributes: Vec<String>,
     pub access: Option<Access>,
+    #[serde(
+        default,
+        deserialize_with = "provided",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub vector: Option<VectorConfig>,
 }
 
 fn default_key() -> String {
@@ -162,6 +170,9 @@ impl Config {
                 check_field(field)?;
             }
         }
+        if let Some(vector) = &self.vector {
+            vector.validate(self)?;
+        }
         Ok(())
     }
 
@@ -218,6 +229,8 @@ pub struct Search {
     pub q: String,
     #[serde(default, deserialize_with = "provided")]
     pub query: Option<Query>,
+    #[serde(default, deserialize_with = "provided")]
+    pub natural: Option<Natural>,
     #[serde(
         default,
         rename = "restrictSearchableAttributes",
@@ -297,6 +310,8 @@ pub struct Results {
     pub offset: usize,
     pub limit: usize,
     pub fuzzy: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub semantic: Option<Semantic>,
 }
 
 #[derive(Serialize)]

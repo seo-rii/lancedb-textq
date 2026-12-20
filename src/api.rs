@@ -14,7 +14,7 @@ use subtle::ConstantTimeEq;
 use tokio::sync::Semaphore;
 
 use crate::{
-    EncryptionConfig,
+    EncryptionConfig, SearchProfiles,
     cache::{CacheConfig, SearchCache},
     error::{Error, Result},
     model::{self, Config, Deletion, Documents, MultiSearch, Search, Tombstone, WriteStats},
@@ -142,6 +142,28 @@ pub async fn app_with_write_keys(
     cache: CacheConfig,
     encryption: EncryptionConfig,
 ) -> anyhow::Result<Router> {
+    app_with_profiles(
+        uri,
+        master_key,
+        readers,
+        writers,
+        cache,
+        encryption,
+        SearchProfiles::default(),
+    )
+    .await
+}
+
+/// Build a router with operator-supplied natural search and optional embedding settings.
+pub async fn app_with_profiles(
+    uri: &str,
+    master_key: &str,
+    readers: Vec<SearchKey>,
+    writers: Vec<WriteKey>,
+    cache: CacheConfig,
+    encryption: EncryptionConfig,
+    profiles: SearchProfiles,
+) -> anyhow::Result<Router> {
     validate_key(master_key)?;
     let mut auth = vec![(master_key.to_owned(), Principal::Admin)];
     let mut unique = HashSet::from([master_key.to_owned()]);
@@ -163,7 +185,9 @@ pub async fn app_with_write_keys(
     }
     let state = Arc::new(Service {
         cache: SearchCache::new(cache, encryption.cache_key(master_key))?,
-        store: Store::connect(uri, &encryption).await?,
+        store: Store::connect(uri, &encryption)
+            .await?
+            .with_profiles(profiles),
         keys: auth,
         permits: Semaphore::new(16),
         writer_id: uuid::Uuid::new_v4().to_string(),

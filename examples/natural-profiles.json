@@ -1,0 +1,14 @@
+{
+  "guides": {
+    "rules": {
+      "synonyms": [["hiking", "trekking", "등산"]],
+      "related": [{"from": "hiking", "to": ["walking"]}],
+      "keywords": ["national park"],
+      "stopWords": ["please show me", "코스", "찾아줘"],
+      "filters": [
+        {"phrase": "affordable", "filter": {"field": "price", "op": "lte", "value": 30}},
+        {"phrase": "저렴한", "filter": {"field": "price", "op": "lte", "value": 30}}
+      ]
+    }
+  }
+}
