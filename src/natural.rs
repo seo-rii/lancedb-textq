@@ -49,7 +49,7 @@ pub(crate) struct Analysis {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Group {
-    pub original: String,
+    pub originals: Vec<String>,
     pub synonyms: Vec<String>,
     pub related: Vec<String>,
 }
@@ -84,7 +84,7 @@ fn phrase(raw: &str) -> Result<String> {
 fn group<'a>(dictionary: &'a mut Dictionary, name: &str) -> Result<&'a mut Group> {
     match dictionary.entry(name.to_owned()).or_insert_with(|| {
         Rule::Search(Group {
-            original: name.to_owned(),
+            originals: vec![name.to_owned()],
             ..Group::default()
         })
     }) {
@@ -166,7 +166,7 @@ impl Rules {
             }
             for target in &relation.to {
                 let target = phrase(target)?;
-                if target == entry.original
+                if entry.originals.contains(&target)
                     || entry.synonyms.contains(&target)
                     || entry.related.contains(&target)
                 {
@@ -204,18 +204,37 @@ impl Rules {
                 }
                 Some(Rule::Search(group)) => group.clone(),
                 None => Group {
-                    original: span.to_owned(),
+                    originals: vec![span.to_owned()],
                     ..Group::default()
                 },
             };
-            if result.groups.iter().any(|g| g.original == group.original) {
-                continue;
+            // Typing two names for the same concept should not increase its
+            // weight. Both names are now original terms, and either may have
+            // its own explicitly triggered one-way suggestions.
+            let typed = &group.originals[0];
+            if let Some(existing) = result
+                .groups
+                .iter_mut()
+                .find(|g| g.originals.contains(typed) || g.synonyms.contains(typed))
+            {
+                if existing.originals.contains(typed) {
+                    continue;
+                }
+                existing.synonyms.retain(|s| s != typed);
+                existing.originals.push(typed.clone());
+                for target in group.related {
+                    if !existing.related.contains(&target) {
+                        existing.related.push(target);
+                        scans += 1;
+                    }
+                }
+            } else {
+                scans += 1 + group.synonyms.len() + group.related.len();
+                result.groups.push(group);
             }
-            scans += 1 + group.synonyms.len() + group.related.len();
             if scans > MAX_SCANS {
                 return Err(Error::bad("natural search exceeds 32 expanded terms"));
             }
-            result.groups.push(group);
         }
         if result.groups.is_empty() && result.filters.is_empty() {
             return Err(Error::bad(
@@ -329,18 +348,24 @@ mod tests {
         let input = text::normalize("Please find DP로 new york city 알려줘?");
         let result = rules.analyze(&input, &config()).unwrap();
         assert_eq!(result.groups.len(), 2);
-        assert_eq!(result.groups[0].original, "dp");
+        assert_eq!(result.groups[0].originals, ["dp"]);
         assert_eq!(
             result.groups[0].synonyms,
             ["동적 계획법", "dynamic programming"]
         );
         assert_eq!(result.groups[0].related, ["memoization"]);
-        assert_eq!(result.groups[1].original, "new york city");
+        assert_eq!(result.groups[1].originals, ["new york city"]);
 
         let result = rules.analyze("동적 계획법을", &config()).unwrap();
-        assert_eq!(result.groups[0].original, "동적 계획법");
+        assert_eq!(result.groups[0].originals, ["동적 계획법"]);
         assert_eq!(result.groups[0].synonyms, ["dp", "dynamic programming"]);
         assert!(result.groups[0].related.is_empty());
+
+        let both = rules.analyze("동적 계획법 dp dp", &config()).unwrap();
+        assert_eq!(both.groups.len(), 1);
+        assert_eq!(both.groups[0].originals, ["동적 계획법", "dp"]);
+        assert_eq!(both.groups[0].synonyms, ["dynamic programming"]);
+        assert_eq!(both.groups[0].related, ["memoization"]);
     }
 
     #[test]
@@ -352,7 +377,11 @@ mod tests {
         let result = rules
             .analyze("c++로 a+b를 가로 세로 a+b2 c++", &config())
             .unwrap();
-        let terms: Vec<_> = result.groups.iter().map(|g| g.original.as_str()).collect();
+        let terms: Vec<_> = result
+            .groups
+            .iter()
+            .map(|g| g.originals[0].as_str())
+            .collect();
         assert_eq!(terms, ["c++", "a+b", "가로", "세로", "a+b2"]);
     }
 
