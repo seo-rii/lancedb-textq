@@ -491,8 +491,8 @@ components:
       description: >-
         Include the configured primary key (id by default) as an integer or a
         nonblank string of up to 256 UTF-8 bytes. Its string form identifies the
-        document. Searchable fields are strings. Hits include the entire input
-        document. Dynamic field requirements are checked against the index.
+        document. Searchable fields are strings. By default, hits include the
+        entire input document. Dynamic field requirements are checked against the index.
       properties:
         _version:
           $ref: '#/components/schemas/Version'
@@ -586,6 +586,20 @@ components:
           items:
             type: string
             pattern: '^[^:]+:(asc|desc)$'
+        attributesToRetrieve:
+          type: array
+          minItems: 1
+          maxItems: 32
+          uniqueItems: true
+          description: >-
+            Literal top-level keys to return after ranking. Omit for whole documents.
+            Missing keys are skipped. Include the primary key and _version explicitly
+            when needed. All fields remain accessible to authorized readers.
+          items:
+            anyOf:
+              - $ref: '#/components/schemas/Field'
+              - const: _version
+          example: [id, title]
         offset: {type: integer, minimum: 0, maximum: 100000, default: 0}
         limit: {type: integer, minimum: 1, maximum: 100, default: 20}
         fuzzy:
@@ -614,7 +628,9 @@ components:
           type: array
           maxItems: 100
           items:
-            $ref: '#/components/schemas/Document'
+            type: object
+            description: Original document or its selected fields. A projected hit may be empty.
+            additionalProperties: true
         total:
           type: integer
           minimum: 0

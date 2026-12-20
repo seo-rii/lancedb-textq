@@ -26,7 +26,7 @@ Send UTF-8 JSON with `Content-Type: application/json` for requests with bodies. 
 - The **admin key** (`TEXTQ_MASTER_KEY`) can manage every index and search all active documents, including private ones. Keep it on a trusted server.
 - Each **reader key** in `TEXTQ_SEARCH_KEYS` has a fixed list of allowed index names and an optional `subject`. The server assigns these at startup. Clients cannot select a subject through a search request.
 - Without an `access` rule, a reader authorized for the index can see every active document in it. With a rule, a reader can see a document when its public field is `true` or its owner matches the reader's subject. Missing or null public fields count as private.
-- Access applies to the **entire document**. Hits include all original fields, even those omitted from the index definition. Remove sensitive fields before ingestion or use a separate index with its own keys. See [keys and document visibility](operations.md#keys-and-document-visibility) for configuration.
+- Access applies to the **entire document**. A reader can omit `attributesToRetrieve` to receive all original fields, including those absent from the index definition. Remove sensitive fields before ingestion or use a separate index with its own keys. See [keys and document visibility](operations.md#keys-and-document-visibility) for configuration.
 
 ## Health
 
@@ -148,11 +148,16 @@ Both public documents match. Sorting by difficulty puts `p2` first even though `
 | `q` | `""` | Up to 1,024 bytes before normalization and 16 whitespace-separated terms. No NUL characters. An empty query lists visible documents that pass the filter. |
 | `filter` | `null` | A structured condition over declared filter fields. |
 | `sort` | `[]` | Up to eight distinct sort fields, in priority order. |
+| `attributesToRetrieve` | All fields | Return only the listed top-level keys. Supply 1–32 distinct, nonblank names of up to 128 UTF-8 bytes each, without control characters. |
 | `offset` | `0` | Number of matches to skip, from 0 to 100,000. |
 | `limit` | `20` | Page size from 1 to 100. |
 | `fuzzy` | `true` | Allow a spelling fallback if the initial search finds no eligible matches. |
 
 `total` counts distinct matches after access control and filtering, before pagination. A document matching several fields appears once. An offset at or beyond `total` returns an empty `hits` array. The response's `fuzzy` flag is true only when the fallback found matches.
+
+For example, send `{"q":"graph","attributesToRetrieve":["id","title"]}` to leave large bodies out of a results list. The same option works on each query in a multi-search. Include the primary key or `_version` explicitly if you need it. Keys are literal, so `a.b` selects a top-level key named `a.b`. Missing keys are omitted and a hit can be `{}`. Passing `null`, an empty list or duplicate names returns HTTP 400.
+
+TextQ selects fields after checking access, ranking and pagination. The selected keys do not affect `total` or result order. Different field sets have separate cache entries. Reordering the same keys reuses the entry.
 
 Each search ranks and retrieves documents from one table snapshot. Writes between page requests may shift results. Broad queries can be expensive because exact totals require examining all matching row IDs even for small pages.
 

@@ -18,7 +18,7 @@ use crate::{
     cache::{Page, SearchCache},
     error::{Error, Result},
     filter::{self, Sort},
-    model::{Attribute, Config, Results, Search},
+    model::{Attribute, Config, Document, Results, Search},
     store::Collection,
     text,
 };
@@ -242,11 +242,16 @@ impl Window {
         Ok(())
     }
 
-    async fn documents(&mut self, table: &Table, offset: usize) -> Result<Vec<Value>> {
+    async fn documents(&mut self, table: &Table, request: &Search) -> Result<Vec<Value>> {
         self.trim();
         self.hits
             .sort_unstable_by(|l, r| Self::compare(&self.sort, l, r));
-        let rows: Vec<_> = self.hits.iter().skip(offset).map(|h| h.row).collect();
+        let rows: Vec<_> = self
+            .hits
+            .iter()
+            .skip(request.offset)
+            .map(|h| h.row)
+            .collect();
         if rows.is_empty() {
             return Ok(Vec::new());
         }
@@ -259,7 +264,12 @@ impl Window {
         while let Some(batch) = stream.try_next().await? {
             let data = column::<StringArray>(&batch, "payload")?;
             for i in 0..data.len() {
-                hits.push(serde_json::from_str(data.value(i)).map_err(Error::internal)?);
+                let mut doc: Document =
+                    serde_json::from_str(data.value(i)).map_err(Error::internal)?;
+                if let Some(fields) = &request.attributes_to_retrieve {
+                    doc.retain(|name, _| fields.binary_search(name).is_ok());
+                }
+                hits.push(Value::Object(doc));
             }
         }
         Ok(hits)
@@ -367,7 +377,7 @@ impl Collection {
                 fuzzy = !window.seen.is_empty();
             }
         }
-        let hits = window.documents(table, request.offset).await?;
+        let hits = window.documents(table, &request).await?;
         Ok(Results {
             hits,
             total: window.seen.len(),

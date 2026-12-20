@@ -127,7 +127,7 @@ The named volume persists. Restart with the same Compose project name and keys t
 Keep your application database as the source of truth. Send complete documents with a stable ID and a positive integer `_version` that increases per ID. Send deletions with their own higher version. If delivery fails, retry the original version. Changes are searchable after a successful write. Run `optimize` after bulk loads to compact files and refresh indexes.
 
 - **Data model.** Each index is a Lance table containing its definition, original documents and search data. A definition is fixed at creation. To change it, create another index, reload the data and switch clients.
-- **Access.** TextQ returns every field of each authorized document. Remove sensitive fields before ingestion. Use a trusted backend for user-specific keys and TLS for remote access.
+- **Access.** TextQ returns whole documents by default. Use [`attributesToRetrieve`](docs/api.md#search) to reduce response size. Anyone authorized to read a document can request all its fields. Remove sensitive fields before ingestion. Use a trusted backend for user-specific keys and TLS for remote access.
 - **Scale.** A search uses one table snapshot. Exact totals require inspecting matching row IDs, so measure broad queries and object storage traffic with representative data. The [benchmark guide](docs/benchmark.md) includes a 32,000-document example and a four-server test.
 - **Upgrades.** Stop older writers before upgrading tables created without document key metadata. Read the [migration procedure](docs/operations.md#upgrading-older-tables) before mixing versions.
 

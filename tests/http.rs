@@ -151,6 +151,77 @@ fn assert_hits(response: &Value, total: usize, ids: &[&str]) {
 }
 
 #[tokio::test]
+async fn result_fields_restrict_payloads_after_ranking_and_partition_the_cache() {
+    let dir = TempDir::new().unwrap();
+    let app = setup(&dir).await;
+    let mut visible = doc("a", 1, "graph", "long body");
+    visible["nested"] = json!({"id": 1});
+    visible["literal.name"] = json!(null);
+    let mut hidden = doc("b", 2, "graph", "private");
+    hidden["visible"] = json!(false);
+    post(
+        &app,
+        DOCUMENTS,
+        ADMIN,
+        json!({"documents":[visible, hidden]}),
+    )
+    .await;
+
+    let full = json!({"q":"graph","sort":["number:desc"]});
+    let mut projected = full.clone();
+    projected["attributesToRetrieve"] = json!(["id", "_version"]);
+    let original = admin_search(&app, SEARCH, full.clone(), "miss").await;
+    assert_eq!(original["hits"][0]["content"], "private");
+    let short = admin_search(&app, SEARCH, projected.clone(), "miss").await;
+    assert_eq!(
+        short["hits"],
+        json!([{"id":"b","_version":1},{"id":"a","_version":1}])
+    );
+    assert_eq!(short["total"], 2);
+    projected["attributesToRetrieve"] = json!(["_version", "id"]);
+    assert_eq!(
+        admin_search(&app, SEARCH, projected.clone(), "memory").await,
+        short
+    );
+    assert_eq!(
+        admin_search(&app, SEARCH, full.clone(), "memory").await,
+        original
+    );
+
+    let public = post(&app, SEARCH, PUBLIC, projected).await;
+    assert_eq!(public["hits"], json!([{"id":"a","_version":1}]));
+    assert_eq!(public["total"], 1);
+    let batch = json!({"queries":[
+        {"index":"problems","q":"graph","attributesToRetrieve":["nested","literal.name","absent"]},
+        {"index":"problems","q":"graph","attributesToRetrieve":["nested.id"]},
+        {"index":"problems","q":"graph"}
+    ]});
+    let result = post(&app, "/multi-search", PUBLIC, batch).await;
+    assert_eq!(
+        result["results"][0]["hits"],
+        json!([{"nested":{"id":1},"literal.name":null}])
+    );
+    assert_eq!(result["results"][1]["hits"], json!([{}]));
+    assert_eq!(result["results"][2]["hits"][0]["content"], "long body");
+
+    for invalid in [
+        json!(null),
+        json!("id"),
+        json!([]),
+        json!(["id", "id"]),
+        json!([" "]),
+        json!(["a\nb"]),
+        json!(["가".repeat(43)]),
+        json!((0..33).map(|n| n.to_string()).collect::<Vec<_>>()),
+    ] {
+        let bad = json!({"q":"graph","attributesToRetrieve":invalid});
+        request(&app, "POST", SEARCH, PUBLIC, bad, 400).await;
+    }
+    let invalid = json!({"queries":[{"index":"problems","attributesToRetrieve":[]}]});
+    request(&app, "POST", "/multi-search", PUBLIC, invalid, 400).await;
+}
+
+#[tokio::test]
 async fn cache_reuses_normalized_queries_and_distinguishes_search_options() {
     let dir = TempDir::new().unwrap();
     let app = setup(&dir).await;

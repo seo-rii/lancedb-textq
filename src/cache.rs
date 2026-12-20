@@ -151,6 +151,7 @@ impl SearchCache {
                 q,
                 gate,
                 &request.sort,
+                &request.attributes_to_retrieve,
                 request.offset,
                 request.limit,
                 request.fuzzy,

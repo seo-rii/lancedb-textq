@@ -210,12 +210,41 @@ pub struct Search {
     pub filter: Option<Filter>,
     #[serde(default)]
     pub sort: Vec<String>,
+    #[serde(
+        default,
+        rename = "attributesToRetrieve",
+        deserialize_with = "result_fields"
+    )]
+    pub attributes_to_retrieve: Option<Vec<String>>,
     #[serde(default)]
     pub offset: usize,
     #[serde(default = "default_limit")]
     pub limit: usize,
     #[serde(default = "default_fuzzy")]
     pub fuzzy: bool,
+}
+
+// An omitted projection returns the original document. An invalid projection must
+// never silently expand to every field, including when sent through multi-search.
+fn result_fields<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Vec<String>>, D::Error> {
+    use serde::de::Error as _;
+    let mut fields = Vec::<String>::deserialize(deserializer)?;
+    if !(1..=32).contains(&fields.len()) {
+        return Err(D::Error::custom("expected 1 to 32 result fields"));
+    }
+    for field in &fields {
+        if field != "_version" && check_field(field).is_err() {
+            return Err(D::Error::custom("invalid result field"));
+        }
+    }
+    // A projection is a set. Equivalent requests share a cache key.
+    fields.sort_unstable();
+    if fields.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(D::Error::custom("duplicate result field"));
+    }
+    Ok(Some(fields))
 }
 
 fn default_limit() -> usize {
