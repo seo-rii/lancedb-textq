@@ -1,0 +1,10 @@
+{
+  "name": "guides",
+  "searchableAttributes": [
+    {"type": "substring", "field": "title"},
+    {"type": "fulltext", "field": "summary"}
+  ],
+  "filterableAttributes": ["price"],
+  "access": {"publicField": "published"},
+  "vector": {"model": "demo-v1", "dimensions": 2, "fields": ["title", "summary"]}
+}
