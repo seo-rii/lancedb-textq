@@ -329,15 +329,36 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/Search'
-            example:
-              q: ㄱㄹㅍ
-              filter:
-                and:
-                  - {field: tags, op: in, value: [graph, tree]}
-                  - {field: difficulty, op: gte, value: 2}
-              sort: ['difficulty:desc', 'number:asc']
-              limit: 10
-              fuzzy: false
+            examples:
+              simple:
+                summary: Korean initials with a tag filter
+                value:
+                  q: ㄱㄹㅍ
+                  filter:
+                    and:
+                      - {field: tags, op: in, value: [graph, tree]}
+                      - {field: difficulty, op: gte, value: 2}
+                  sort: ['difficulty:desc', 'number:asc']
+                  limit: 10
+                  fuzzy: false
+              catalog:
+                summary: Match a name or phrase and count product categories
+                value:
+                  query:
+                    and:
+                      - or:
+                          - {q: travel, fields: [name], mode: prefix}
+                          - {q: weather proof, fields: [description], mode: phrase}
+                      - not: {q: refurbished, fields: [name, description]}
+                  filter:
+                    and:
+                      - {field: price, op: between, value: [50, 100]}
+                      - {field: inStock, op: eq, value: true}
+                  facets: [brand, tags]
+                  maxValuesPerFacet: 2
+                  sort: ['price:asc']
+                  attributesToRetrieve: [sku, name, price]
+                  limit: 1
       responses:
         '200':
           description: Visible matches from one table snapshot
@@ -597,21 +618,54 @@ components:
             or:
               $ref: '#/components/schemas/Clauses'
         - type: object
-          required: [field, op, value]
+          required: [not]
           additionalProperties: false
           properties:
-            field:
-              $ref: '#/components/schemas/Field'
-            op: {type: string, const: eq}
-            value:
-              $ref: '#/components/schemas/Scalar'
+            not:
+              $ref: '#/components/schemas/Filter'
         - type: object
           required: [field, op, value]
           additionalProperties: false
           properties:
             field:
               $ref: '#/components/schemas/Field'
-            op: {type: string, enum: [in, all]}
+            op: {type: string, enum: [eq, ne]}
+            value:
+              description: Null matches missing fields, explicit nulls and empty arrays for eq.
+              anyOf:
+                - $ref: '#/components/schemas/Scalar'
+                - type: 'null'
+        - type: object
+          required: [field, op, value]
+          additionalProperties: false
+          properties:
+            field:
+              $ref: '#/components/schemas/Field'
+            op: {type: string, const: exists}
+            value:
+              type: boolean
+              description: True requires at least one indexed value.
+        - type: object
+          required: [field, op, value]
+          additionalProperties: false
+          properties:
+            field:
+              $ref: '#/components/schemas/Field'
+            op: {type: string, const: between}
+            value:
+              type: array
+              description: Inclusive integer bounds in ascending order. Only single integers match.
+              minItems: 2
+              maxItems: 2
+              items:
+                $ref: '#/components/schemas/Int64'
+        - type: object
+          required: [field, op, value]
+          additionalProperties: false
+          properties:
+            field:
+              $ref: '#/components/schemas/Field'
+            op: {type: string, enum: [in, nin, all]}
             value:
               type: array
               minItems: 1
@@ -633,19 +687,107 @@ components:
       maxItems: 63
       items:
         $ref: '#/components/schemas/Filter'
+    SearchAttributes:
+      type: array
+      description: Select declared searchable fields or the number field. Omitting selects all.
+      minItems: 1
+      maxItems: 9
+      uniqueItems: true
+      items:
+        $ref: '#/components/schemas/Field'
+    QueryGroup:
+      type: array
+      minItems: 1
+      maxItems: 16
+      items:
+        $ref: '#/components/schemas/Query'
+    Query:
+      description: >-
+        Boolean expression evaluated on the authorized snapshot. Maximum depth 8,
+        64 nodes, 1024 UTF-8 bytes of text, 16 terms and 16 search clauses after
+        splitting all/any into terms. Each nested filter counts as one clause.
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [and]
+          properties:
+            and:
+              $ref: '#/components/schemas/QueryGroup'
+        - type: object
+          additionalProperties: false
+          required: [or]
+          properties:
+            or:
+              $ref: '#/components/schemas/QueryGroup'
+        - type: object
+          additionalProperties: false
+          required: [not]
+          properties:
+            not:
+              $ref: '#/components/schemas/Query'
+        - type: object
+          additionalProperties: false
+          required: [filter]
+          properties:
+            filter:
+              $ref: '#/components/schemas/Filter'
+        - type: object
+          additionalProperties: false
+          required: [q]
+          properties:
+            q:
+              type: string
+              minLength: 1
+              maxLength: 1024
+              pattern: '\S'
+              not: {pattern: '\u0000'}
+            fields:
+              $ref: '#/components/schemas/SearchAttributes'
+            mode:
+              type: string
+              enum: [all, any, phrase, prefix, exact]
+              default: all
+              description: >-
+                All or any terms across selected fields, or a normalized literal
+                substring, field prefix or complete field respectively.
     SearchFields:
       type: object
+      if:
+        required: [query]
+      then:
+        not:
+          required: [restrictSearchableAttributes]
+        properties:
+          q: {type: string, pattern: '^\s*$'}
+          fuzzy: {const: false}
       properties:
         q:
           type: string
           default: ''
           maxLength: 1024
           pattern: '^[^\u0000]*$'
-          description: At most 1024 UTF-8 bytes and 16 terms. An empty query lists accessible documents.
+          description: At most 1024 UTF-8 bytes and 16 terms. Empty q without query lists accessible documents.
+        restrictSearchableAttributes:
+          $ref: '#/components/schemas/SearchAttributes'
+        query:
+          $ref: '#/components/schemas/Query'
         filter:
           anyOf:
             - $ref: '#/components/schemas/Filter'
             - type: 'null'
+        facets:
+          type: array
+          description: Count distinct matching documents per value of each declared filter field.
+          default: []
+          maxItems: 8
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/Field'
+        maxValuesPerFacet:
+          type: integer
+          default: 10
+          minimum: 1
+          maximum: 100
         sort:
           type: array
           maxItems: 8
@@ -673,8 +815,7 @@ components:
         limit: {type: integer, minimum: 1, maximum: 100, default: 20}
         fuzzy:
           type: boolean
-          default: true
-          description: Allow a spelling fallback on eligible single words when the first pass has no hits.
+          description: Defaults to true for q. Omit or set to false for query.
     Search:
       type: object
       allOf:
@@ -689,6 +830,14 @@ components:
         index:
           $ref: '#/components/schemas/IndexName'
       unevaluatedProperties: false
+    FacetBucket:
+      type: object
+      additionalProperties: false
+      required: [value, count]
+      properties:
+        value:
+          $ref: '#/components/schemas/Scalar'
+        count: {type: integer, minimum: 1}
     Results:
       type: object
       required: [hits, total, offset, limit, fuzzy]
@@ -700,6 +849,18 @@ components:
             type: object
             description: Original document or its selected fields. A projected hit may be empty.
             additionalProperties: true
+        facets:
+          type: object
+          description: >-
+            Only included for requested facets. Each field lists counts before
+            pagination in descending count order, then ascending typed value.
+          minProperties: 1
+          maxProperties: 8
+          additionalProperties:
+            type: array
+            maxItems: 100
+            items:
+              $ref: '#/components/schemas/FacetBucket'
         total:
           type: integer
           minimum: 0

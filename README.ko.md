@@ -8,6 +8,7 @@ TextQ는 JSON 문서를 검색하는 셀프 호스팅 HTTP 서버입니다. 제�
 
 | 하고 싶은 일 | TextQ의 동작 |
 | --- | --- |
+| 복합 검색과 집계 | [검색식](docs/api.ko.md#복합-검색)에서 필드별 검색어와 필터를 `and`, `or`, `not`으로 조합하고, 검색 결과 전체에서 브랜드별 상품 수 등을 집계합니다. |
 | 이름 일부, 기호, 번호로 찾기 | 부분 문자열 검색은 `C++`와 `A+B` 같은 기호를 보존합니다. 번호 필드를 지정하면 입력한 숫자와 정확히 일치하는 문서를 먼저 보여 줍니다. |
 | 제목과 본문을 함께 검색하기 | 기본 순서는 제목 전체 일치, 제목 부분 일치, 본문 일치 순입니다. 본문에는 `simple` 토크나이저나 이미지에 포함된 한국어 `ko-dic` 사전을 사용합니다. |
 | 검색 결과의 공개 범위 제한하기 | 읽기 전용 키마다 허용 인덱스를 지정합니다. 선택적으로 접근 규칙을 설정해 공개 문서와 본인 소유 문서만 보여 줄 수 있습니다. |
@@ -28,12 +29,12 @@ cd lancedb-textq
 
 ### 1. 서버 실행하기
 
-관리자 키와 검색 키를 따로 만듭니다. 이 예제의 검색 키로는 아래에서 만들 두 인덱스를 조회할 수 있습니다. 관리자 키는 애플리케이션의 서버 측에서만 사용하세요.
+관리자 키와 검색 키를 따로 만듭니다. 이 예제의 검색 키로는 아래에서 만들 세 인덱스를 조회할 수 있습니다. 관리자 키는 애플리케이션의 서버 측에서만 사용하세요.
 
 ```sh
 export TEXTQ_MASTER_KEY="$(openssl rand -hex 32)"
 export READER_KEY="$(openssl rand -hex 32)"
-export TEXTQ_SEARCH_KEYS="$(printf '[{"key":"%s","indexes":["problems","articles"]}]' "$READER_KEY")"
+export TEXTQ_SEARCH_KEYS="$(printf '[{"key":"%s","indexes":["problems","articles","catalog"]}]' "$READER_KEY")"
 export TEXTQ_PORT=8080
 export URL="http://127.0.0.1:$TEXTQ_PORT"
 
@@ -115,7 +116,27 @@ printf 'Authorization: Bearer %s\n' "$READER_KEY" |
 
 두 단어가 모두 들어 있는 `a`만 검색됩니다. `route`로 검색하면 두 문서가 모두 나오고, `outi`를 입력하면 제목 `Routing`의 일부와 일치합니다.
 
-### 5. 서버 종료하기
+### 5. 상품 검색과 집계하기
+
+1단계에서 설정한 키로 [상품 인덱스](examples/catalog.json)를 만들고 [상품 네 개](examples/catalog-documents.json)를 넣습니다. [검색 요청](examples/catalog-search.json)은 이름이 `travel`로 시작하거나 설명에 `weather proof`가 포함된 상품을 찾습니다. 리퍼 제품을 제외하고 재고가 있는 50~100 가격대의 상품만 남깁니다.
+
+```sh
+printf 'Authorization: Bearer %s\n' "$TEXTQ_MASTER_KEY" |
+  curl -fsS -w '\n' -H @- -H 'Content-Type: application/json' \
+    "$URL/indexes" --data-binary @examples/catalog.json
+
+printf 'Authorization: Bearer %s\n' "$TEXTQ_MASTER_KEY" |
+  curl -fsS -w '\n' -H @- -H 'Content-Type: application/json' \
+    "$URL/indexes/catalog/documents" --data-binary @examples/catalog-documents.json
+
+printf 'Authorization: Bearer %s\n' "$READER_KEY" |
+  curl -fsS -w '\n' -H @- -H 'Content-Type: application/json' \
+    "$URL/indexes/catalog/search" --data-binary @examples/catalog-search.json
+```
+
+검색에 맞는 상품은 두 개입니다. 가격순으로 한 건만 요청했으므로 첫 페이지에는 `Daypack`만 보입니다. `facets.tags`에서 `bags`의 개수는 두 상품을 모두 세어 2입니다. 다음 상품인 `Travel bag`을 보려면 요청에 `"offset": 1`을 추가하세요.
+
+### 6. 서버 종료하기
 
 ```sh
 docker compose down

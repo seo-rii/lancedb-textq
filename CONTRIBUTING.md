@@ -53,7 +53,8 @@ This starts a development process with only an admin key. The native server list
 | Process, HTTP and authentication | [main.rs](src/main.rs), [api.rs](src/api.rs), [error.rs](src/error.rs) |
 | Index and request types | [model.rs](src/model.rs), [OpenAPI](docs/openapi.yaml) |
 | Text normalization, Korean initials and dictionary checks | [text.rs](src/text.rs), [installer](scripts/install-ko-dic.sh) |
-| Query planning, visibility, ranking and pagination | [search.rs](src/search.rs), [filter.rs](src/filter.rs) |
+| Boolean queries, field selection and typed filters | [query.rs](src/query.rs), [filter.rs](src/filter.rs) |
+| Visibility, ranking, facet counts and pagination | [search.rs](src/search.rs), [facets.rs](src/facets.rs) |
 | Snapshot identity, in-memory caching and Redis | [cache.rs](src/cache.rs), [cache settings](docs/operations.md#search-result-cache) |
 | Key loading, storage mode and encrypted object I/O | [encryption.rs](src/encryption.rs), [objects.rs](src/encryption/objects.rs), [encryption settings](docs/operations.md#encryption-at-rest) |
 | Table schema, version checks, indexes and concurrent commits | [store.rs](src/store.rs), [create.rs](src/create.rs) |
@@ -75,7 +76,7 @@ python3 -B -m unittest discover -s tests -p 'test_*.py'
 
 | Change | Focused checks |
 | --- | --- |
-| Search, filters or authorization | Add a case to [HTTP tests](tests/http.rs). Run `cargo test --locked --test http` and check visible hits, ordering and totals. |
+| Search, filters or authorization | Add a case to the [HTTP tests](tests/http.rs), [query tests](tests/http/query.rs) or [filter and facet tests](tests/http/general.rs). Run `cargo test --locked --test http` and check visible hits, ordering, totals and facet counts. |
 | Merge logic or table creation | Run `cargo test --locked --test multi_writer`. Include competing updates, stale events, deletions and restarts. The process test uses loopback sockets. |
 | Korean tokenization or large queries | Run the two opt-in tests below. The first needs the dictionary. The second generates 32,000 documents. |
 | Storage backends | Run the [four-server emulator test](docs/benchmark.md#four-local-servers). Use disposable resources for any additional provider tests. |

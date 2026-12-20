@@ -148,12 +148,16 @@ Both public documents match. Sorting by difficulty puts `p2` first even though `
 | Request field | Default | Meaning |
 | --- | --- | --- |
 | `q` | `""` | Up to 1,024 bytes before normalization and 16 whitespace-separated terms. No NUL characters. An empty query lists visible documents that pass the filter. |
+| `restrictSearchableAttributes` | All search fields | Restrict which fields a simple `q` searches, including spelling fallback. |
+| `query` | Omitted | A [Boolean query](#boolean-queries) with field-specific text or filter clauses. |
 | `filter` | `null` | A structured condition over declared filter fields. |
+| `facets` | `[]` | [Count values](#facets) for up to eight distinct filterable fields. |
+| `maxValuesPerFacet` | `10` | Return the top 1–100 values per requested field. |
 | `sort` | `[]` | Up to eight distinct sort fields, in priority order. |
 | `attributesToRetrieve` | All fields | Return only the listed top-level keys. Supply 1–32 distinct, nonblank names of up to 128 UTF-8 bytes each, without control characters. |
 | `offset` | `0` | Number of matches to skip, from 0 to 100,000. |
 | `limit` | `20` | Page size from 1 to 100. |
-| `fuzzy` | `true` | Allow a spelling fallback if the initial search finds no eligible matches. |
+| `fuzzy` | `true` for `q`, `false` for `query` | Allow a spelling fallback if the initial search finds no eligible matches. |
 
 `total` counts distinct matches after access control and filtering, before pagination. A document matching several fields appears once. An offset at or beyond `total` returns an empty `hits` array. The response's `fuzzy` flag is true only when the fallback found matches.
 
@@ -169,7 +173,7 @@ Successful admin searches include an `X-TextQ-Cache` response header. Reader res
 
 TextQ normalizes searchable text and queries using Unicode NFC, lowercasing, then NFC again. It trims and collapses whitespace to single spaces. Stored response fields retain their original values.
 
-Explicit sort terms take precedence. Ties use the following order, which is also the default ranking.
+For a simple `q`, explicit sort terms take precedence. Ties use the following order, which is also the default ranking.
 
 1. An exact `numberField` match for an all-digit query such as `102`. Leading zeros matter.
 2. An entire `substring` field equal to the normalized query.
@@ -183,13 +187,73 @@ Remaining ties use the string form of the primary key in ascending order. An emp
 - `koreanInitials` accepts only Korean leading consonants and optional whitespace for this extra match. Both `ㄱㄹㅍ` and `ᄀᄅᄑ` match `그래프`. Word boundaries remain in the initials representation.
 - Fuzzy fallback searches indexed terms with edit distance one. It accepts one word of 4–32 characters, either ASCII letters or Hangul syllables. It includes full-text fields and the words from substring fields. For example, `다익스티라` can match `다익스트라`. The same reader scope and filters apply.
 
+### Boolean queries
+
+For a simple field restriction, send `{"q":"camera","restrictSearchableAttributes":["name"]}`. Spelling fallback also respects the selection. To combine conditions, supply `query`. This example finds articles where a title starts with “travel” or the article is tagged as a guide. It requires “northern lights” in the body and excludes drafts by title.
+
+```json
+{
+  "query": {
+    "and": [
+      {"or": [
+        {"q": "travel", "fields": ["title"], "mode": "prefix"},
+        {"filter": {"field": "tags", "op": "eq", "value": "guide"}}
+      ]},
+      {"q": "northern lights", "fields": ["body"], "mode": "phrase"},
+      {"not": {"q": "draft", "fields": ["title"]}}
+    ]
+  },
+  "filter": {"field": "year", "op": "gte", "value": 2020},
+  "facets": ["tags"],
+  "attributesToRetrieve": ["id", "title"]
+}
+```
+
+Each node has one form. Use a nonempty `and` or `or` array, a single child under `not`, a `filter` expression, or a nonblank `q` with optional `fields` and `mode`. A top-level `filter` applies to the entire expression. Every branch runs on the same snapshot of live documents visible to the caller. Even a query consisting solely of `not` can only select documents from this set.
+
+| Mode | Meaning after text normalization |
+| --- | --- |
+| `all` (default) | Every whitespace-separated term must match. Each term can match a different selected field using its configured search type. |
+| `any` | At least one such term must match. |
+| `phrase` | One field contains the whole text as a contiguous substring, including spaces and punctuation. |
+| `prefix` | One field starts with the whole text. This tests the beginning of the field. |
+| `exact` | One field equals the whole text. |
+
+Both field selectors use 1–9 distinct names from `searchableAttributes` and `numberField`. Omit the selector to use all of them. A name selects all search types declared for that name. The number field only matches equal digit strings. Literal modes (`phrase`, `prefix`, `exact`) compare the normalized field directly, without tokenization, wildcards, compact spacing or initials. Field selection controls matching. Use `attributesToRetrieve` to shape hits and `access` to restrict document visibility. Neither field list enforces field-level permissions.
+
+With `query`, omit top-level `q` or leave it blank. Omit `restrictSearchableAttributes` and omit `fuzzy` or set it to `false`. These rules also apply to each item in `/multi-search`. No index migration is needed to use existing searchable and filterable fields.
+
+Explicit sorting comes first. Ties use the best positive match class from the ranking above, then more matching positive terms, higher combined full-text score and ascending primary key. Literal equality counts as an exact match. Phrase and prefix matches count as substrings. Filters and terms under an odd number of negations do not contribute to relevance.
+
+The expression allows 8 levels including the root, 64 nodes, 1,024 UTF-8 bytes of text before normalization and 16 whitespace-separated terms in total. NUL is forbidden. Up to 16 clauses are evaluated after splitting `all` and `any` into terms. Each literal or nested filter contributes one clause. Each filter has the [filter limits](#filters-and-sorting) below. Broad expressions cost more than a simple `q`. TextQ returns HTTP 400 above one million distinct candidate rows across clauses, even if the final intersection would be small. Add a top-level filter to narrow all branches. A complement can require reading the full visible set.
+
+### Facets
+
+Request `{"facets":["brand","tags"],"maxValuesPerFacet":2,"limit":1}` on the [sample catalog](../examples/catalog.json) to count each value across all visible matches before pagination. Every document contributes once per distinct value, including when a tag repeats. Missing fields, nulls and empty arrays contribute nothing. Counts reflect every filter, including filters on the facet itself.
+
+With the [complete catalog request](../examples/catalog-search.json), the response includes the following object alongside `hits` and `total`.
+
+```json
+{
+  "facets": {
+    "brand": [{"value": "Maple", "count": 1}, {"value": "Pine", "count": 1}],
+    "tags": [{"value": "bags", "count": 2}, {"value": "cabin", "count": 1}]
+  }
+}
+```
+
+Buckets preserve JSON scalar types. Counts descend, with ties in ascending typed sort order. A requested field with no values returns `[]`. Omitting `facets` or sending `[]` leaves the response unchanged. Exact counts require reading the requested filter columns for every match. More than 100,000 distinct field/value pairs or 8 MiB of unique encoded labels across those fields returns HTTP 400. Narrow the search or request fewer fields. `maxValuesPerFacet` limits the returned buckets after counting.
+
 ### Filters and sorting
 
-Use a single `{"field":"tags","op":"eq","value":"graph"}` test or nest tests under `and` and `or`. Each group requires at least one child. The entire expression allows eight levels including the root, 64 nodes including groups and 256 comparison values. Readers cannot override visibility through a filter.
+Use a single `{"field":"tags","op":"eq","value":"graph"}` test or nest tests under `and` and `or`. Each group requires at least one child. Wrap one test or group in `{"not": ...}` to select its complement, including rows on which a numeric comparison has no value to test. The entire expression allows eight levels including the root, 64 nodes including groups and 256 comparison values. Readers cannot override visibility through a filter.
 
 | Operator | Query value | Matches |
 | --- | --- | --- |
-| `eq` | One scalar | The same scalar or an array containing it. |
+| `eq`, `ne` | One scalar or `null` | Equality or its complement. Equality tests array membership for a scalar. `eq` with `null` means no indexed value. |
+| `exists` | Boolean | `true` requires at least one indexed value. `false` matches a missing field, `null` or an empty array. |
+| `between` | `[low, high]` | A single integer in the inclusive range. Both bounds must be signed 64-bit integers with `low <= high`. |
+| `nin` | A nonempty array | None of the listed scalars, including when the field has no values. |
 | `in` | A nonempty array | At least one of the supplied values. |
 | `all` | A nonempty array | Every supplied value. |
 | `gt`, `gte`, `lt`, `lte` | A signed 64-bit integer | A single integer field satisfying the comparison. Arrays do not participate in range comparisons. |

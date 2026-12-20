@@ -95,7 +95,7 @@ Back up the entire directory or prefix, including the marker. For encrypted stor
 
 ### Search result cache
 
-TextQ checks permissions, validates the query and opens the current table snapshot before consulting the cache. This still requires a version lookup on GCS. Cache keys distinguish the database, index, snapshot, reader scope, normalized query, filters, sort order, selected response fields, page and fuzzy setting. A change to an index, such as making a document private, advances its table version. Subsequent searches skip all results from the previous version. Old entries expire without a flush.
+TextQ checks permissions, validates the query and opens the current table snapshot before consulting the cache. This still requires a version lookup on GCS. Cache keys distinguish the database, index, snapshot, reader scope, normalized `q`, structured `query`, search fields, filters, facet settings, sort order, selected response fields, page and fuzzy setting. A change to an index, such as making a document private, advances its table version. Subsequent searches skip all results from the previous version. Old entries expire without a flush.
 
 Each search, including each item in `/multi-search`, checks local memory (L1), then Redis (L2) if configured. A Redis hit fills L1. On a miss or Redis timeout, TextQ searches LanceDB. Successful results up to 256 KiB of JSON are eligible for caching. To disable both caches, set `TEXTQ_CACHE_MEMORY_MIB=0` and leave `TEXTQ_REDIS_URL` unset.
 

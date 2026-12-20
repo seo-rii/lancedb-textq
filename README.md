@@ -8,6 +8,7 @@ For example, a reader can find **그래프 탐색** (graph traversal) by typing 
 
 | Search task | How TextQ handles it |
 | --- | --- |
+| Combine conditions and count results | Use [Boolean queries](docs/api.md#boolean-queries) to combine field-specific text and filters with `and`, `or` and `not`. Request facets such as counts by brand over all matches. |
 | Match part of a name, a symbol or an ID | Substring search preserves `C++` and `A+B`. An optional number field promotes exact numeric matches. |
 | Search titles and articles together | Exact and partial title matches come before body matches by default. Use `simple` tokenization or the bundled Korean `ko-dic` dictionary for full text. |
 | Restrict results | Read-only keys select indexes. An optional access rule gives each reader public documents and documents they own. |
@@ -28,12 +29,12 @@ cd lancedb-textq
 
 ### 1. Start the server
 
-Generate separate keys for administration and searching. This local reader can query the two example indexes. Keep the administrator key on the server side of your application.
+Generate separate keys for administration and searching. This local reader can query the three example indexes. Keep the administrator key on the server side of your application.
 
 ```sh
 export TEXTQ_MASTER_KEY="$(openssl rand -hex 32)"
 export READER_KEY="$(openssl rand -hex 32)"
-export TEXTQ_SEARCH_KEYS="$(printf '[{"key":"%s","indexes":["problems","articles"]}]' "$READER_KEY")"
+export TEXTQ_SEARCH_KEYS="$(printf '[{"key":"%s","indexes":["problems","articles","catalog"]}]' "$READER_KEY")"
 export TEXTQ_PORT=8080
 export URL="http://127.0.0.1:$TEXTQ_PORT"
 
@@ -115,7 +116,27 @@ printf 'Authorization: Bearer %s\n' "$READER_KEY" |
 
 Only `a` matches because both terms must occur in the text. Try `route` to get both documents, or `outi` to find the substring in `Routing`.
 
-### 5. Stop the server
+### 5. Search a product catalog and count matches
+
+Use the keys from step 1 to create a [catalog](examples/catalog.json) and load [four products](examples/catalog-documents.json). The [search request](examples/catalog-search.json) matches names starting with `travel` or descriptions containing `weather proof`. It excludes refurbished items and keeps in-stock products priced from 50 to 100 inclusive.
+
+```sh
+printf 'Authorization: Bearer %s\n' "$TEXTQ_MASTER_KEY" |
+  curl -fsS -w '\n' -H @- -H 'Content-Type: application/json' \
+    "$URL/indexes" --data-binary @examples/catalog.json
+
+printf 'Authorization: Bearer %s\n' "$TEXTQ_MASTER_KEY" |
+  curl -fsS -w '\n' -H @- -H 'Content-Type: application/json' \
+    "$URL/indexes/catalog/documents" --data-binary @examples/catalog-documents.json
+
+printf 'Authorization: Bearer %s\n' "$READER_KEY" |
+  curl -fsS -w '\n' -H @- -H 'Content-Type: application/json' \
+    "$URL/indexes/catalog/search" --data-binary @examples/catalog-search.json
+```
+
+Two products match. The first page shows only `Daypack` because the request sorts by ascending price and asks for one hit. In `facets.tags`, the count for `bags` is 2 across both products. Add `"offset": 1` to see `Travel bag` on the next page.
+
+### 6. Stop the server
 
 ```sh
 docker compose down

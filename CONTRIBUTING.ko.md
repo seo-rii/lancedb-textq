@@ -53,7 +53,8 @@ cargo run --locked
 | 프로세스, HTTP, 인증 | [main.rs](src/main.rs), [api.rs](src/api.rs), [error.rs](src/error.rs) |
 | 인덱스와 요청 타입 | [model.rs](src/model.rs), [OpenAPI](docs/openapi.yaml) |
 | 텍스트 정규화, 한국어 초성, 사전 검사 | [text.rs](src/text.rs), [설치 스크립트](scripts/install-ko-dic.sh) |
-| 질의 계획, 공개 범위, 결과 순서, 페이지 처리 | [search.rs](src/search.rs), [filter.rs](src/filter.rs) |
+| 복합 검색, 필드 선택, 자료형별 필터 | [query.rs](src/query.rs), [filter.rs](src/filter.rs) |
+| 공개 범위, 결과 순서, 필드별 집계, 페이지 처리 | [search.rs](src/search.rs), [facets.rs](src/facets.rs) |
 | 스냅샷 식별, 메모리 캐시와 Redis | [cache.rs](src/cache.rs), [캐시 설정](docs/operations.ko.md#검색-결과-캐시) |
 | 키 불러오기, 저장 방식과 암호화한 객체 읽기·쓰기 | [encryption.rs](src/encryption.rs), [objects.rs](src/encryption/objects.rs), [암호화 설정](docs/operations.ko.md#저장-데이터-암호화) |
 | 테이블 스키마, 버전 검사, 색인, 동시 커밋 | [store.rs](src/store.rs), [create.rs](src/create.rs) |
@@ -75,7 +76,7 @@ python3 -B -m unittest discover -s tests -p 'test_*.py'
 
 | 변경 영역 | 권장 확인 항목 |
 | --- | --- |
-| 검색, 필터, 권한 | [HTTP 테스트](tests/http.rs)에 사례를 추가하세요. `cargo test --locked --test http`로 조회 가능한 문서, 순서와 전체 건수를 확인합니다. |
+| 검색, 필터, 권한 | [HTTP 테스트](tests/http.rs), [복합 검색 테스트](tests/http/query.rs), [필터와 집계 테스트](tests/http/general.rs)에 사례를 추가하세요. `cargo test --locked --test http`로 조회 가능한 문서, 순서, 전체 건수와 집계를 확인합니다. |
 | 병합 로직, 테이블 생성 | `cargo test --locked --test multi_writer`를 실행합니다. 동시 수정, 오래된 이벤트, 삭제와 재시작을 포함하세요. 프로세스 테스트는 루프백 소켓을 사용합니다. |
 | 한국어 형태소 분석, 대량 검색 | 아래 선택 테스트 두 개를 실행합니다. 첫 테스트는 사전이 필요하고, 두 번째는 문서 32,000건을 생성합니다. |
 | 저장소 연동 | [로컬 서버 4개를 사용하는 에뮬레이터 테스트](docs/benchmark.ko.md#로컬-서버-4대)를 실행합니다. 외부 서비스 검증에는 별도의 임시 리소스를 사용하세요. |
