@@ -9,6 +9,7 @@ use crate::{
     filter::Filter,
     query::{Query, provided},
     text,
+    vector::VectorConfig,
 };
 
 pub type Document = Map<String, Value>;
@@ -26,6 +27,12 @@ pub struct Config {
     #[serde(default)]
     pub sortable_attributes: Vec<String>,
     pub access: Option<Access>,
+    #[serde(
+        default,
+        deserialize_with = "provided",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub vector: Option<VectorConfig>,
 }
 
 fn default_key() -> String {
@@ -161,6 +168,9 @@ impl Config {
             for field in attrs {
                 check_field(field)?;
             }
+        }
+        if let Some(vector) = &self.vector {
+            vector.validate(self)?;
         }
         Ok(())
     }

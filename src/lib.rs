@@ -12,6 +12,7 @@ mod query;
 mod search;
 mod store;
 mod text;
+mod vector;
 
 pub use api::{SearchKey, WriteKey, app, app_with_cache, app_with_encryption, app_with_write_keys};
 pub use cache::CacheConfig;

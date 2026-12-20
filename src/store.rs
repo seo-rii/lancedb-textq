@@ -224,6 +224,9 @@ fn schema(config: &Config) -> Result<SchemaRef> {
             .map(|c| Field::new(c.name(), DataType::Utf8, false)),
     );
     fields.extend(filter::fields(&config.filterable_attributes));
+    if let Some(vector) = &config.vector {
+        fields.extend(vector.storage_fields());
+    }
     let metadata = HashMap::from([(
         CONFIG.to_owned(),
         serde_json::to_string(config).map_err(Error::internal)?,
@@ -267,7 +270,12 @@ fn strings(values: Vec<String>) -> ArrayRef {
     Arc::new(StringArray::from_iter_values(values))
 }
 
-fn batch(config: &Config, rows: &[Row]) -> Result<RecordBatch> {
+fn batch(config: &Config, mut rows: Vec<Row>) -> Result<RecordBatch> {
+    let embeddings = config
+        .vector
+        .as_ref()
+        .map(|vector| vector.take_columns(rows.iter_mut().map(|row| row.document.as_mut())))
+        .transpose()?;
     let empty = Document::new();
     let docs: Vec<_> = rows
         .iter()
@@ -337,6 +345,9 @@ fn batch(config: &Config, rows: &[Row]) -> Result<RecordBatch> {
     ];
     arrays.extend(texts.into_iter().map(strings));
     arrays.extend(filter::columns(&config.filterable_attributes, &docs).map_err(Error::bad)?);
+    if let Some(columns) = embeddings {
+        arrays.extend(columns);
+    }
     RecordBatch::try_new(schema(config)?, arrays).map_err(Error::internal)
 }
 
@@ -485,7 +496,7 @@ impl Collection {
             return Err(Error::bad("duplicate primary keys in batch"));
         }
         let total = rows.len() as u64;
-        let batch = batch(&self.config, &rows)?;
+        let batch = batch(&self.config, rows)?;
         let _guard = self.writer.lock().await;
         self.ensure_document_key().await?;
         let stats = retry_conflicts(|| {
@@ -582,7 +593,7 @@ mod tests {
                 document: None,
             })
             .collect::<Vec<_>>();
-        let data = batch(&config, &rows).unwrap();
+        let data = batch(&config, rows).unwrap();
         let schema = data.schema();
         let mut fields = schema.fields().to_vec();
         fields[0] = Arc::new(Field::new(DOC_KEY, DataType::Utf8, false));
