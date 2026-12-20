@@ -11,10 +11,11 @@ Run the examples from the repository root against an empty test instance. Use th
 | GET | [`/health`](#health) | None | 200 |
 | POST | [`/indexes`](#create-an-index) | Admin | 201 |
 | GET | [`/indexes/{index}`](#read-the-index-definition) | Admin | 200 |
-| POST | [`/indexes/{index}/documents`](#insert-or-replace-documents) | Admin | 200 |
+| POST | [`/indexes/{index}/documents`](#insert-or-replace-documents) | Writer or admin | 200 |
 | POST | [`/indexes/{index}/search`](#search) | Reader or admin | 200 |
 | POST | [`/multi-search`](#multi-search) | Reader or admin | 200 |
-| DELETE | [`/indexes/{index}/documents/{id}?version={version}`](#delete-a-document) | Admin | 200 |
+| DELETE | [`/indexes/{index}/documents/{id}?version={version}`](#delete-a-document) | Writer or admin | 200 |
+| POST | [`/indexes/{index}/documents/delete`](#delete-a-batch) | Writer or admin | 200 |
 | POST | [`/indexes/{index}/optimize`](#optimize-an-index) | Admin | 200 |
 
 See also [matching and ranking](#matching-and-ranking), [filters and sorting](#filters-and-sorting) and [errors and retries](#errors-and-retries).
@@ -24,6 +25,7 @@ See also [matching and ranking](#matching-and-ranking), [filters and sorting](#f
 Send UTF-8 JSON with `Content-Type: application/json` for requests with bodies. The body limit is 8 MiB. All byte limits below use UTF-8. Send `Authorization: Bearer <key>` on every route except `/health`. Use HTTPS outside a local test environment.
 
 - The **admin key** (`TEXTQ_MASTER_KEY`) can manage every index and search all active documents, including private ones. Keep it on a trusted server.
+- Each **writer key** in `TEXTQ_WRITE_KEYS` can insert, replace and delete documents in its listed indexes. It cannot search, read definitions, create indexes or run optimization.
 - Each **reader key** in `TEXTQ_SEARCH_KEYS` has a fixed list of allowed index names and an optional `subject`. The server assigns these at startup. Clients cannot select a subject through a search request.
 - Without an `access` rule, a reader authorized for the index can see every active document in it. With a rule, a reader can see a document when its public field is `true` or its owner matches the reader's subject. Missing or null public fields count as private.
 - Access applies to the **entire document**. A reader can omit `attributesToRetrieve` to receive all original fields, including those absent from the index definition. Remove sensitive fields before ingestion or use a separate index with its own keys. See [keys and document visibility](operations.md#keys-and-document-visibility) for configuration.
@@ -86,7 +88,7 @@ printf 'Authorization: Bearer %s\n' "$TEXTQ_MASTER_KEY" |
     --data-binary @examples/documents.json
 ```
 
-The [request body](../examples/documents.json) is an object with a `documents` array of 1–1,000 objects. The first load returns `{"applied":3,"ignored":0}`. An identical replay returns `{"applied":0,"ignored":3}`. The `X-TextQ-Writer` response header contains a random identifier for the server process, useful for checking where batches were handled.
+The [request body](../examples/documents.json) is an object with a `documents` array of 1–1,000 objects. The first load returns `{"applied":3,"ignored":0}`. An identical replay returns `{"applied":0,"ignored":3}`. For admin requests only, the `X-TextQ-Writer` response header contains a random identifier for the server process, useful for checking where batches were handled.
 
 | Document field | Accepted values |
 | --- | --- |
@@ -241,6 +243,19 @@ Encode the ID as a URL path segment. Supply a positive signed 64-bit integer in 
 
 A delete records a versioned tombstone even when the document has never arrived. Deleting `p1` at version 2 suppresses inserts at versions 1 and 2. A complete replacement at version 3 restores it. Earlier storage snapshots may still contain the original data.
 
+## Delete a batch
+
+Use this endpoint for several deletions or for IDs that a URL parser could change, such as `..` and `a/b`. Send the literal string form of each primary key in `id`, even for numeric keys. Use `version` for the deletion revision.
+
+```sh
+printf 'Authorization: Bearer %s\n' "$TEXTQ_MASTER_KEY" |
+  curl -fsS -H @- "$URL/indexes/problems/documents/delete" \
+    -H 'Content-Type: application/json' \
+    -d '{"documents":[{"id":"..","version":2},{"id":"a/b","version":4}]}'
+```
+
+The server validates 1–1,000 distinct IDs and positive signed 64-bit versions before merging the batch. Invalid or duplicate entries reject the entire request. Each ID follows the [same version rules](#version-rules) as a single deletion. The first request on the sample index returns `{"applied":2,"ignored":0}`. A replay returns `{"applied":0,"ignored":2}`.
+
 ## Optimize an index
 
 ```sh
@@ -258,7 +273,7 @@ TextQ application errors use a JSON object such as `{"error":"index already exis
 | --- | --- | --- |
 | 400 | Invalid JSON, media type, body size, schema, query or version. | Check the payload and limits above. |
 | 401 | Missing or unrecognized bearer key. | Check the header and configured key. |
-| 403 | The key lacks admin or index access. | Check every requested index and the key scope. |
+| 403 | The key lacks permission for this operation or index. | Check the key's role and every requested index. |
 | 404 | Index or route missing. | Verify the route and index name. |
 | 409 | Existing index, incompatible primary key or duplicate legacy IDs. | Inspect the definition. For legacy conflicts, follow the [upgrade guidance](operations.md#upgrading-older-tables). |
 | 500 | Internal search or storage failure. | Check server logs. Verify the state before replaying writes. |

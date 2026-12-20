@@ -17,7 +17,7 @@ use crate::{
     EncryptionConfig,
     cache::{CacheConfig, SearchCache},
     error::{Error, Result},
-    model::{self, Config, Deletion, Documents, MultiSearch, Search, WriteStats},
+    model::{self, Config, Deletion, Documents, MultiSearch, Search, Tombstone, WriteStats},
     store::Store,
 };
 
@@ -30,12 +30,23 @@ pub struct SearchKey {
     pub subject: Option<String>,
 }
 
+/// May insert, replace or delete documents only in the listed indexes.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WriteKey {
+    pub key: String,
+    pub indexes: Vec<String>,
+}
+
 #[derive(Clone)]
 pub enum Principal {
     Admin,
     Reader {
         indexes: Arc<[String]>,
         subject: Option<String>,
+    },
+    Writer {
+        indexes: Arc<[String]>,
     },
 }
 
@@ -48,10 +59,18 @@ impl Principal {
         }
     }
 
-    fn authorize(&self, name: &str) -> Result<()> {
+    fn read(&self, name: &str) -> Result<()> {
         match self {
             Self::Admin => Ok(()),
             Self::Reader { indexes, .. } if indexes.iter().any(|i| i == name) => Ok(()),
+            _ => Err(Error::forbidden()),
+        }
+    }
+
+    fn write(&self, name: &str) -> Result<()> {
+        match self {
+            Self::Admin => Ok(()),
+            Self::Writer { indexes } if indexes.iter().any(|i| i == name) => Ok(()),
             _ => Err(Error::forbidden()),
         }
     }
@@ -73,6 +92,20 @@ fn validate_key(key: &str) -> anyhow::Result<()> {
         "keys must contain 16 to 512 visible ASCII characters"
     );
     Ok(())
+}
+
+fn scoped_indexes(
+    key: &str,
+    indexes: Vec<String>,
+    unique: &mut HashSet<String>,
+) -> anyhow::Result<Arc<[String]>> {
+    validate_key(key)?;
+    anyhow::ensure!(unique.insert(key.to_owned()), "duplicate key");
+    anyhow::ensure!(
+        !indexes.is_empty() && indexes.iter().all(|i| model::check_index(i).is_ok()),
+        "each scoped key needs a nonempty list of valid indexes"
+    );
+    Ok(indexes.into())
 }
 
 pub async fn app(uri: &str, master_key: &str, keys: Vec<SearchKey>) -> anyhow::Result<Router> {
@@ -97,6 +130,18 @@ pub async fn app_with_encryption(
     cache: CacheConfig,
     encryption: EncryptionConfig,
 ) -> anyhow::Result<Router> {
+    app_with_write_keys(uri, master_key, keys, Vec::new(), cache, encryption).await
+}
+
+/// Build a router with separate scoped readers and document writers.
+pub async fn app_with_write_keys(
+    uri: &str,
+    master_key: &str,
+    readers: Vec<SearchKey>,
+    writers: Vec<WriteKey>,
+    cache: CacheConfig,
+    encryption: EncryptionConfig,
+) -> anyhow::Result<Router> {
     validate_key(master_key)?;
     let mut auth = vec![(master_key.to_owned(), Principal::Admin)];
     let mut unique = HashSet::from([master_key.to_owned()]);
@@ -104,24 +149,17 @@ pub async fn app_with_encryption(
         key,
         indexes,
         subject,
-    } in keys
+    } in readers
     {
-        validate_key(&key)?;
-        anyhow::ensure!(unique.insert(key.clone()), "duplicate key");
-        anyhow::ensure!(
-            !indexes.is_empty() && indexes.iter().all(|i| model::check_index(i).is_ok()),
-            "each search key needs a nonempty list of valid indexes"
-        );
+        let indexes = scoped_indexes(&key, indexes, &mut unique)?;
         if let Some(s) = &subject {
             anyhow::ensure!(model::check_id(s).is_ok(), "invalid key subject");
         }
-        auth.push((
-            key,
-            Principal::Reader {
-                indexes: indexes.into(),
-                subject,
-            },
-        ));
+        auth.push((key, Principal::Reader { indexes, subject }));
+    }
+    for WriteKey { key, indexes } in writers {
+        let indexes = scoped_indexes(&key, indexes, &mut unique)?;
+        auth.push((key, Principal::Writer { indexes }));
     }
     let state = Arc::new(Service {
         cache: SearchCache::new(cache, encryption.cache_key(master_key))?,
@@ -135,6 +173,10 @@ pub async fn app_with_encryption(
         .route("/indexes/{index}", get(settings))
         .route("/indexes/{index}/documents", post(upsert))
         .route("/indexes/{index}/documents/{id}", delete(remove))
+        .route(
+            "/indexes/{index}/documents/delete",
+            post(remove_batch).delete(remove),
+        )
         .route("/indexes/{index}/search", post(search))
         .route("/indexes/{index}/optimize", post(optimize))
         .route("/multi-search", post(multi_search))
@@ -209,22 +251,35 @@ async fn upsert(
     Extension(who): Extension<Principal>,
     Path(index): Path<String>,
     Body(batch): Body<Documents>,
-) -> Result<impl IntoResponse> {
-    who.admin()?;
+) -> Result<Response> {
+    who.write(&index)?;
     let collection = app.store.writable(&index).await?;
     let stats = collection.upsert(batch.documents).await?;
-    // Admin-only, random per process. A load test can distinguish concurrent
-    // requests served by one instance from writes routed to multiple instances.
-    Ok(([("x-textq-writer", app.writer_id.clone())], Json(stats)))
+    let mut response = Json(stats).into_response();
+    if matches!(who, Principal::Admin) {
+        response.headers_mut().insert(
+            "x-textq-writer",
+            app.writer_id.parse().map_err(Error::internal)?,
+        );
+    }
+    Ok(response)
+}
+
+#[derive(Deserialize)]
+struct DeletePath {
+    index: String,
+    id: Option<String>,
 }
 
 async fn remove(
     State(app): State<App>,
     Extension(who): Extension<Principal>,
-    Path((index, id)): Path<(String, String)>,
+    Path(DeletePath { index, id }): Path<DeletePath>,
     Query(delete): Query<Deletion>,
 ) -> Result<Json<WriteStats>> {
-    who.admin()?;
+    who.write(&index)?;
+    // The static batch route also matches DELETE for the literal ID "delete".
+    let id = id.unwrap_or_else(|| "delete".into());
     Ok(Json(
         app.store
             .writable(&index)
@@ -232,6 +287,17 @@ async fn remove(
             .delete(id, delete.version)
             .await?,
     ))
+}
+
+async fn remove_batch(
+    State(app): State<App>,
+    Extension(who): Extension<Principal>,
+    Path(index): Path<String>,
+    Body(batch): Body<Documents<Tombstone>>,
+) -> Result<Json<WriteStats>> {
+    who.write(&index)?;
+    let collection = app.store.writable(&index).await?;
+    Ok(Json(collection.delete_many(batch.documents).await?))
 }
 
 async fn optimize(
@@ -250,7 +316,7 @@ async fn search(
     Path(index): Path<String>,
     Body(request): Body<Search>,
 ) -> Result<Response> {
-    who.authorize(&index)?;
+    who.read(&index)?;
     let page = app
         .store
         .get(&index)
@@ -279,7 +345,7 @@ async fn multi_search(
         return Err(Error::bad("expected 1 to 10 queries"));
     }
     for query in &batch.queries {
-        who.authorize(&query.index)?;
+        who.read(&query.index)?;
     }
     let mut results = Vec::with_capacity(batch.queries.len());
     for query in batch.queries {

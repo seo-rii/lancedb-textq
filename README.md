@@ -11,6 +11,7 @@ For example, a reader can find **그래프 탐색** (graph traversal) by typing 
 | Match part of a name, a symbol or an ID | Substring search preserves `C++` and `A+B`. An optional number field promotes exact numeric matches. |
 | Search titles and articles together | Exact and partial title matches come before body matches by default. Use `simple` tokenization or the bundled Korean `ko-dic` dictionary for full text. |
 | Restrict results | Read-only keys select indexes. An optional access rule gives each reader public documents and documents they own. |
+| Sync documents | Give a trusted worker a [writer key](docs/operations.md#keys-and-document-visibility) limited to the indexes it updates. It can upsert or [delete up to 1,000 documents](docs/api.md#delete-a-batch) per request. |
 | Replay a change stream | Each document has a monotonically increasing version. Retries and out-of-order events cannot undo newer updates or deletions. |
 | Run multiple replicas | Multiple processes can share a filesystem or write directly to compatible GCS or S3 storage with atomic conditional creation. |
 | Speed up repeated searches | Each process caches results in memory by default. Set [`TEXTQ_REDIS_URL`](docs/operations.md#search-result-cache) to share results across replicas through Redis or Valkey. Each search checks the current table version and reader permissions first. |

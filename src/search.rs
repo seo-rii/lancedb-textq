@@ -34,12 +34,16 @@ fn column<'a, T: Array + 'static>(batch: &'a RecordBatch, name: &str) -> Result<
 // every scan, including fallback searches, before any rows are counted.
 fn gate(principal: &Principal, request: &Search, config: &Config) -> Result<String> {
     let mut scope = col("deleted").eq(lit(false));
-    if let Principal::Reader { subject, .. } = principal {
-        let mut allowed = col("doc_public").eq(lit(true));
-        if let Some(owner) = subject {
-            allowed = allowed.or(col("doc_owner").eq(lit(owner.clone())));
+    match principal {
+        Principal::Admin => {}
+        Principal::Writer { .. } => return Err(Error::forbidden()),
+        Principal::Reader { subject, .. } => {
+            let mut allowed = col("doc_public").eq(lit(true));
+            if let Some(owner) = subject {
+                allowed = allowed.or(col("doc_owner").eq(lit(owner.clone())));
+            }
+            scope = scope.and(allowed);
         }
-        scope = scope.and(allowed);
     }
     let mut sql = expr_to_sql_string(&scope)?;
     if let Some(filter) = &request.filter {

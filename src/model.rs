@@ -192,8 +192,15 @@ impl Config {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Documents {
-    pub documents: Vec<Document>,
+pub struct Documents<T = Document> {
+    pub documents: Vec<T>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tombstone {
+    pub id: String,
+    pub version: i64,
 }
 
 #[derive(Deserialize)]

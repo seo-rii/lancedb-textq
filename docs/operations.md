@@ -18,6 +18,7 @@ TextQ reads its configuration at startup. Apply changes by restarting the binary
 | --- | --- | --- |
 | `TEXTQ_MASTER_KEY` | Required | Single administrator key for all indexes and operations. |
 | `TEXTQ_SEARCH_KEYS` | `[]` | JSON array of read-only keys, allowed indexes and optional subjects. |
+| `TEXTQ_WRITE_KEYS` | `[]` | JSON array of document writer keys and their allowed indexes. |
 | `TEXTQ_URI` | `./data` for the binary, `/data` in the image | Database directory or object store URI. Relative paths use the working directory. |
 | `TEXTQ_ENCRYPTION_KEY` or `TEXTQ_ENCRYPTION_KEY_FILE` | Unset | Enable encryption of LanceDB object contents with a key supplied directly or in a file. |
 | `TEXTQ_REDIS_ENCRYPTION_KEY` or `TEXTQ_REDIS_ENCRYPTION_KEY_FILE` | Unset | Override the key used to derive Redis cache keys. Can be set independently of storage encryption. |
@@ -32,7 +33,7 @@ TextQ reads its configuration at startup. Apply changes by restarting the binary
 
 ### Keys and document visibility
 
-For an isolated local test, generate an administrator key and two readers for the [sample index](../examples/index.json). Run the commands in one shell from the repository root.
+For an isolated local test, generate an administrator key, two readers and a writer for the [sample index](../examples/index.json). Run the commands in one shell from the repository root.
 
 ```sh
 export TEXTQ_MASTER_KEY="$(openssl rand -hex 32)"
@@ -41,13 +42,17 @@ export OWNER_KEY="$(openssl rand -hex 32)"
 export TEXTQ_SEARCH_KEYS="$(printf \
   '[{"key":"%s","indexes":["problems"]},{"key":"%s","indexes":["problems"],"subject":"author"}]' \
   "$READER_KEY" "$OWNER_KEY")"
+export WRITER_KEY="$(openssl rand -hex 32)"
+export TEXTQ_WRITE_KEYS="$(printf '[{"key":"%s","indexes":["problems"]}]' "$WRITER_KEY")"
 ```
 
-The keys must be distinct and contain 16–512 visible ASCII characters without spaces. Each reader needs at least one valid index name. With the unmodified [sample documents](../examples/documents.json), a search with an empty query returns two public documents for `READER_KEY`. The `OWNER_KEY` reader has the subject `author` and also sees the private draft, for a total of three.
+All keys must be distinct across roles and contain 16–512 visible ASCII characters without spaces. Each reader and writer needs at least one valid index name. With the unmodified [sample documents](../examples/documents.json), a search with an empty query returns two public documents for `READER_KEY`. The `OWNER_KEY` reader has the subject `author` and also sees the private draft, for a total of three.
+
+Give `WRITER_KEY` only to a trusted ingestion service. It can replace and delete any document in `problems`, including private records, and set visibility on new versions. A writer has no search or index management access. Each writer entry accepts only `key` and `indexes`. Rust callers can supply a `Vec<WriteKey>` through `app_with_write_keys(uri, master_key, readers, writers, cache, encryption)`. The other constructors configure zero scoped writers.
 
 A key's subject comes from server configuration. Anyone holding that key gets its full access. Keep administrator and user-specific keys in a trusted backend. If you omit `access` from an index definition, every reader authorized for that index can see all live documents. A reader can request the whole document by omitting `attributesToRetrieve`. Omit sensitive fields during ingestion.
 
-For production, use your runtime's secret manager. Avoid logging environment values, expanded Compose configuration, authorization headers and document payloads. To rotate a reader, add its replacement alongside it on every instance, migrate the clients, then remove the original everywhere. The server accepts one administrator key at a time. Coordinate administrator rotation with all writers.
+For production, use your runtime's secret manager. Avoid logging environment values, expanded Compose configuration, authorization headers and document payloads. To rotate a reader or writer, add its replacement alongside it on every instance, migrate the clients, then remove the original everywhere. The server accepts one administrator key at a time. Coordinate administrator rotation with clients that use the master key.
 
 ### Encryption at rest
 
@@ -235,7 +240,7 @@ An index definition is fixed at creation. For schema, tokenizer or visibility ch
 1. Save the original definition with `GET /indexes/{index}`. Pause writes or record a consistent source snapshot and its change-stream position.
 2. Load the new index in batches of up to 1,000 documents and 8 MiB per request. Preserve versions and replay deletions so delayed events cannot recreate removed documents.
 3. Catch up on changes and run `optimize`. Compare counts and representative searches as both administrator and scoped readers. Test private and deleted records explicitly.
-4. Update reader scopes on every replica and switch reads and writes together. Keep the old index until rollback is no longer needed. Replay intervening changes before switching back.
+4. Update reader and writer scopes on every replica and switch reads and writes together. Keep the old index until rollback is no longer needed. Replay intervening changes before switching back.
 
 For a storage-level backup, pause all writers and maintenance, then snapshot the full database directory or prefix. Restore into a separate location and verify it before changing `TEXTQ_URI`. Keep keys and model configuration available separately.
 
@@ -245,7 +250,7 @@ For a storage-level backup, pause all writers and maintenance, then snapshot the
 
 | Symptom | Action |
 | --- | --- |
-| Startup fails | Check key length, key uniqueness, reader JSON and `PORT`. Inspect local logs with `docker compose logs --tail 50 textq` and redact before sharing. |
+| Startup fails | Check key length, key uniqueness, reader and writer JSON and `PORT`. Inspect local logs with `docker compose logs --tail 50 textq` and redact before sharing. |
 | HTTP 401 or 403 | Check the bearer key, allowed index names and whether the operation requires the administrator. |
 | HTTP 404 after restart | Check the URI, working directory and Compose project name before creating anything. |
 | HTTP 409 on creation | Another request may have succeeded. Read the definition and verify it matches the intended schema. |

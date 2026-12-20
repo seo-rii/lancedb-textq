@@ -7,7 +7,7 @@ info:
     identifier: MIT
   description: >-
     Search JSON documents in LanceDB. Use the admin key for management.
-    For searches, use a reader key scoped to the requested indexes.
+    Use separate reader and writer keys scoped to the requested indexes.
     JSON bodies are limited to 8 MiB. The server also checks UTF-8 byte
     limits, field names, and the index-specific document shape.
 externalDocs:
@@ -115,8 +115,9 @@ paths:
       operationId: upsertDocuments
       summary: Insert or replace whole documents in a batch
       description: >-
-        Requires the admin key. A higher version wins per ID. Use the original
-        versions when retrying. The first batch also builds search indexes.
+        Requires a writer key for this index or the admin key. A higher version
+        wins per ID. Use the original versions when retrying. The first batch
+        also builds search indexes.
       parameters:
         - $ref: '#/components/parameters/Index'
       requestBody:
@@ -150,7 +151,7 @@ paths:
           description: Counts of changed and ignored documents
           headers:
             X-TextQ-Writer:
-              description: Random ID of the serving process
+              description: Admin only. Random ID of the serving process.
               schema: {type: string, format: uuid}
           content:
             application/json:
@@ -173,14 +174,82 @@ paths:
           $ref: '#/components/responses/Unavailable'
         '500':
           $ref: '#/components/responses/Internal'
+  /indexes/{index}/documents/delete:
+    post:
+      tags: [Documents]
+      operationId: deleteDocuments
+      summary: Record versioned deletions using literal IDs in the request body
+      description: >-
+        Requires a writer key for this index or the admin key. Each ID must be distinct.
+        Invalid entries reject the batch before the merge. A new deletion records its
+        version even if the document was never inserted. Retry with the same versions.
+      parameters:
+        - $ref: '#/components/parameters/Index'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [documents]
+              additionalProperties: false
+              properties:
+                documents:
+                  type: array
+                  minItems: 1
+                  maxItems: 1000
+                  items:
+                    type: object
+                    required: [id, version]
+                    additionalProperties: false
+                    properties:
+                      id:
+                        type: string
+                        minLength: 1
+                        maxLength: 256
+                        pattern: '\S'
+                        description: >-
+                          Literal string form of the primary key, up to 256 UTF-8
+                          bytes with no control characters. No URL encoding.
+                      version:
+                        $ref: '#/components/schemas/Version'
+            example:
+              documents:
+                - {id: '..', version: 2}
+                - {id: 'a/b', version: 4}
+      responses:
+        '200':
+          description: Counts of new and ignored deletion records
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WriteStats'
+              example: {applied: 2, ignored: 0}
+        '400':
+          $ref: '#/components/responses/Invalid'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '501':
+          $ref: '#/components/responses/UnsupportedStorage'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+        '500':
+          $ref: '#/components/responses/Internal'
   /indexes/{index}/documents/{id}:
     delete:
       tags: [Documents]
       operationId: deleteDocument
       summary: Record a deletion at a specific version
       description: >-
-        Requires the admin key. The version is retained even if the document
-        was never inserted. A later write must have a higher version to restore it.
+        Requires a writer key for this index or the admin key. The version is retained
+        even if the document was never inserted. A later write must have a higher version
+        to restore it. For IDs that are hard to encode, use the batch deletion endpoint.
       parameters:
         - $ref: '#/components/parameters/Index'
         - name: id
@@ -313,7 +382,7 @@ paths:
       tags: [Search]
       operationId: multiSearch
       summary: Search up to ten indexes or queries in request order
-      description: The supplied key must cover every index. Each query gets its own snapshot.
+      description: Requires a reader key for all requested indexes or the admin key. Each query gets its own snapshot.
       requestBody:
         required: true
         content:
@@ -372,7 +441,7 @@ components:
     bearer:
       type: http
       scheme: bearer
-      description: Static TextQ admin or reader key. Reader keys have a fixed scope.
+      description: Static TextQ admin, reader or writer key. Reader and writer keys have fixed index scopes.
   parameters:
     Index:
       name: index
@@ -671,7 +740,7 @@ components:
           schema:
             $ref: '#/components/schemas/Error'
     Forbidden:
-      description: The key lacks admin or index access
+      description: The key lacks permission for this operation or index
       content:
         application/json:
           schema:

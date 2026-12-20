@@ -6,6 +6,7 @@ services:
     environment:
       TEXTQ_MASTER_KEY: "${TEXTQ_MASTER_KEY:?Set TEXTQ_MASTER_KEY to a strong random value}"
       TEXTQ_SEARCH_KEYS: "${TEXTQ_SEARCH_KEYS:-[]}"
+      TEXTQ_WRITE_KEYS: "${TEXTQ_WRITE_KEYS:-[]}"
       TEXTQ_ENCRYPTION_KEY:
       TEXTQ_ENCRYPTION_KEY_FILE:
       TEXTQ_REDIS_ENCRYPTION_KEY:
