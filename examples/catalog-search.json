@@ -1,0 +1,20 @@
+{
+  "query": {
+    "and": [
+      {"or": [
+        {"q": "travel", "fields": ["name"], "mode": "prefix"},
+        {"q": "weather proof", "fields": ["description"], "mode": "phrase"}
+      ]},
+      {"not": {"q": "refurbished", "fields": ["name", "description"]}}
+    ]
+  },
+  "filter": {"and": [
+    {"field": "price", "op": "between", "value": [50, 100]},
+    {"field": "inStock", "op": "eq", "value": true}
+  ]},
+  "facets": ["brand", "tags"],
+  "maxValuesPerFacet": 2,
+  "sort": ["price:asc"],
+  "attributesToRetrieve": ["sku", "name", "price"],
+  "limit": 1
+}

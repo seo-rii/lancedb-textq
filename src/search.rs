@@ -1,4 +1,7 @@
-use std::{cmp::Ordering, collections::HashSet};
+use std::{
+    cmp::Ordering,
+    collections::{HashMap, HashSet},
+};
 
 use arrow_array::{Array, Float32Array, RecordBatch, StringArray, UInt64Array};
 use futures::TryStreamExt;
@@ -8,8 +11,8 @@ use lance_index::scalar::{
 };
 use lancedb::{
     Table,
-    expr::{DfExpr, col, contains, expr_to_sql_string, lit},
-    query::{ExecutableQuery, HasQuery, Query, QueryBase, Select},
+    expr::{DfExpr, col, contains, expr_to_sql_string, is_in, lit},
+    query::{ExecutableQuery, HasQuery, Query, QueryBase, QueryExecutionOptions, Select},
 };
 use serde_json::Value;
 
@@ -17,8 +20,10 @@ use crate::{
     api::Principal,
     cache::{Page, SearchCache},
     error::{Error, Result},
+    facets::Facets,
     filter::{self, Sort},
     model::{Attribute, Config, Document, Results, Search},
+    query::{Fields, Mode as TextMode, Program, Scan},
     store::Collection,
     text,
 };
@@ -61,28 +66,35 @@ fn any(predicates: Vec<DfExpr>) -> Option<DfExpr> {
 struct Plan<'a> {
     q: &'a str,
     terms: Vec<&'a str>,
-    titles: Vec<String>,
-    bodies: Vec<String>,
-    title_match: Option<DfExpr>,
+    substrings: Vec<String>,
+    fulltext_fields: Vec<String>,
+    substring_match: Option<DfExpr>,
     number: bool,
     literal: bool,
+    all_substrings: bool,
 }
 
 impl<'a> Plan<'a> {
-    fn new(q: &'a str, config: &Config) -> Self {
+    fn new(q: &'a str, config: &Config, fields: Fields) -> Self {
         let terms = q.split_whitespace().collect::<Vec<_>>();
         let initial = text::is_initial_query(q);
         let compact = text::allow_compact(q);
         let literal = initial || q.chars().any(|c| !c.is_alphanumeric() && c != ' ');
-        let number =
-            !q.is_empty() && config.number_field.is_some() && q.bytes().all(|c| c.is_ascii_digit());
+        let number = !q.is_empty() && fields.number && q.bytes().all(|c| c.is_ascii_digit());
         let mut predicates = Vec::new();
-        let mut titles = Vec::new();
-        let mut bodies = Vec::new();
+        let mut substrings = Vec::new();
+        let mut fulltext_fields = Vec::new();
         if number {
             predicates.push(col("doc_number").eq(lit(q.to_owned())));
         }
+        let mut all_substrings = true;
         for (i, attr) in config.searchable_attributes.iter().enumerate() {
+            if !fields.includes(i) {
+                if matches!(attr, Attribute::Substring { .. }) {
+                    all_substrings = false;
+                }
+                continue;
+            }
             match attr {
                 Attribute::Substring {
                     ignore_spaces,
@@ -107,19 +119,20 @@ impl<'a> Plan<'a> {
                             lit(text::initials(q)),
                         ));
                     }
-                    titles.push(name);
+                    substrings.push(name);
                 }
-                Attribute::Fulltext { .. } => bodies.push(format!("body{i}")),
+                Attribute::Fulltext { .. } => fulltext_fields.push(format!("body{i}")),
             }
         }
         Self {
             q,
             terms,
-            titles,
-            bodies,
-            title_match: any(predicates),
+            substrings,
+            fulltext_fields,
+            substring_match: any(predicates),
             number,
             literal,
+            all_substrings,
         }
     }
 }
@@ -130,7 +143,7 @@ enum Rank {
     Exact,
     Substring,
     Normalized,
-    Body,
+    Fulltext,
 }
 
 struct Hit {
@@ -139,6 +152,7 @@ struct Hit {
     sort: Vec<Value>,
     rank: Rank,
     score: f32,
+    coverage: u32,
 }
 
 struct Window {
@@ -147,18 +161,39 @@ struct Window {
     keep: usize,
     hits: Vec<Hit>,
     seen: HashSet<u64>,
+    facets: Facets,
 }
 
 impl Window {
+    fn columns(&self) -> Vec<&str> {
+        let mut columns = vec!["doc_key"];
+        if self.sorted {
+            columns.push("sort_data");
+        }
+        columns.extend(self.facets.columns());
+        columns
+    }
+
+    fn options(&self) -> QueryExecutionOptions {
+        let mut options = QueryExecutionOptions::default();
+        let fields = self.facets.columns().len();
+        if fields > 0 {
+            // Bound the number of multi-valued lists in each output batch.
+            options.max_batch_length = 256 / fields as u32;
+        }
+        options
+    }
+
     fn compare(sort: &Sort, left: &Hit, right: &Hit) -> Ordering {
         sort.compare(&left.sort, &right.sort)
             .then_with(|| left.rank.cmp(&right.rank))
+            .then_with(|| right.coverage.cmp(&left.coverage))
             .then_with(|| right.score.total_cmp(&left.score))
             .then_with(|| left.id.cmp(&right.id))
     }
 
     // Only the requested page needs full document JSON. Keep a bounded
-    // shortlist of ranks and use row IDs to deduplicate title and body hits.
+    // shortlist of ranks and use row IDs to deduplicate substring and full-text hits.
     fn trim(&mut self) {
         if self.hits.len() > self.keep {
             self.hits
@@ -167,81 +202,96 @@ impl Window {
         }
     }
 
-    async fn scan(&mut self, mut query: Query, plan: &Plan<'_>, mode: Mode) -> Result<()> {
-        let mut names = vec!["doc_key"];
-        if self.sorted {
-            names.push("sort_data");
+    fn add(&mut self, id: &str, row: u64, sort: Option<&str>, evidence: Evidence) -> Result<bool> {
+        if !self.seen.insert(row) {
+            return Ok(false);
         }
-        if mode == Mode::Title {
-            names.extend(plan.titles.iter().map(String::as_str));
-            if plan.number {
-                names.push("doc_number");
-            }
+        let sort = match sort {
+            None => Vec::new(),
+            Some(data) => serde_json::from_str(data).map_err(Error::internal)?,
+        };
+        self.hits.push(Hit {
+            id: id.to_owned(),
+            row,
+            rank: evidence.rank,
+            sort,
+            score: evidence.score,
+            coverage: evidence.mask.count_ones(),
+        });
+        if self.hits.len() >= (self.keep * 2).max(512) {
+            self.trim();
         }
-        if mode == Mode::Scored {
-            names.push("_score");
-            // The SDK sets a top-10 default for FTS. We need every eligible
-            // score to compute exact totals, custom sorts and stable tie breaks.
-            query.mut_query().limit = None;
-        }
-        let mut batches = query
-            .select(Select::columns(&names))
-            .with_row_id()
-            .execute()
-            .await?;
-        while let Some(batch) = batches.try_next().await? {
-            let ids = column::<StringArray>(&batch, "doc_key")?;
-            let rows = column::<UInt64Array>(&batch, "_rowid")?;
-            let sort_data = self
-                .sorted
-                .then(|| column::<StringArray>(&batch, "sort_data"))
-                .transpose()?;
-            let scores = (mode == Mode::Scored)
-                .then(|| column::<Float32Array>(&batch, "_score"))
-                .transpose()?;
-            let numbers = (mode == Mode::Title && plan.number)
-                .then(|| column::<StringArray>(&batch, "doc_number"))
-                .transpose()?;
-            let mut titles = Vec::new();
-            if mode == Mode::Title {
-                for name in &plan.titles {
-                    titles.push(column::<StringArray>(&batch, name)?);
-                }
-            }
-            for i in 0..batch.num_rows() {
-                let row = rows.value(i);
-                if !self.seen.insert(row) {
-                    continue;
-                }
-                let rank = if mode != Mode::Title {
-                    Rank::Body
-                } else if numbers.is_some_and(|n| n.value(i) == plan.q) {
-                    Rank::Number
-                } else if titles.iter().any(|t| t.value(i) == plan.q) {
-                    Rank::Exact
-                } else if titles
+        Ok(true)
+    }
+
+    // Positive expressions can use sparse lookups. For a query such as NOT X, rows
+    // matching no leaf may qualify too. Stream their keys through the original
+    // visibility gate instead of computing the complement against the whole index.
+    async fn resolve(
+        &mut self,
+        table: &Table,
+        base: &Query,
+        program: &Program,
+        mut evidence: HashMap<u64, Evidence>,
+    ) -> Result<()> {
+        let projection = Select::columns(&self.columns());
+        let options = self.options();
+        let counting = self.facets.columns().len() != 0;
+        let mut accepted = Vec::new();
+        let complement = program.matches(0);
+        let mut rows = Vec::new();
+        if !complement {
+            rows.extend(
+                evidence
                     .iter()
-                    .any(|t| plan.terms.iter().all(|term| t.value(i).contains(term)))
-                {
-                    Rank::Substring
-                } else {
-                    Rank::Normalized
-                };
-                let sort = match sort_data {
-                    None => Vec::new(),
-                    Some(s) => serde_json::from_str(s.value(i)).map_err(Error::internal)?,
-                };
-                self.hits.push(Hit {
-                    id: ids.value(i).to_owned(),
-                    row,
-                    rank,
-                    sort,
-                    score: scores.map_or(0., |s| s.value(i)),
-                });
-                if self.hits.len() >= (self.keep * 2).max(512) {
-                    self.trim();
+                    .filter_map(|(&row, item)| program.matches(item.mask).then_some(row)),
+            );
+            rows.sort_unstable();
+        }
+        let mut chunks = rows.chunks(2048);
+        loop {
+            let query = if complement {
+                base.clone()
+            } else if let Some(chunk) = chunks.next() {
+                // Only previously authorized IDs from this exact snapshot. Order
+                // is irrelevant here, so stream matches without restoring input order.
+                let ids = chunk.iter().copied().map(lit).collect();
+                table.query().only_if_expr(is_in(col("_rowid"), ids))
+            } else {
+                break;
+            };
+            let mut stream = query
+                .select(projection.clone())
+                .with_row_id()
+                .execute_with_options(options.clone())
+                .await?;
+            while let Some(batch) = stream.try_next().await? {
+                accepted.clear();
+                let ids = column::<StringArray>(&batch, "doc_key")?;
+                let row_ids = column::<UInt64Array>(&batch, "_rowid")?;
+                let sort = self
+                    .sorted
+                    .then(|| column::<StringArray>(&batch, "sort_data"))
+                    .transpose()?;
+                for i in 0..batch.num_rows() {
+                    let row = row_ids.value(i);
+                    let mut item = evidence.remove(&row).unwrap_or_default();
+                    if !program.matches(item.mask) {
+                        continue;
+                    }
+                    item.mask &= program.positive_text;
+                    if self.add(ids.value(i), row, sort.map(|s| s.value(i)), item)? && counting {
+                        accepted.push(i);
+                    }
                 }
+                self.facets.count(&batch, &accepted)?;
             }
+            if complement {
+                break;
+            }
+        }
+        if !complement && self.seen.len() != rows.len() {
+            return Err(Error::internal("incomplete search result keys"));
         }
         Ok(())
     }
@@ -280,11 +330,12 @@ impl Window {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode {
-    Title,
-    Unscored,
-    Scored,
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    Substring(&'a Plan<'a>),
+    Unscored(Rank),
+    Fulltext,
+    ScopedSpelling(&'a Plan<'a>),
 }
 
 fn fulltext(q: &str, columns: &[String], distance: u32) -> Result<FullTextSearchQuery> {
@@ -296,11 +347,285 @@ fn fulltext(q: &str, columns: &[String], distance: u32) -> Result<FullTextSearch
         .map_err(Error::internal)
 }
 
+// One entry per distinct row across all Boolean leaves. No payloads or text
+// survive a scan. The ordinary q path keeps the original bounded shortlist.
+struct Evidence {
+    mask: u16,
+    rank: Rank,
+    score: f32,
+}
+
+impl Default for Evidence {
+    fn default() -> Self {
+        Self {
+            mask: 0,
+            rank: Rank::Fulltext,
+            score: 0.,
+        }
+    }
+}
+
+enum Collector<'a> {
+    Page(&'a mut Window),
+    Leaf {
+        rows: &'a mut HashMap<u64, Evidence>,
+        bit: u16,
+        score: bool,
+    },
+}
+
+impl Collector<'_> {
+    // True only for a newly accepted final result, never for an intermediate clause.
+    fn collect(
+        &mut self,
+        id: &str,
+        row: u64,
+        sort: Option<&str>,
+        rank: Rank,
+        score: f32,
+    ) -> Result<bool> {
+        match self {
+            Self::Page(window) => window.add(
+                id,
+                row,
+                sort,
+                Evidence {
+                    mask: 0,
+                    rank,
+                    score,
+                },
+            ),
+            Self::Leaf {
+                rows,
+                bit,
+                score: scoring,
+            } => {
+                if rows.len() >= 1_000_000 && !rows.contains_key(&row) {
+                    return Err(Error::bad(
+                        "query exceeds one million candidate rows, narrow the top-level filter",
+                    ));
+                }
+                let item = rows.entry(row).or_default();
+                // An indexed term may match through both substring and full-text
+                // scans. The higher-priority substring scan always runs first.
+                if item.mask & *bit == 0 {
+                    item.mask |= *bit;
+                    if *scoring {
+                        item.rank = item.rank.min(rank);
+                        item.score += score;
+                    }
+                }
+                Ok(false)
+            }
+        }
+    }
+
+    async fn scan(&mut self, mut query: Query, source: Source<'_>) -> Result<()> {
+        let (mut names, sorted, counting, options) = match self {
+            Self::Page(w) => (
+                w.columns(),
+                w.sorted,
+                w.facets.columns().len() != 0,
+                w.options(),
+            ),
+            Self::Leaf { .. } => (
+                vec!["doc_key"],
+                false,
+                false,
+                QueryExecutionOptions::default(),
+            ),
+        };
+        let columns = match source {
+            Source::Substring(plan) | Source::ScopedSpelling(plan) => plan.substrings.as_slice(),
+            _ => &[],
+        };
+        names.extend(columns.iter().map(String::as_str));
+        let numbered = matches!(source, Source::Substring(plan) if plan.number);
+        if numbered {
+            names.push("doc_number");
+        }
+        if matches!(source, Source::Fulltext | Source::ScopedSpelling(_)) {
+            names.push("_score");
+            // The SDK sets a top-10 default for FTS. We need every eligible
+            // score to compute exact totals, custom sorts and stable tie breaks.
+            query.mut_query().limit = None;
+        }
+        let mut batches = query
+            .select(Select::columns(&names))
+            .with_row_id()
+            .execute_with_options(options)
+            .await?;
+        let mut accepted = Vec::new();
+        while let Some(batch) = batches.try_next().await? {
+            accepted.clear();
+            let ids = column::<StringArray>(&batch, "doc_key")?;
+            let rows = column::<UInt64Array>(&batch, "_rowid")?;
+            let sort_data = sorted
+                .then(|| column::<StringArray>(&batch, "sort_data"))
+                .transpose()?;
+            let scores = matches!(source, Source::Fulltext)
+                .then(|| column::<Float32Array>(&batch, "_score"))
+                .transpose()?;
+            let numbers = numbered
+                .then(|| column::<StringArray>(&batch, "doc_number"))
+                .transpose()?;
+            let texts = columns
+                .iter()
+                .map(|name| column::<StringArray>(&batch, name))
+                .collect::<Result<Vec<_>>>()?;
+            for i in 0..batch.num_rows() {
+                let rank = match source {
+                    Source::Unscored(rank) => rank,
+                    Source::Fulltext => Rank::Fulltext,
+                    Source::ScopedSpelling(plan) => {
+                        if !texts.iter().any(|t| word_matches(t.value(i), plan.q)) {
+                            continue;
+                        }
+                        Rank::Fulltext
+                    }
+                    Source::Substring(plan) => {
+                        if numbers.is_some_and(|n| n.value(i) == plan.q) {
+                            Rank::Number
+                        } else if texts.iter().any(|t| t.value(i) == plan.q) {
+                            Rank::Exact
+                        } else if texts
+                            .iter()
+                            .any(|t| plan.terms.iter().all(|term| t.value(i).contains(term)))
+                        {
+                            Rank::Substring
+                        } else {
+                            Rank::Normalized
+                        }
+                    }
+                };
+                let score = scores.map_or(0., |s| s.value(i));
+                if self.collect(
+                    ids.value(i),
+                    rows.value(i),
+                    sort_data.map(|s| s.value(i)),
+                    rank,
+                    score,
+                )? && counting
+                {
+                    accepted.push(i);
+                }
+            }
+            if let Self::Page(window) = self {
+                window.facets.count(&batch, &accepted)?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn term(&mut self, base: &Query, plan: &Plan<'_>) -> Result<()> {
+        if let Some(substring_match) = &plan.substring_match {
+            let substrings = base.clone().only_if(expr_to_sql_string(substring_match)?);
+            self.scan(substrings, Source::Substring(plan)).await?;
+        }
+        if !plan.fulltext_fields.is_empty() {
+            if plan.literal {
+                // Preserve symbols such as C++ and queries made of initial consonants.
+                let expr = any(plan
+                    .fulltext_fields
+                    .iter()
+                    .map(|c| contains(col(c), lit(plan.q.to_owned())))
+                    .collect())
+                .expect("body columns checked");
+                self.scan(
+                    base.clone().only_if(expr_to_sql_string(&expr)?),
+                    Source::Unscored(Rank::Fulltext),
+                )
+                .await?;
+            } else {
+                let body =
+                    base.clone()
+                        .full_text_search(fulltext(plan.q, &plan.fulltext_fields, 0)?);
+                self.scan(body, Source::Fulltext).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn literal(&mut self, base: &Query, plan: &Plan<'_>, mode: TextMode) -> Result<()> {
+        let mut conditions = Vec::new();
+        let value = lit(plan.q.to_owned());
+        if plan.number {
+            conditions.push(expr_to_sql_string(&col("doc_number").eq(value.clone()))?);
+        }
+        for name in plan.substrings.iter().chain(&plan.fulltext_fields) {
+            let sql = match mode {
+                TextMode::Phrase => expr_to_sql_string(&contains(col(name), value.clone()))?,
+                TextMode::Exact => expr_to_sql_string(&col(name).eq(value.clone()))?,
+                TextMode::Prefix => format!("starts_with({name}, {})", expr_to_sql_string(&value)?),
+                _ => unreachable!("non-literal query mode"),
+            };
+            conditions.push(sql);
+        }
+        if conditions.is_empty() {
+            return Ok(());
+        }
+        let rank = if matches!(mode, TextMode::Exact) {
+            Rank::Exact
+        } else {
+            Rank::Substring
+        };
+        self.scan(
+            base.clone()
+                .only_if(format!("({})", conditions.join(" OR "))),
+            Source::Unscored(rank),
+        )
+        .await
+    }
+
+    async fn fuzzy(&mut self, base: Query, plan: &Plan<'_>) -> Result<()> {
+        let mut fields = plan.fulltext_fields.clone();
+        if plan.all_substrings && !plan.substrings.is_empty() {
+            fields.push("spelling".into());
+        }
+        if !fields.is_empty() {
+            let correction = base.clone().full_text_search(fulltext(plan.q, &fields, 1)?);
+            self.scan(correction, Source::Fulltext).await?;
+        }
+        if !plan.all_substrings && !plan.substrings.is_empty() {
+            // Older tables have one shared spelling column. Verify restricted
+            // candidates against selected words and never rank by the shared score.
+            let candidates = base.full_text_search(fulltext(plan.q, &["spelling".into()], 1)?);
+            self.scan(candidates, Source::ScopedSpelling(plan)).await?;
+        }
+        Ok(())
+    }
+}
+
+fn word_matches(value: &str, q: &str) -> bool {
+    value.split(|c: char| !c.is_alphanumeric()).any(|word| {
+        let mut a = word.chars().peekable();
+        let mut b = q.chars().peekable();
+        while a.peek() == b.peek() {
+            if a.next().is_none() {
+                return true;
+            }
+            b.next();
+        }
+        let left = a.count();
+        let right = b.count();
+        if left.abs_diff(right) > 1 {
+            return false;
+        }
+        let same = left.max(right).saturating_sub(1);
+        word.chars().rev().take(same).eq(q.chars().rev().take(same))
+    })
+}
+
+enum Input<'a> {
+    Simple(&'a str, Fields),
+    Boolean(Program),
+}
+
 impl Collection {
     pub async fn search(
         &self,
         who: &Principal,
-        request: Search,
+        mut request: Search,
         cache: &SearchCache,
     ) -> Result<Page> {
         let q = text::normalize(&request.q);
@@ -314,6 +639,30 @@ impl Collection {
                 "limit must be 1 to 100 and offset at most 100000",
             ));
         }
+        let input = match &mut request.query {
+            Some(query) => {
+                if !q.is_empty()
+                    || request.restrict_searchable_attributes.is_some()
+                    || request.fuzzy == Some(true)
+                {
+                    return Err(Error::bad(
+                        "query cannot be combined with q, restrictSearchableAttributes or fuzzy:true",
+                    ));
+                }
+                Input::Boolean(query.compile(&self.config)?)
+            }
+            None => {
+                let names = request.restrict_searchable_attributes.as_deref_mut();
+                let fields = Fields::select(&self.config, names)?;
+                Input::Simple(&q, fields)
+            }
+        };
+        let facets = Facets::new(
+            &request.facets,
+            request.max_values_per_facet,
+            &self.config.filterable_attributes,
+        )?;
+        request.facets.sort_unstable();
         let gate = gate(who, &request, &self.config)?;
         let window = Window {
             keep: request.offset + request.limit,
@@ -322,72 +671,102 @@ impl Collection {
                 .map_err(Error::bad)?,
             hits: Vec::new(),
             seen: HashSet::new(),
+            facets,
         };
         let table = self.snapshot().await?;
         // The gate contains both the effective visibility predicate and the typed filter.
         // Only a validated query against this exact pinned revision may reuse a page.
         let key = cache.key(&table, &self.config, &q, &gate, &request).await;
         cache
-            .resolve(key, self.execute(&table, &q, gate, window, request))
+            .resolve(key, self.execute(&table, gate, window, request, input))
             .await
     }
 
     async fn execute(
         &self,
         table: &Table,
-        q: &str,
         gate: String,
         mut window: Window,
         request: Search,
+        input: Input<'_>,
     ) -> Result<Results> {
-        let plan = Plan::new(q, &self.config);
         let base = table.query().only_if(gate);
         let mut fuzzy = false;
-        if q.is_empty() {
-            window.scan(base, &plan, Mode::Unscored).await?;
-        } else if table.count_rows(None).await? != 0 {
-            if let Some(title_match) = &plan.title_match {
-                let titles = base.clone().only_if(expr_to_sql_string(title_match)?);
-                window.scan(titles, &plan, Mode::Title).await?;
+        match input {
+            Input::Simple("", _) => {
+                Collector::Page(&mut window)
+                    .scan(base, Source::Unscored(Rank::Fulltext))
+                    .await?;
             }
-            if !plan.bodies.is_empty() {
-                if plan.literal {
-                    // Preserve the distinction between C, C++ and punctuation-heavy queries.
-                    let body = any(plan
-                        .bodies
-                        .iter()
-                        .map(|c| contains(col(c), lit(q.to_owned())))
-                        .collect())
-                    .expect("body columns checked");
-                    window
-                        .scan(
-                            base.clone().only_if(expr_to_sql_string(&body)?),
-                            &plan,
-                            Mode::Unscored,
-                        )
-                        .await?;
-                } else {
-                    let body = base.clone().full_text_search(fulltext(q, &plan.bodies, 0)?);
-                    window.scan(body, &plan, Mode::Scored).await?;
+            _ if table.count_rows(None).await? == 0 => {}
+            Input::Simple(q, fields) => {
+                let plan = Plan::new(q, &self.config, fields);
+                Collector::Page(&mut window).term(&base, &plan).await?;
+                if request.fuzzy.unwrap_or(true)
+                    && window.seen.is_empty()
+                    && text::allow_fuzzy(plan.q)
+                {
+                    Collector::Page(&mut window).fuzzy(base, &plan).await?;
+                    fuzzy = !window.seen.is_empty();
                 }
             }
-            if request.fuzzy && window.seen.is_empty() && text::allow_fuzzy(q) {
-                let mut fields = plan.bodies.clone();
-                if self.config.has_substring() {
-                    fields.push("spelling".into());
+            Input::Boolean(program) => {
+                let mut rows = HashMap::new();
+                for (i, scan) in program.scans.iter().enumerate() {
+                    let bit = 1 << i;
+                    let mut collect = Collector::Leaf {
+                        rows: &mut rows,
+                        bit,
+                        score: program.positive_text & bit != 0,
+                    };
+                    match scan {
+                        Scan::Term(term, fields) => {
+                            let plan = Plan::new(term, &self.config, *fields);
+                            collect.term(&base, &plan).await?;
+                        }
+                        Scan::Literal(term, fields, mode) => {
+                            let plan = Plan::new(term, &self.config, *fields);
+                            collect.literal(&base, &plan, *mode).await?;
+                        }
+                        Scan::Filter(condition) => {
+                            collect
+                                .scan(
+                                    base.clone().only_if(condition),
+                                    Source::Unscored(Rank::Fulltext),
+                                )
+                                .await?;
+                        }
+                    }
                 }
-                let correction = base.full_text_search(fulltext(q, &fields, 1)?);
-                window.scan(correction, &plan, Mode::Scored).await?;
-                fuzzy = !window.seen.is_empty();
+                window.resolve(table, &base, &program, rows).await?;
             }
         }
         let hits = window.documents(table, &request).await?;
+        let facets = window.facets.finish()?;
         Ok(Results {
             hits,
+            facets,
             total: window.seen.len(),
             offset: request.offset,
             limit: request.limit,
             fuzzy,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scoped_spelling_checks_one_unicode_edit_per_word() {
+        for value in ["a camera lens", "camer", "cammera", "camara", "camera."] {
+            assert!(word_matches(value, "camera"), "{value}");
+        }
+        for value in ["camel", "camerxy", "camxerx", "abc-cameraabc"] {
+            assert!(!word_matches(value, "camera"), "{value}");
+        }
+        assert!(word_matches("좋은 다익스트라 예제", "다익스티라"));
+        assert!(!word_matches("다익스트라", "다익이터라"));
     }
 }

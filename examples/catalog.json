@@ -1,0 +1,10 @@
+{
+  "name": "catalog",
+  "primaryKey": "sku",
+  "searchableAttributes": [
+    {"field": "name", "type": "substring"},
+    {"field": "description", "type": "fulltext", "tokenizer": "simple"}
+  ],
+  "filterableAttributes": ["price", "brand", "tags", "inStock"],
+  "sortableAttributes": ["price"]
+}

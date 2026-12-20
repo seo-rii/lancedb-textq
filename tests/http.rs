@@ -13,6 +13,11 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
 
+#[path = "http/general.rs"]
+mod general;
+#[path = "http/query.rs"]
+mod query;
+
 const ADMIN: &str = "test-admin-key-for-textq-http-fixture";
 const ROTATED_ADMIN: &str = "test-rotated-admin-key-for-textq-http-fixture";
 const PUBLIC: &str = "test-public-key-for-textq-http-fixture";
@@ -825,6 +830,13 @@ async fn korean_morphology_works_before_and_after_optimization() {
             1,
             &["c"],
         );
+        let combined = json!({"query":{"and":[
+            {"q":"그래프","fields":["content"]},
+            {"not":{"q":"문제 1","fields":["title"],"mode":"exact"}}
+        ]},"facets":["difficulty"]});
+        let page = post(&app, SEARCH, PUBLIC, combined).await;
+        assert_hits(&page, 1, &["c"]);
+        assert_eq!(page["facets"]["difficulty"], json!([{"value":5,"count":1}]));
     }
 }
 
@@ -866,6 +878,31 @@ async fn large_index_smoke() {
     let start = Instant::now();
     post(&app, OPTIMIZE, ADMIN, json!({})).await;
     eprintln!("optimize in {:?}", start.elapsed());
+    let start = Instant::now();
+    let page = post(
+        &app,
+        SEARCH,
+        PUBLIC,
+        json!({
+            "query":{"and":[
+                {"q":"트리","fields":["title"]},
+                {"q":"shortest route","fields":["content"]}
+            ]},
+            "facets":["tags"], "sort":["number:desc"], "limit":2, "attributesToRetrieve":["id"]
+        }),
+    )
+    .await;
+    let expected: Vec<_> = (0..32_000)
+        .rev()
+        .filter(|i| i % 8 <= 1 && i % 3 == 0)
+        .map(|i| format!("p{i:05}"))
+        .collect();
+    assert_hits(&page, expected.len(), &[&expected[0], &expected[1]]);
+    assert_eq!(page["facets"]["tags"][0]["count"], expected.len());
+    eprintln!(
+        "combined query with facets over 32k documents in {:?}",
+        start.elapsed()
+    );
     let cases = [
         ("트리", 8000),
         ("ㄱㄹㅍ", 8000),
@@ -972,6 +1009,34 @@ async fn shared_redis_promotes_hits_and_observes_cross_instance_updates() {
     );
     assert_hits(&post(&reader, SEARCH, PUBLIC, q.clone()).await, 1, &["a"]);
 
+    let structured = json!({
+        "query":{"q":"graph","fields":["title"],"mode":"prefix"},
+        "facets":["tags"],"maxValuesPerFacet":1
+    });
+    let counted = admin_search(&writer, SEARCH, structured.clone(), "miss").await;
+    assert_eq!(
+        counted["facets"]["tags"],
+        json!([{"value":"search","count":1}])
+    );
+    assert_eq!(
+        admin_search(&reader, SEARCH, structured.clone(), "redis").await,
+        counted
+    );
+    assert_hits(
+        &admin_search(
+            &reader,
+            SEARCH,
+            json!({
+                "query":{"q":"graph","fields":["content"],"mode":"prefix"},
+                "facets":["tags"],"maxValuesPerFacet":1
+            }),
+            "miss",
+        )
+        .await,
+        0,
+        &[],
+    );
+
     a["_version"] = json!(2);
     a["visible"] = json!(false);
     a["content"] = json!("new");
@@ -999,6 +1064,8 @@ async fn shared_redis_promotes_hits_and_observes_cross_instance_updates() {
     let deleted = admin_search(&reader, SEARCH, q.clone(), "miss").await;
     assert_hits(&deleted, 0, &[]);
     assert_eq!(admin_search(&writer, SEARCH, q, "redis").await, deleted);
+    let empty = admin_search(&reader, SEARCH, structured, "miss").await;
+    assert_eq!(empty["facets"]["tags"], json!([]));
 }
 
 fn fixture_key() -> String {

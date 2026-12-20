@@ -1,0 +1,24 @@
+{
+  "documents": [
+    {
+      "sku": "B1", "_version": 1, "name": "Travel bag",
+      "description": "Lightweight cabin bag", "price": 80,
+      "brand": "Pine", "tags": ["bags", "cabin"], "inStock": true
+    },
+    {
+      "sku": "B2", "_version": 1, "name": "Daypack",
+      "description": "Weather proof shell with padded straps", "price": 65,
+      "brand": "Maple", "tags": ["bags", "hiking"], "inStock": true
+    },
+    {
+      "sku": "B3", "_version": 1, "name": "Travel case",
+      "description": "Refurbished display model", "price": 60,
+      "brand": "Pine", "tags": ["cases"], "inStock": true
+    },
+    {
+      "sku": "B4", "_version": 1, "name": "Travel kit",
+      "description": "Compact organizer", "price": 35,
+      "brand": "Pine", "tags": ["accessories"], "inStock": false
+    }
+  ]
+}

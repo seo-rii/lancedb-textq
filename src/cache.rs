@@ -148,13 +148,14 @@ impl SearchCache {
                 manifest.timestamp_nanos,
                 &manifest.transaction_file,
                 index,
-                q,
+                (q, &request.query, &request.restrict_searchable_attributes),
                 gate,
+                (&request.facets, request.max_values_per_facet),
                 &request.sort,
                 &request.attributes_to_retrieve,
                 request.offset,
                 request.limit,
-                request.fuzzy,
+                request.fuzzy.unwrap_or(request.query.is_none()),
             ),
         )
         .ok()?;
@@ -352,6 +353,7 @@ mod tests {
     fn sample() -> Results {
         Results {
             hits: vec![serde_json::json!({"id":"secret-한글"})],
+            facets: None,
             total: 1,
             offset: 0,
             limit: 20,

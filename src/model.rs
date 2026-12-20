@@ -5,7 +5,9 @@ use serde_json::{Map, Value};
 
 use crate::{
     error::{Error, Result},
+    facets::FacetResults,
     filter::Filter,
+    query::{Query, provided},
     text,
 };
 
@@ -214,7 +216,19 @@ pub struct Deletion {
 pub struct Search {
     #[serde(default)]
     pub q: String,
+    #[serde(default, deserialize_with = "provided")]
+    pub query: Option<Query>,
+    #[serde(
+        default,
+        rename = "restrictSearchableAttributes",
+        deserialize_with = "provided"
+    )]
+    pub restrict_searchable_attributes: Option<Vec<String>>,
     pub filter: Option<Filter>,
+    #[serde(default)]
+    pub facets: Vec<String>,
+    #[serde(default = "default_facet_limit", rename = "maxValuesPerFacet")]
+    pub max_values_per_facet: usize,
     #[serde(default)]
     pub sort: Vec<String>,
     #[serde(
@@ -227,8 +241,8 @@ pub struct Search {
     pub offset: usize,
     #[serde(default = "default_limit")]
     pub limit: usize,
-    #[serde(default = "default_fuzzy")]
-    pub fuzzy: bool,
+    #[serde(default, deserialize_with = "provided")]
+    pub fuzzy: Option<bool>,
 }
 
 // An omitted projection returns the original document. An invalid projection must
@@ -257,8 +271,8 @@ fn result_fields<'de, D: serde::Deserializer<'de>>(
 fn default_limit() -> usize {
     20
 }
-fn default_fuzzy() -> bool {
-    true
+fn default_facet_limit() -> usize {
+    10
 }
 
 #[derive(Deserialize)]
@@ -277,6 +291,8 @@ pub struct MultiSearch {
 #[derive(Serialize)]
 pub struct Results {
     pub hits: Vec<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub facets: Option<FacetResults>,
     pub total: usize,
     pub offset: usize,
     pub limit: usize,
