@@ -8,6 +8,7 @@ use crate::{
     facets::FacetResults,
     filter::Filter,
     query::{Query, provided},
+    search::hybrid::{Natural, Semantic},
     text,
     vector::VectorConfig,
 };
@@ -228,6 +229,8 @@ pub struct Search {
     pub q: String,
     #[serde(default, deserialize_with = "provided")]
     pub query: Option<Query>,
+    #[serde(default, deserialize_with = "provided")]
+    pub natural: Option<Natural>,
     #[serde(
         default,
         rename = "restrictSearchableAttributes",
@@ -307,6 +310,8 @@ pub struct Results {
     pub offset: usize,
     pub limit: usize,
     pub fuzzy: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub semantic: Option<Semantic>,
 }
 
 #[derive(Serialize)]

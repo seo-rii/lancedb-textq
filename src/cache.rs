@@ -18,6 +18,8 @@ use crate::{
     encryption::{Cipher, OVERHEAD},
     error::{Error, Result},
     model::{Config, Results, Search},
+    profiles::Encoder,
+    search::hybrid::Semantic,
 };
 
 const MAX_PAGE: usize = 256 * 1024;
@@ -116,7 +118,7 @@ impl SearchCache {
             memory,
             redis,
             hash_key: Zeroizing::new(blake3::derive_key(
-                "lancedb-textq result cache keys v1",
+                "lancedb-textq result cache keys v2",
                 secret,
             )),
         })
@@ -131,6 +133,7 @@ impl SearchCache {
         q: &str,
         gate: &str,
         request: &Search,
+        profile_revision: &[u8; 32],
     ) -> Option<Hash> {
         if self.memory.is_none() && self.redis.is_none() {
             return None;
@@ -149,13 +152,16 @@ impl SearchCache {
                 &manifest.transaction_file,
                 index,
                 (q, &request.query, &request.restrict_searchable_attributes),
+                request.natural.as_ref().map(|n| (n, profile_revision)),
                 gate,
                 (&request.facets, request.max_values_per_facet),
                 &request.sort,
                 &request.attributes_to_retrieve,
                 request.offset,
                 request.limit,
-                request.fuzzy.unwrap_or(request.query.is_none()),
+                request
+                    .fuzzy
+                    .unwrap_or(request.query.is_none() && request.natural.is_none()),
             ),
         )
         .ok()?;
@@ -167,9 +173,65 @@ impl SearchCache {
         key: Option<Hash>,
         search: impl Future<Output = Result<Results>>,
     ) -> Result<Page> {
+        self.cached(key, async {
+            let results = search.await?;
+            // A transient provider outage must not replace a healthy hybrid page.
+            let keep = results.semantic != Some(Semantic::Unavailable);
+            Ok((serialize(results)?, keep))
+        })
+        .await
+    }
+
+    /// Query embeddings depend only on the encoder and input, not the current
+    /// table revision, ACL or page. They share the page budget and Redis cipher.
+    pub async fn embedding(
+        &self,
+        table: &Table,
+        encoder: &Encoder<'_>,
+        q: &str,
+    ) -> Result<Vec<f32>> {
+        let input = encoder.query(q);
+        let key = async {
+            if self.memory.is_none() && self.redis.is_none() {
+                return None;
+            }
+            let mut hash = blake3::Hasher::new_keyed(&self.hash_key);
+            let dataset = table.dataset()?.get().await.ok()?;
+            serde_json::to_writer(
+                &mut hash,
+                &(
+                    "query-vector-v1",
+                    dataset.uri(),
+                    encoder.vector,
+                    encoder.revision,
+                    &input,
+                ),
+            )
+            .ok()?;
+            Some(hash.finalize())
+        }
+        .await;
+        let page = self
+            .cached(key, async {
+                let values = encoder
+                    .provider
+                    .embed(&encoder.vector.model, &[input], encoder.vector.dimensions)
+                    .await?;
+                let body = to_raw_value(&values[0]).map_err(Error::internal)?;
+                Ok((Arc::from(body), true))
+            })
+            .await?;
+        serde_json::from_str(page.body.get()).map_err(Error::internal)
+    }
+
+    async fn cached(
+        &self,
+        key: Option<Hash>,
+        compute: impl Future<Output = Result<(Arc<RawValue>, bool)>>,
+    ) -> Result<Page> {
         let Some(key) = key else {
             return Ok(Page {
-                body: serialize(search.await?)?,
+                body: compute.await?.0,
                 status: "bypass",
             });
         };
@@ -177,7 +239,7 @@ impl SearchCache {
         // inserted. Coalesced callers can still receive an oversized result.
         enum Skip {
             Failed(Error),
-            Oversized(Arc<RawValue>),
+            Uncached(Arc<RawValue>),
         }
         let mut status = "memory";
         let load = async {
@@ -187,9 +249,9 @@ impl SearchCache {
                 status = "redis";
                 return Ok(body);
             }
-            let body = search.await.and_then(serialize).map_err(Skip::Failed)?;
-            if body.get().len() > MAX_PAGE {
-                return Err(Skip::Oversized(body));
+            let (body, keep) = compute.await.map_err(Skip::Failed)?;
+            if !keep || body.get().len() > MAX_PAGE {
+                return Err(Skip::Uncached(body));
             }
             status = "miss";
             if let Some(redis) = &self.redis {
@@ -205,7 +267,7 @@ impl SearchCache {
             Ok(body) => Ok(Page { body, status }),
             Err(skipped) => match skipped.as_ref() {
                 Skip::Failed(e) => Err(e.clone()),
-                Skip::Oversized(body) => Ok(Page {
+                Skip::Uncached(body) => Ok(Page {
                     body: body.clone(),
                     status: "bypass",
                 }),
@@ -358,6 +420,7 @@ mod tests {
             offset: 0,
             limit: 20,
             fuzzy: false,
+            semantic: None,
         }
     }
 

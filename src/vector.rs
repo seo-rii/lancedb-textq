@@ -151,6 +151,24 @@ pub(crate) fn normalize(mut values: Vec<f32>, dimensions: usize) -> Result<Vec<f
     Ok(values)
 }
 
+// Provider calls and the returned semantic status must not reveal whether
+// an otherwise empty index contains only tombstones or inaccessible vectors.
+pub(crate) async fn has_candidates(base: &Query) -> Result<bool> {
+    let mut stream = base
+        .clone()
+        .only_if(format!("{PRESENT} = true"))
+        .select(Select::columns(&[PRESENT]))
+        .limit(1)
+        .execute()
+        .await?;
+    while let Some(batch) = stream.try_next().await? {
+        if batch.num_rows() != 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub(crate) async fn nearest(
     base: &Query,
     vector: &[f32],
