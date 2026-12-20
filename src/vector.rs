@@ -1,8 +1,8 @@
 use std::{collections::HashSet, sync::Arc};
 
 use arrow_array::{
-    ArrayRef, BooleanArray, Float32Array, UInt64Array,
-    builder::{FixedSizeListBuilder, Float32Builder},
+    ArrayRef, BooleanArray, Float32Array, StringArray, UInt64Array,
+    builder::{ArrayBuilder, FixedSizeListBuilder, Float32Builder},
 };
 use arrow_schema::{DataType, Field};
 use futures::TryStreamExt;
@@ -20,8 +20,9 @@ use crate::{
 };
 
 pub(crate) const VECTOR_FIELD: &str = "_vector";
-const EMBEDDING: &str = "embedding";
-const PRESENT: &str = "has_embedding";
+pub(crate) const EMBEDDING: &str = "embedding";
+pub(crate) const PRESENT: &str = "has_embedding";
+pub(crate) const SOURCE: &str = "embedding_source";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -72,9 +73,10 @@ impl VectorConfig {
         Ok(())
     }
 
-    pub fn storage_fields(&self) -> [Field; 2] {
+    pub fn storage_fields(&self) -> [Field; 3] {
         [
             Field::new(PRESENT, DataType::Boolean, false),
+            Field::new(SOURCE, DataType::Utf8, false),
             Field::new(
                 EMBEDDING,
                 DataType::new_fixed_size_list(DataType::Float32, self.dimensions as i32, true),
@@ -88,7 +90,7 @@ impl VectorConfig {
     pub fn take_columns<'a>(
         &self,
         docs: impl ExactSizeIterator<Item = Option<&'a mut Document>>,
-    ) -> Result<[ArrayRef; 2]> {
+    ) -> Result<[ArrayRef; 3]> {
         let mut present = Vec::with_capacity(docs.len());
         let floats = Float32Builder::with_capacity(docs.len() * self.dimensions);
         let mut vectors =
@@ -106,6 +108,7 @@ impl VectorConfig {
         }
         Ok([
             Arc::new(BooleanArray::from(present)),
+            Arc::new(StringArray::from(vec![""; vectors.len()])),
             Arc::new(vectors.finish()),
         ])
     }
@@ -249,11 +252,12 @@ mod tests {
         }))
         .unwrap();
         let mut missing = Document::new();
-        let [present, vectors] = config
+        let [present, sources, vectors] = config
             .take_columns([Some(&mut doc), Some(&mut missing), None].into_iter())
             .unwrap();
         assert_eq!(Value::Object(doc), json!({"body": "text"}));
-        let [flag, embedding] = config.storage_fields();
+        let [flag, source, embedding] = config.storage_fields();
+        assert_eq!(sources.data_type(), source.data_type());
         assert_eq!(present.data_type(), flag.data_type());
         assert_eq!(vectors.data_type(), embedding.data_type());
         let present = present.as_any().downcast_ref::<BooleanArray>().unwrap();

@@ -24,6 +24,7 @@ use crate::{
     error::{self, Error, Result},
     filter,
     model::{self, Attribute, Config, Document, Tokenizer, Tombstone, WriteStats},
+    profiles::{Profile, SearchProfiles},
     text,
 };
 
@@ -60,12 +61,14 @@ fn installed(current: &[IndexConfig], column: &str, index: &Index) -> bool {
 
 pub struct Store {
     db: Connection,
+    profiles: SearchProfiles,
     open: RwLock<HashMap<String, Arc<Collection>>>,
     storage: Storage,
 }
 
 pub struct Collection {
     pub config: Config,
+    pub profile: Arc<Profile>,
     table: Table,
     writer: Mutex<()>,
     keyed: OnceCell<()>,
@@ -80,13 +83,20 @@ impl Store {
             .await?;
         Ok(Self {
             db,
+            profiles: SearchProfiles::default(),
             open: RwLock::new(HashMap::new()),
             storage: Storage::open(uri, encryption).await?,
         })
     }
 
+    pub fn with_profiles(mut self, profiles: SearchProfiles) -> Self {
+        self.profiles = profiles;
+        self
+    }
+
     pub async fn create(&self, config: Config) -> Result<()> {
         config.validate()?;
+        self.profiles.get(&config.name).encoder(&config)?;
         config.check_models()?;
         self.storage.writable().await?;
         // The creation handle has a first-version-only commit handler.
@@ -135,7 +145,7 @@ impl Store {
         let mut open = self.open.write().await;
         Ok(open
             .entry(name.to_owned())
-            .or_insert_with(|| Arc::new(Collection::new(config, table)))
+            .or_insert_with(|| Arc::new(Collection::new(config, table, self.profiles.get(name))))
             .clone())
     }
 }
@@ -352,9 +362,10 @@ fn batch(config: &Config, mut rows: Vec<Row>) -> Result<RecordBatch> {
 }
 
 impl Collection {
-    fn new(config: Config, table: Table) -> Self {
+    fn new(config: Config, table: Table, profile: Arc<Profile>) -> Self {
         Self {
             config,
+            profile,
             table,
             writer: Mutex::new(()),
             keyed: OnceCell::new(),
@@ -496,7 +507,14 @@ impl Collection {
             return Err(Error::bad("duplicate primary keys in batch"));
         }
         let total = rows.len() as u64;
-        let batch = batch(&self.config, rows)?;
+        let mut batch = batch(&self.config, rows)?;
+        if let Some(encoder) = self.profile.encoder(&self.config)? {
+            // Only fully validated documents reach the provider. Don't hold the
+            // writer lock while waiting for it. The merge below still arbitrates versions.
+            encoder
+                .complete(&self.table, &self.config, &mut batch)
+                .await?;
+        }
         let _guard = self.writer.lock().await;
         self.ensure_document_key().await?;
         let stats = retry_conflicts(|| {
