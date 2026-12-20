@@ -109,11 +109,14 @@ impl SearchProfiles {
                     "invalid embedding input limit or prefix length in {index}"
                 );
                 profile.provider = provider.clone();
+                // Each input already includes its own prefix and truncation.
+                // A query-only change must not invalidate stored document vectors.
                 profile.provider_revision =
-                    *blake3::hash(&serde_json::to_vec(&(url, settings))?).as_bytes();
+                    *blake3::hash(&serde_json::to_vec(&(url, &settings.model))?).as_bytes();
             }
             profile.revision = *blake3::hash(&serde_json::to_vec(&(
                 &profile.rules,
+                &profile.embedding,
                 profile.provider_revision,
             ))?)
             .as_bytes();

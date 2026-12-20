@@ -507,13 +507,12 @@ impl Collection {
             return Err(Error::bad("duplicate primary keys in batch"));
         }
         let total = rows.len() as u64;
+        let upsert = rows.iter().any(|row| row.document.is_some());
         let mut batch = batch(&self.config, rows)?;
-        if let Some(encoder) = self.profile.encoder(&self.config)? {
+        if upsert && let Some(encoder) = self.profile.encoder(&self.config)? {
             // Only fully validated documents reach the provider. Don't hold the
             // writer lock while waiting for it. The merge below still arbitrates versions.
-            encoder
-                .complete(&self.table, &self.config, &mut batch)
-                .await?;
+            Box::pin(encoder.complete(&self.table, &self.config, &mut batch)).await?;
         }
         let _guard = self.writer.lock().await;
         self.ensure_document_key().await?;
