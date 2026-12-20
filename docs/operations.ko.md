@@ -52,7 +52,7 @@ export TEXTQ_WRITE_KEYS="$(printf '[{"key":"%s","indexes":["problems"]}]' "$WRIT
 
 역할과 관계없이 모든 키는 서로 달라야 하며 공백을 제외한 표시 가능한 ASCII 문자 16~512개를 사용합니다. 검색 키와 쓰기 키마다 올바른 인덱스 이름을 하나 이상 지정하세요. [예제 문서](../examples/documents.json)를 그대로 적재한 뒤 빈 검색어로 조회하면 `READER_KEY`로는 공개 문서 두 건이 나옵니다. `OWNER_KEY`는 `subject`가 `author`이므로 비공개 초안까지 총 세 건을 볼 수 있습니다.
 
-`WRITER_KEY`는 신뢰하는 동기화 서비스에만 전달하세요. 이 키로 `problems`의 비공개 문서까지 교체하거나 삭제할 수 있고 새 버전의 공개 여부도 설정할 수 있습니다. 검색과 인덱스 관리는 허용되지 않습니다. 쓰기 키 설정에는 `key`와 `indexes`만 지정할 수 있습니다. Rust에서는 `app_with_write_keys(uri, master_key, readers, writers, cache, encryption)`의 `writers`에 `Vec<WriteKey>`를 전달합니다. 기존 생성자는 쓰기 키를 등록하지 않습니다.
+`WRITER_KEY`는 신뢰하는 동기화 서비스에만 전달하세요. 이 키로 `problems`의 비공개 문서까지 교체하거나 삭제할 수 있고 새 버전의 공개 여부도 설정할 수 있습니다. 검색과 인덱스 관리는 허용되지 않습니다. 쓰기 키 설정에는 `key`와 `indexes`만 지정할 수 있습니다. Rust에서는 `app_with_write_keys(uri, master_key, readers, writers, cache, encryption)` 또는 `app_with_profiles(uri, master_key, readers, writers, cache, encryption, profiles)`의 `writers`에 `Vec<WriteKey>`를 전달합니다. 나머지 생성자는 쓰기 키를 등록하지 않습니다.
 
 키의 `subject`는 서버 설정에서 결정됩니다. 키를 가진 사람은 누구나 해당 키의 모든 권한을 쓸 수 있습니다. 관리자 키와 사용자별 키는 신뢰하는 백엔드에서 관리하세요. 인덱스 정의에 `access`를 생략하면 해당 인덱스에 접근할 수 있는 모든 검색 키로 삭제되지 않은 문서 전체를 조회할 수 있습니다. 검색 요청에서 `attributesToRetrieve`를 생략하면 원문 전체를 받을 수 있으므로 민감한 필드는 적재 전에 제외하세요.
 
