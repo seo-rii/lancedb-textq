@@ -23,7 +23,7 @@ use crate::{
     encryption::{EncryptionConfig, Storage},
     error::{self, Error, Result},
     filter,
-    model::{self, Attribute, Config, Document, Tokenizer, WriteStats},
+    model::{self, Attribute, Config, Document, Tokenizer, Tombstone, WriteStats},
     text,
 };
 
@@ -389,32 +389,42 @@ impl Collection {
         Ok(snapshot)
     }
 
-    pub async fn upsert(&self, docs: Vec<Document>) -> Result<WriteStats> {
-        if !(1..=1000).contains(&docs.len()) {
+    fn check_batch_size(len: usize) -> Result<()> {
+        if !(1..=1000).contains(&len) {
             return Err(Error::bad("expected 1 to 1000 documents"));
         }
+        Ok(())
+    }
+
+    pub async fn upsert(&self, docs: Vec<Document>) -> Result<WriteStats> {
+        Self::check_batch_size(docs.len())?;
         let rows: Vec<_> = docs
             .into_iter()
             .map(|doc| Row::parse(doc, &self.config))
             .collect::<Result<_>>()?;
-        if rows.iter().map(|r| &r.key).collect::<HashSet<_>>().len() != rows.len() {
-            return Err(Error::bad("duplicate primary keys in batch"));
-        }
         self.merge(rows).await
     }
 
     pub async fn delete(&self, key: String, version: i64) -> Result<WriteStats> {
-        model::check_id(&key)?;
-        if version <= 0 {
-            return Err(Error::bad("version must be positive"));
+        self.delete_many(vec![Tombstone { id: key, version }]).await
+    }
+
+    pub async fn delete_many(&self, docs: Vec<Tombstone>) -> Result<WriteStats> {
+        Self::check_batch_size(docs.len())?;
+        let mut rows = Vec::with_capacity(docs.len());
+        for Tombstone { id, version } in docs {
+            model::check_id(&id)?;
+            if version <= 0 {
+                return Err(Error::bad("version must be positive"));
+            }
+            // Retain the revision even for a delete that arrived before its insert.
+            rows.push(Row {
+                key: id,
+                version,
+                document: None,
+            });
         }
-        // Keep the revision even for a delete that arrived before its insert.
-        self.merge(vec![Row {
-            key,
-            version,
-            document: None,
-        }])
-        .await
+        self.merge(rows).await
     }
 
     async fn has_document_key(&self) -> Result<bool> {
@@ -471,6 +481,9 @@ impl Collection {
     }
 
     async fn merge(&self, rows: Vec<Row>) -> Result<WriteStats> {
+        if rows.iter().map(|r| &r.key).collect::<HashSet<_>>().len() != rows.len() {
+            return Err(Error::bad("duplicate primary keys in batch"));
+        }
         let total = rows.len() as u64;
         let batch = batch(&self.config, &rows)?;
         let _guard = self.writer.lock().await;

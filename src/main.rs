@@ -1,9 +1,26 @@
 use std::{env, net::Ipv4Addr};
 
 use anyhow::Context;
-use lancedb_textq::{CacheConfig, EncryptionConfig, app_with_encryption};
+use lancedb_textq::{CacheConfig, EncryptionConfig, app_with_write_keys};
+use serde::de::DeserializeOwned;
 use tokio::{net::TcpListener, signal};
 use tracing_subscriber::EnvFilter;
+
+fn scoped_keys<T: DeserializeOwned>(name: &str) -> anyhow::Result<Vec<T>> {
+    let raw = match env::var(name) {
+        Ok(raw) => raw,
+        Err(env::VarError::NotPresent) => return Ok(Vec::new()),
+        Err(env::VarError::NotUnicode(_)) => anyhow::bail!("{name} must be UTF-8"),
+    };
+    // Serde type errors can include the value that failed to parse.
+    serde_json::from_str(&raw).map_err(|e| {
+        anyhow::anyhow!(
+            "invalid {name} JSON at line {}, column {}",
+            e.line(),
+            e.column()
+        )
+    })
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -15,16 +32,15 @@ async fn main() -> anyhow::Result<()> {
     let uri = env::var("TEXTQ_URI").unwrap_or_else(|_| "./data".into());
     let master =
         env::var("TEXTQ_MASTER_KEY").context("set TEXTQ_MASTER_KEY to a strong random value")?;
-    let keys = serde_json::from_str(&env::var("TEXTQ_SEARCH_KEYS").unwrap_or_else(|_| "[]".into()))
-        .context("invalid TEXTQ_SEARCH_KEYS JSON")?;
     let port: u16 = env::var("PORT")
         .unwrap_or_else(|_| "8080".into())
         .parse()
         .context("invalid PORT")?;
-    let api = app_with_encryption(
+    let api = app_with_write_keys(
         &uri,
         &master,
-        keys,
+        scoped_keys("TEXTQ_SEARCH_KEYS")?,
+        scoped_keys("TEXTQ_WRITE_KEYS")?,
         CacheConfig::from_env()?,
         EncryptionConfig::from_env()?,
     )

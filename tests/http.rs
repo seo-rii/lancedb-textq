@@ -6,7 +6,8 @@ use axum::{
     http::{HeaderMap, Request},
 };
 use lancedb_textq::{
-    CacheConfig, EncryptionConfig, SearchKey, app, app_with_cache, app_with_encryption,
+    CacheConfig, EncryptionConfig, SearchKey, WriteKey, app, app_with_cache, app_with_encryption,
+    app_with_write_keys,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -15,10 +16,12 @@ use tower::ServiceExt;
 const ADMIN: &str = "test-admin-key-for-textq-http-fixture";
 const ROTATED_ADMIN: &str = "test-rotated-admin-key-for-textq-http-fixture";
 const PUBLIC: &str = "test-public-key-for-textq-http-fixture";
+const WRITER: &str = "test-writer-key-for-textq-http-fixture";
 const ALICE: &str = "test-alice-key-for-textq-http-fixture";
 const BOB: &str = "test-bob-key-for-textq-http-fixture";
 const SEARCH: &str = "/indexes/problems/search";
 const DOCUMENTS: &str = "/indexes/problems/documents";
+const DELETE_BATCH: &str = "/indexes/problems/documents/delete";
 const OPTIMIZE: &str = "/indexes/problems/optimize";
 
 fn keys() -> Vec<SearchKey> {
@@ -36,6 +39,18 @@ async fn open(dir: &TempDir) -> Router {
     app(dir.path().to_str().unwrap(), ADMIN, keys())
         .await
         .unwrap()
+}
+
+async fn with_writers(dir: &TempDir, writers: Value) -> anyhow::Result<Router> {
+    app_with_write_keys(
+        dir.path().to_str().unwrap(),
+        ADMIN,
+        keys(),
+        serde_json::from_value::<Vec<WriteKey>>(writers)?,
+        CacheConfig::default(),
+        EncryptionConfig::default(),
+    )
+    .await
 }
 
 async fn request_with_headers(
@@ -360,6 +375,162 @@ async fn authentication_and_index_scope_apply_to_every_operation() {
     assert_hits(&admin["results"][0], 0, &[]);
     assert_hits(&admin["results"][1], 1, &["x"]);
     assert_eq!(admin["results"][1]["hits"][0]["title"], "Isolated");
+}
+
+#[tokio::test]
+async fn writers_require_unique_secrets_and_valid_scopes() {
+    let dir = TempDir::new().unwrap();
+    for writers in [
+        json!([{"key":ADMIN, "indexes":["problems"]}]),
+        json!([{"key":PUBLIC, "indexes":["problems"]}]),
+        json!([{"key":WRITER, "indexes":["problems"]}, {"key":WRITER, "indexes":["other"]}]),
+        json!([{"key":"too-short", "indexes":["problems"]}]),
+        json!([{"key":WRITER, "indexes":[]}]),
+        json!([{"key":WRITER, "indexes":["problems", "*"]}]),
+        json!([{"key":WRITER, "indexes":["problems"], "subject":"owner"}]),
+    ] {
+        assert!(with_writers(&dir, writers).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn writers_can_only_mutate_documents_in_allowed_indexes() {
+    let dir = TempDir::new().unwrap();
+    let app = with_writers(&dir, json!([{"key":WRITER, "indexes":["problems"]}]))
+        .await
+        .unwrap();
+    request(&app, "POST", "/indexes", ADMIN, config(), 201).await;
+    let batch =
+        json!({"documents":[doc("delete", 1, "one", "sample"), doc("x", 2, "two", "sample")]});
+    let deletions = json!({"documents":[{"id":"x", "version":2}]});
+    let (headers, stats) =
+        request_with_headers(&app, "POST", DOCUMENTS, WRITER, batch.clone(), 200).await;
+    assert_eq!(stats, json!({"applied":2, "ignored":0}));
+    assert!(!headers.contains_key("x-textq-writer"));
+    for (method, path, body) in [
+        ("POST", "/indexes", config()),
+        ("GET", "/indexes/problems", Value::Null),
+        ("POST", OPTIMIZE, json!({})),
+        ("POST", SEARCH, json!({})),
+        (
+            "POST",
+            "/multi-search",
+            json!({"queries":[{"index":"problems"}]}),
+        ),
+        ("POST", "/indexes/other/documents", batch),
+        (
+            "DELETE",
+            "/indexes/other/documents/x?version=2",
+            Value::Null,
+        ),
+        ("POST", "/indexes/other/documents/delete", deletions.clone()),
+    ] {
+        request(&app, method, path, WRITER, body, 403).await;
+    }
+    request(&app, "POST", DELETE_BATCH, PUBLIC, deletions.clone(), 403).await;
+    request(&app, "POST", DELETE_BATCH, "", deletions.clone(), 401).await;
+    assert_hits(
+        &post(&app, SEARCH, PUBLIC, json!({})).await,
+        2,
+        &["delete", "x"],
+    );
+
+    // Adding a static POST route must preserve DELETE for this exact ID.
+    request(
+        &app,
+        "DELETE",
+        "/indexes/problems/documents/delete?version=2",
+        WRITER,
+        Value::Null,
+        200,
+    )
+    .await;
+    assert_hits(&post(&app, SEARCH, PUBLIC, json!({})).await, 1, &["x"]);
+    assert_eq!(
+        post(&app, DELETE_BATCH, WRITER, deletions).await["applied"],
+        1
+    );
+    assert_hits(&post(&app, SEARCH, PUBLIC, json!({})).await, 0, &[]);
+}
+
+#[tokio::test]
+async fn batch_deletes_keep_the_highest_version_for_each_literal_id() {
+    let dir = TempDir::new().unwrap();
+    let app = setup(&dir).await;
+    let mut newer = doc("keep", 1, "current", "sample");
+    newer["_version"] = json!(3);
+    let original = doc("a/b?c#d", 2, "old", "sample");
+    post(
+        &app,
+        DOCUMENTS,
+        ADMIN,
+        json!({"documents":[newer, original]}),
+    )
+    .await;
+    let batch = json!({"documents":[
+        {"id":"keep", "version":2},
+        {"id":"a/b?c#d", "version":2},
+        {"id":"..", "version":3}
+    ]});
+    assert_eq!(
+        post(&app, DELETE_BATCH, ADMIN, batch.clone()).await,
+        json!({"applied":2, "ignored":1})
+    );
+    assert_eq!(
+        post(&app, DELETE_BATCH, ADMIN, batch).await,
+        json!({"applied":0, "ignored":3})
+    );
+    drop(app);
+
+    let app = open(&dir).await;
+    let mut late = doc("..", 3, "late", "sample");
+    late["_version"] = json!(3);
+    let replay = json!({"documents":[original, late]});
+    assert_eq!(post(&app, DOCUMENTS, ADMIN, replay).await["ignored"], 2);
+    assert_hits(&post(&app, SEARCH, ADMIN, json!({})).await, 1, &["keep"]);
+    late["_version"] = json!(4);
+    post(&app, DOCUMENTS, ADMIN, json!({"documents":[late]})).await;
+    assert_hits(
+        &post(&app, SEARCH, PUBLIC, json!({})).await,
+        2,
+        &["..", "keep"],
+    );
+}
+
+#[tokio::test]
+async fn batch_deletes_reject_invalid_input_before_any_change() {
+    let dir = TempDir::new().unwrap();
+    let app = setup(&dir).await;
+    post(
+        &app,
+        DOCUMENTS,
+        ADMIN,
+        json!({"documents":[doc("x", 1, "keep", "sample")]}),
+    )
+    .await;
+    let too_many: Vec<_> = (0..1001)
+        .map(|id| json!({"id":id.to_string(),"version":1}))
+        .collect();
+    for invalid in [json!({"documents":[]}), json!({"documents":too_many})] {
+        request(&app, "POST", DELETE_BATCH, ADMIN, invalid, 400).await;
+    }
+    for invalid in [
+        json!({"id":"x","version":3}),
+        json!({"id":" ", "version":1}),
+        json!({"id":"a\n", "version":1}),
+        json!({"id":"한".repeat(86), "version":1}),
+        json!({"id":2, "version":1}),
+        json!({"id":"y", "version":0}),
+        json!({"id":"y", "version":-1}),
+        json!({"id":"y", "version":1.5}),
+        json!({"id":"y", "version":u64::MAX}),
+        json!({"id":"y", "_version":1}),
+        json!({"id":"y", "version":1, "extra":true}),
+    ] {
+        let batch = json!({"documents":[{"id":"x","version":2}, invalid]});
+        request(&app, "POST", DELETE_BATCH, ADMIN, batch, 400).await;
+    }
+    assert_hits(&post(&app, SEARCH, ADMIN, json!({})).await, 1, &["x"]);
 }
 
 #[tokio::test]

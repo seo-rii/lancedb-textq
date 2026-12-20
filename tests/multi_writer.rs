@@ -250,6 +250,7 @@ fn start(dir: &TempDir) -> (Server, TcpStream) {
             .env("TEXTQ_URI", dir.path())
             .env("TEXTQ_MASTER_KEY", KEY)
             .env("TEXTQ_SEARCH_KEYS", "[]")
+            .env("TEXTQ_WRITE_KEYS", "[]")
             .env("PORT", "0")
             .env("NO_COLOR", "1")
             .env("RUST_LOG", "lancedb_textq=info")
