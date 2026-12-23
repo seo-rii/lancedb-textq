@@ -10,6 +10,7 @@ use axum::{
     http::{StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
 };
+use futures::{StreamExt, TryStreamExt, stream};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json, value::RawValue};
 use tokio::sync::Mutex;
@@ -20,13 +21,17 @@ use crate::{
     error::{Error, Result},
     maintenance::Maintenance,
     metrics::Metrics,
-    model::{Config, Deletion, Documents, MultiSearch, Search, Tombstone, WriteStats},
+    model::{
+        Config, Deletion, Documents, IndexedSearch, MultiSearch, Search, Tombstone, WriteStats,
+    },
     request::Lanes,
     store::{Optimized, Pruned, Stats, Store},
 };
 
 const READY_TTL: Duration = Duration::from_secs(5);
 const READY_TIMEOUT: Duration = Duration::from_secs(3);
+/// Searches of one request that run at the same time. They share its slot.
+const MAX_PARALLEL_QUERIES: usize = 4;
 
 pub(crate) struct Service {
     pub store: Store,
@@ -361,15 +366,19 @@ pub(crate) async fn multi_search(
     for query in &batch.queries {
         who.read(&query.index)?;
     }
-    let mut results = Vec::with_capacity(batch.queries.len());
-    for (i, query) in batch.queries.into_iter().enumerate() {
+    let search = async |(i, query): (usize, IndexedSearch)| {
         let within = |e: Error| e.within(format_args!("queries[{i}]"));
         let collection = app.store.get(&query.index).await.map_err(within)?;
         let page = collection.search(&who, query.request, &app.cache).await;
         let page = collection.confirm(page).await.map_err(within)?;
         app.metrics.page(page.status);
-        results.push(page);
-    }
+        Ok::<_, Error>(page)
+    };
+    let queries = batch.queries.into_iter().enumerate();
+    let results: Vec<_> = stream::iter(queries.map(search))
+        .buffered(MAX_PARALLEL_QUERIES)
+        .try_collect()
+        .await?;
     #[derive(Serialize)]
     struct Batch<'a> {
         results: Vec<&'a RawValue>,

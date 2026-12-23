@@ -18,7 +18,7 @@ use serde_json::value::RawValue;
 
 use self::{
     plan::Plan,
-    scan::{Collector, Source},
+    scan::{Collector, Scans, Source},
     window::{Evidence, Rank, Window},
 };
 use crate::{
@@ -191,35 +191,45 @@ impl Collection {
             }
             Input::Boolean(program) => {
                 let mut rows = HashMap::new();
-                for (i, (scan, bits)) in program.scans.iter().enumerate() {
-                    let mut collect = Collector::Leaf {
-                        rows: &mut rows,
-                        scan: i,
-                        bits: *bits,
-                        score: program.positive_text & bits != 0,
-                    };
-                    match scan {
-                        Scan::Term(term, fields) => {
-                            let plan = Plan::new(term, &self.config, *fields);
-                            collect.term(&base, &plan).await?;
+                let plans: Vec<_> = program
+                    .scans
+                    .iter()
+                    .map(|(scan, _)| match scan {
+                        Scan::Term(term, fields) | Scan::Literal(term, fields, _) => {
+                            Some(Plan::new(term, &self.config, *fields))
                         }
                         Scan::Body(text, fields) => {
-                            let plan = Plan::new(text, &self.config, *fields).bodies_only();
-                            collect.term(&base, &plan).await?;
+                            Some(Plan::new(text, &self.config, *fields).bodies_only())
                         }
-                        Scan::Literal(term, fields, mode) => {
-                            let plan = Plan::new(term, &self.config, *fields);
-                            collect.literal(&base, &plan, *mode).await?;
+                        Scan::Filter(_) => None,
+                    })
+                    .collect();
+                let mut scans = Vec::new();
+                for (i, ((scan, _), plan)) in program.scans.iter().zip(&plans).enumerate() {
+                    let found = match (scan, plan) {
+                        (Scan::Filter(condition), _) => vec![(
+                            base.clone().only_if(condition),
+                            Source::Unscored(Rank::Fulltext),
+                        )],
+                        (Scan::Literal(_, _, mode), Some(plan)) => {
+                            scan::literal(&base, plan, *mode)?
                         }
-                        Scan::Filter(condition) => {
-                            collect
-                                .scan(
-                                    base.clone().only_if(condition),
-                                    Source::Unscored(Rank::Fulltext),
-                                )
-                                .await?;
-                        }
+                        (_, Some(plan)) => scan::term(&base, plan)?,
+                        (_, None) => unreachable!("only filters have no plan"),
+                    };
+                    scans.extend(found.into_iter().map(|found| (i, found)));
+                }
+                let mut scans = Scans::new(scans);
+                while let Some((scan, started)) = scans.next().await? {
+                    let bits = program.scans[scan].1;
+                    Collector::Leaf {
+                        rows: &mut rows,
+                        scan,
+                        bits,
+                        score: program.positive_text & bits != 0,
                     }
+                    .finish(started)
+                    .await?;
                 }
                 window.resolve(table, &base, Some(program), rows).await?;
             }

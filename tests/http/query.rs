@@ -1,4 +1,6 @@
-use super::{ADMIN, ALICE, BOB, PUBLIC, admin_search, assert_hits, post, request};
+use super::{
+    ADMIN, ALICE, BOB, PUBLIC, admin_search, assert_hits, doc, post, request, setup_uncached,
+};
 use axum::Router;
 use lancedb_textq::{SearchKey, app};
 use serde_json::{Value, json};
@@ -366,4 +368,55 @@ async fn counts_and_sorting_span_multiple_batches_and_never_count_a_row_twice() 
             json!([{"value":"book","count":total}])
         );
     }
+}
+
+#[tokio::test]
+async fn many_terms_and_queries_keep_their_order_and_their_errors() {
+    let dir = TempDir::new().unwrap();
+    let app = setup_uncached(&dir).await;
+    // Document n contains the words 0 to n, half of them in the title.
+    let words: Vec<_> = (0..12).map(|i| format!("word{i:02}")).collect();
+    let docs: Vec<_> = (0..12)
+        .map(|n| {
+            let part = |odd| {
+                let words = words[..=n].iter().enumerate();
+                let words = words.filter(|(i, _)| i % 2 == odd).map(|(_, w)| w.clone());
+                words.collect::<Vec<_>>().join(" ")
+            };
+            doc(&format!("{n:02}"), n as i64, &part(0), &part(1))
+        })
+        .collect();
+    post(&app, super::DOCUMENTS, ADMIN, json!({"documents":docs})).await;
+
+    // Every term is a scan of two fields, more than may run at the same time.
+    let term = |word: &String| json!({"q":word});
+    let terms: Vec<_> = words.iter().map(term).collect();
+    let all = json!({"query":{"and":terms}});
+    assert_hits(&post(&app, super::SEARCH, ADMIN, all).await, 1, &["11"]);
+    let any = post(&app, super::SEARCH, ADMIN, json!({"query":{"or":terms}})).await;
+    assert_eq!(any["total"], 12);
+    let most = json!({"q":words.join(" "), "natural":{"minimumMatch":7}});
+    let most = post(&app, super::SEARCH, ADMIN, most).await;
+    let ids = ["11", "10", "09", "08", "07", "06"];
+    assert_hits(&most, 6, &ids);
+
+    let single = |word: &String| json!({"index":"problems","q":word,"limit":100});
+    let mut queries: Vec<_> = words[2..].iter().map(single).collect();
+    let batch = post(&app, "/multi-search", ADMIN, json!({"queries":queries})).await;
+    for (i, page) in batch["results"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(page["total"], 10 - i, "{page}");
+    }
+    // The first error by position counts, whichever comes first.
+    queries[8]["limit"] = json!(0);
+    queries[3]["sort"] = json!(["title:asc"]);
+    let error = request(
+        &app,
+        "POST",
+        "/multi-search",
+        ADMIN,
+        json!({"queries":queries}),
+        400,
+    );
+    let message = error.await["error"].as_str().unwrap().to_owned();
+    assert!(message.starts_with("queries[3]: "), "{message}");
 }
