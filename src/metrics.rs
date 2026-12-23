@@ -24,6 +24,7 @@ type Labels = (&'static str, String, u16);
 pub(crate) struct Metrics {
     requests: Mutex<BTreeMap<Labels, Histogram>>,
     pages: Mutex<BTreeMap<&'static str, u64>>,
+    optimizations: Mutex<BTreeMap<&'static str, u64>>,
 }
 
 #[derive(Default)]
@@ -55,6 +56,11 @@ impl Metrics {
         *lock(&self.pages).entry(status).or_default() += 1;
     }
 
+    /// Count a finished background optimization.
+    pub fn optimization(&self, outcome: &'static str) {
+        *lock(&self.optimizations).entry(outcome).or_default() += 1;
+    }
+
     pub fn render(&self, lanes: &Lanes) -> String {
         let mut out = String::from(
             "# HELP textq_request_duration_seconds Time from request headers to response headers.\n\
@@ -80,6 +86,16 @@ impl Metrics {
             let _ = writeln!(
                 out,
                 "textq_result_pages_total{{cache=\"{status}\"}} {count}"
+            );
+        }
+        out.push_str(
+            "# HELP textq_automatic_optimizations_total Background optimizations by outcome.\n\
+             # TYPE textq_automatic_optimizations_total counter\n",
+        );
+        for (outcome, count) in &*lock(&self.optimizations) {
+            let _ = writeln!(
+                out,
+                "textq_automatic_optimizations_total{{outcome=\"{outcome}\"}} {count}"
             );
         }
         out.push_str(

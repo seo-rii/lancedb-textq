@@ -1,9 +1,9 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::*;
 use axum::body::Bytes;
 use futures::{StreamExt, future::join_all, stream};
-use lancedb_textq::AppBuilder;
+use lancedb_textq::{AppBuilder, MaintenanceConfig};
 
 /// A request body that starts and never finishes.
 fn stalled() -> Body {
@@ -324,6 +324,19 @@ async fn pruning_keeps_recent_versions() {
     );
 }
 
+async fn metrics(app: &Router) -> String {
+    let request = Request::builder()
+        .uri("/metrics")
+        .header("authorization", format!("Bearer {ADMIN}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let content_type = response.headers()["content-type"].to_str().unwrap();
+    assert!(content_type.starts_with("text/plain"));
+    let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    String::from_utf8(body.to_vec()).unwrap()
+}
+
 #[tokio::test]
 async fn readiness_and_metrics_reveal_no_private_names() {
     let dir = TempDir::new().unwrap();
@@ -332,23 +345,126 @@ async fn readiness_and_metrics_reveal_no_private_names() {
     assert_eq!(ready, json!({"status":"ready"}));
     post(&app, SEARCH, PUBLIC, json!({"q":"secret-query"})).await;
     request(&app, "GET", "/secret-path", ADMIN, Value::Null, 404).await;
-    let request = Request::builder()
-        .uri("/metrics")
-        .header("authorization", format!("Bearer {ADMIN}"))
-        .body(Body::empty())
-        .unwrap();
-    let response = app.clone().oneshot(request).await.unwrap();
-    assert!(
-        response.headers()["content-type"]
-            .to_str()
-            .unwrap()
-            .starts_with("text/plain")
-    );
-    let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
-    let text = String::from_utf8(body.to_vec()).unwrap();
+    let text = metrics(&app).await;
     let series = "textq_request_duration_seconds_count{method=\"POST\",route=\"/indexes/{index}/search\",status=\"200\"} 1";
     assert!(text.contains(series), "{text}");
     assert!(text.contains("route=\"unmatched\",status=\"404\"} 1"));
     assert!(text.contains("textq_result_pages_total{cache=\"miss\"} 1"));
     assert!(!text.contains("secret") && !text.contains("problems"));
+}
+
+#[tokio::test]
+async fn optimize_can_wait_for_enough_changes_and_for_other_servers() {
+    let dir = TempDir::new().unwrap();
+    let app = setup(&dir).await;
+    let optimize = async |query: &str| {
+        let path = format!("{OPTIMIZE}{query}");
+        post(&app, &path, ADMIN, Value::Null).await["status"].clone()
+    };
+    let unindexed = async || {
+        let stats = "/indexes/problems/stats";
+        let stats = request(&app, "GET", stats, ADMIN, Value::Null, 200).await;
+        let indexes = stats["indexes"].as_array().unwrap().clone();
+        let rows = indexes.iter().map(|i| i["unindexedRows"].as_u64().unwrap());
+        rows.max().unwrap()
+    };
+    for id in ["a", "b", "c"] {
+        let batch = json!({"documents":[doc(id, 1, "graph", "")]});
+        post(&app, DOCUMENTS, ADMIN, batch).await;
+    }
+    // The first write built the indexes, and the other two are not in them yet.
+    assert_eq!(unindexed().await, 2);
+    assert_eq!(optimize("?minUnindexedRows=3").await, "skipped");
+    assert_eq!(unindexed().await, 2);
+
+    // Another server is at work. An explicit call does not depend on it.
+    let lease = dir.path().join(".textq-optimize-problems");
+    fs::write(&lease, "1").unwrap();
+    assert_eq!(optimize("?minUnindexedRows=2").await, "skipped");
+    assert_eq!(optimize("").await, "ok");
+    assert_eq!(unindexed().await, 0);
+    // What it still commits must not reach an index that replaces this one.
+    let index = "/indexes/problems";
+    let error = request(&app, "DELETE", index, ADMIN, Value::Null, 503).await;
+    assert_eq!(error["code"], "busy");
+    request(&app, "GET", index, ADMIN, Value::Null, 200).await;
+    assert!(lease.exists());
+    fs::remove_file(&lease).unwrap();
+
+    let batch = json!({"documents":[doc("d", 1, "graph", "")]});
+    post(&app, DOCUMENTS, ADMIN, batch).await;
+    assert_eq!(optimize("?minUnindexedRows=1").await, "ok");
+    assert_eq!(unindexed().await, 0);
+    assert!(!lease.exists());
+    for query in ["?minUnindexedRows=-1", "?minUnindexed=1"] {
+        let path = format!("{OPTIMIZE}{query}");
+        request(&app, "POST", &path, ADMIN, Value::Null, 400).await;
+    }
+    request(&app, "DELETE", index, ADMIN, Value::Null, 200).await;
+    assert!(!lease.exists());
+}
+
+#[tokio::test]
+async fn accumulated_writes_start_an_optimization_in_the_background() {
+    let dir = TempDir::new().unwrap();
+    let start = async |optimize_after_rows| {
+        let maintenance = MaintenanceConfig {
+            optimize_after_rows,
+            delay: Duration::from_millis(20),
+        };
+        let app = AppBuilder::new(dir.path().to_str().unwrap(), ADMIN)
+            .maintenance(maintenance)
+            .build();
+        app.await.unwrap().router()
+    };
+    let status = async |app: &Router| {
+        let stats = "/indexes/problems/stats";
+        let stats = request(app, "GET", stats, ADMIN, Value::Null, 200).await;
+        let rows = stats["indexes"][0]["unindexedRows"].as_u64().unwrap();
+        (rows, metrics(app).await)
+    };
+    let write = async |app: &Router, id: usize| {
+        let batch = json!({"documents":[doc(&id.to_string(), 1, "graph", "")]});
+        post(app, DOCUMENTS, ADMIN, batch).await;
+    };
+    let runs = "textq_automatic_optimizations_total{outcome=\"ok\"}";
+
+    let manual = start(0).await;
+    request(&manual, "POST", "/indexes", ADMIN, config(), 201).await;
+    for id in 0..6 {
+        write(&manual, id).await;
+    }
+    // This server sees 5 rows from its peer and one of its own.
+    let automatic = start(6).await;
+    write(&automatic, 6).await;
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(30);
+    while status(&automatic).await.0 != 0 {
+        assert!(Instant::now() < deadline, "no optimization");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    while !status(&automatic).await.1.contains(runs) {
+        assert!(Instant::now() < deadline, "not counted");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let first = started.elapsed();
+
+    // Below the limit nothing runs.
+    write(&automatic, 7).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (rows, text) = status(&automatic).await;
+    assert_eq!(rows, 1);
+    assert!(text.contains(&format!("{runs} 1\n")), "{text}");
+
+    // The next run starts without another write, once the server has rested for nine
+    // times as long as the first one took.
+    let deadline = Instant::now() + first * 10 + Duration::from_secs(30);
+    for id in 8..13 {
+        write(&automatic, id).await;
+    }
+    while status(&automatic).await.0 != 0 {
+        assert!(Instant::now() < deadline, "no second optimization");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!status(&manual).await.1.contains(runs));
 }

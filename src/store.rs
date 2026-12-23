@@ -14,7 +14,7 @@ use lancedb::{
     Connection, Table,
     index::{Index, IndexConfig, IndexType},
     query::{ExecutableQuery, QueryBase, Select},
-    table::OptimizeAction,
+    table::{CompactionOptions, OptimizeAction},
 };
 use serde::Serialize;
 use tokio::sync::{Mutex, OnceCell, RwLock};
@@ -24,6 +24,7 @@ use crate::{
     document::{self, RawDocument, Row},
     encryption::{EncryptionConfig, Storage},
     error::{self, Error, Result},
+    maintenance::Schedule,
     model::{self, Config, Tombstone, WriteStats},
     profiles::{Profile, SearchProfiles},
     schema::{self, Format, Layout},
@@ -101,10 +102,22 @@ pub struct Collection {
     layout: Layout,
     table: Table,
     writer: Mutex<()>,
+    maintenance: Mutex<()>,
+    pub schedule: Schedule,
     keyed: OnceCell<()>,
     ready: OnceCell<()>,
     identity: HashMap<String, String>,
     stale: AtomicBool,
+}
+
+/// What became of a request to optimize an index.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Optimized {
+    Done,
+    /// Too few rows wait for the search indexes.
+    NotNeeded,
+    /// Another task or server is optimizing the same index.
+    Busy,
 }
 
 #[derive(Default, Serialize)]
@@ -193,19 +206,49 @@ impl Store {
         if !self.list().await?.iter().any(|existing| existing == name) {
             return Err(Error::index_not_found());
         }
-        // Wait for a write in this process. A peer notices on its next request.
+        // Wait for changes in this process. A peer notices on its next request.
         let open = self.open.read().await.get(name).cloned();
         let _guard = match &open {
-            Some(collection) => Some(collection.writer.lock().await),
+            Some(collection) => Some((
+                collection.maintenance.lock().await,
+                collection.writer.lock().await,
+            )),
             None => None,
         };
-        self.db
-            .drop_table(format!("{TABLE_PREFIX}{name}"), &[])
-            .await?;
+        // An optimization elsewhere would commit the old data into a new index.
+        let Some(lease) = self.storage.lease(name).await? else {
+            return Err(Error::optimizing());
+        };
+        let table = format!("{TABLE_PREFIX}{name}");
+        lease.hold(self.db.drop_table(table, &[])).await?;
         if let Some(collection) = &open {
             self.forget(name, collection).await;
         }
         Ok(())
+    }
+
+    /// Compact files and bring every index up to date. With a minimum, do so only if
+    /// that many rows are missing from a search index and nobody else is at it.
+    pub async fn optimize(&self, index: &Collection, minimum: Option<u64>) -> Result<Optimized> {
+        let _guard = match minimum {
+            None => index.maintenance.lock().await,
+            Some(minimum) => {
+                let Ok(guard) = index.maintenance.try_lock() else {
+                    return Ok(Optimized::Busy);
+                };
+                if index.unindexed_rows().await? < minimum {
+                    return Ok(Optimized::NotNeeded);
+                }
+                guard
+            }
+        };
+        match self.storage.lease(&index.config.name).await? {
+            Some(lease) => lease.hold(index.optimize()).await?,
+            None if minimum.is_some() => return Ok(Optimized::Busy),
+            // An explicit call promises that earlier writes are indexed on return.
+            None => index.optimize().await?,
+        }
+        Ok(Optimized::Done)
     }
 
     async fn forget(&self, name: &str, stale: &Arc<Collection>) {
@@ -231,7 +274,7 @@ impl Store {
         model::check_index(name)?;
         let cached = self.open.read().await.get(name).cloned();
         if let Some(index) = cached {
-            if !index.stale.load(Ordering::Acquire) {
+            if !index.is_stale() {
                 return Ok(index);
             }
             self.forget(name, &index).await;
@@ -282,11 +325,17 @@ impl Collection {
             profile,
             table,
             writer: Mutex::new(()),
+            maintenance: Mutex::new(()),
+            schedule: Schedule::default(),
             keyed: OnceCell::new(),
             ready: OnceCell::new(),
             identity,
             stale: AtomicBool::new(false),
         })
+    }
+
+    pub fn is_stale(&self) -> bool {
+        self.stale.load(Ordering::Acquire)
     }
 
     /// Pin the latest revision. Another process can drop this index and create a
@@ -440,7 +489,7 @@ impl Collection {
             Box::pin(encoder.complete(&self.table, &self.config, &mut batch)).await?;
         }
         let _guard = self.writer.lock().await;
-        if self.stale.load(Ordering::Acquire) {
+        if self.is_stale() {
             // This index was dropped while the write waited for the lock.
             return Err(Error::replaced());
         }
@@ -532,22 +581,58 @@ impl Collection {
         Ok(())
     }
 
-    pub async fn optimize(&self) -> Result<()> {
-        let _guard = self.writer.lock().await;
-        self.current().await?;
-        if self.table.count_rows(None).await? == 0 {
-            return Ok(());
-        }
-        self.ensure_document_key().await?;
-        self.ensure_indexes().await?;
-        self.drop_label_lists().await?;
+    /// Rows that searches have to scan because a search index does not cover them.
+    async fn unindexed_rows(&self) -> Result<u64> {
+        let snapshot = self.current().await?;
+        let current = snapshot.list_indices().await?;
+        let total = snapshot.count_rows(None).await? as u64;
+        let missing = |(column, index): &(String, Index)| match find(&current, column, index) {
+            Some(found) => found.num_unindexed_rows.unwrap_or(0),
+            None => total,
+        };
+        let indexes = self.layout.indexes(&self.config);
+        Ok(indexes.iter().map(missing).max().unwrap_or(0))
+    }
+
+    /// Merge small files. Lance rejects a compaction if a row in one of its source
+    /// files has changed meanwhile, so one that includes the large files loses to every
+    /// steady writer. Leave those alone until a tenth of their rows are deleted.
+    async fn compact(&self) -> Result<()> {
+        let rows = self.table.count_rows(None).await?;
+        let mut deletions = true;
         retry_conflicts(|| {
+            let options = CompactionOptions {
+                target_rows_per_fragment: (rows / 8).clamp(1_000, 1 << 20),
+                // After a conflict, settle for the small files.
+                materialize_deletions: std::mem::take(&mut deletions),
+                ..Default::default()
+            };
             self.table.optimize(OptimizeAction::Compact {
-                options: Default::default(),
+                options,
                 remap_options: None,
             })
         })
         .await?;
+        Ok(())
+    }
+
+    // Writes continue meanwhile. Lance arbitrates between them and each step.
+    async fn optimize(&self) -> Result<()> {
+        {
+            let _guard = self.writer.lock().await;
+            if self.is_stale() {
+                return Err(Error::replaced());
+            }
+            self.current().await?;
+            if self.table.count_rows(None).await? == 0 {
+                return Ok(());
+            }
+            self.ensure_document_key().await?;
+            self.ensure_indexes().await?;
+        }
+        self.drop_label_lists().await?;
+        // Searches gain most from complete indexes. Update them in any case.
+        let compacted = self.compact().await;
         self.rebuild_outdated().await?;
         self.build_missing(self.layout.filter_indexes(&self.config))
             .await?;
@@ -556,7 +641,7 @@ impl Collection {
                 .optimize(OptimizeAction::Index(Default::default()))
         })
         .await?;
-        Ok(())
+        compacted
     }
 
     /// Remove every version that a later one had already replaced at `since`. This
@@ -756,7 +841,11 @@ mod tests {
         };
         assert_eq!(stats().await["outdated"], true);
         assert_eq!(find().await, 0);
-        collection.optimize().await.unwrap();
+        connect(&dir)
+            .await
+            .optimize(&collection, None)
+            .await
+            .unwrap();
         assert_eq!(stats().await["outdated"], false);
         assert_eq!(find().await, 1);
     }
@@ -867,7 +956,7 @@ mod tests {
             write(1).await;
             // Searches do not wait for these indexes, so the first write skips them.
             assert_eq!(kinds().await.len(), 2);
-            collection.optimize().await.unwrap();
+            store.optimize(&collection, None).await.unwrap();
             let expected = 2 + layout.filter_indexes(&config).len();
             assert_eq!(expected, if format.decimals() { 11 } else { 9 });
             assert_eq!(kinds().await.len(), expected);
@@ -894,15 +983,75 @@ mod tests {
 
             // Nothing changed, so another run neither drops nor builds an index.
             let version = stats().await["version"].clone();
-            collection.optimize().await.unwrap();
+            store.optimize(&collection, None).await.unwrap();
             assert_eq!(stats().await["version"], version);
             // New rows leave the label list out of date until it is built again.
             write(2).await;
             assert!(kinds().await.values().any(|rows| rows != 0));
-            collection.optimize().await.unwrap();
+            store.optimize(&collection, None).await.unwrap();
             assert_eq!(kinds().await.len(), expected);
             assert!(kinds().await.values().all(|rows| rows == 0));
         }
+    }
+
+    #[tokio::test]
+    async fn optimize_finishes_while_a_peer_keeps_writing() {
+        let dir = TempDir::new().unwrap();
+        let store = connect(&dir).await;
+        let config = json!({
+            "name":"items", "searchableAttributes":[{"field":"body","type":"fulltext"}]
+        });
+        store
+            .create(serde_json::from_value(config).unwrap())
+            .await
+            .unwrap();
+        let collection = store.get("items").await.unwrap();
+        let docs = |ids: std::ops::Range<usize>, version: usize| {
+            let docs = ids.map(|i| {
+                let doc = json!({"id":i, "_version":version, "body":"graph"}).to_string();
+                serde_json::from_str(&doc).unwrap()
+            });
+            docs.collect::<Vec<RawDocument>>()
+        };
+        for batch in [0..1000, 1000..2000, 2000..3000] {
+            collection.upsert(docs(batch, 1)).await.unwrap();
+        }
+        for i in 0..20 {
+            collection.upsert(docs(i..i + 1, 2)).await.unwrap();
+        }
+        let files = async || {
+            let table = collection.table.as_native().unwrap();
+            table.manifest().await.unwrap().fragments.len()
+        };
+        assert_eq!(files().await, 23);
+
+        // Every write changes a row in one of the large files.
+        let peer = connect(&dir).await.get("items").await.unwrap();
+        let mut written = 0;
+        let writes = async {
+            loop {
+                let id = 20 + written;
+                peer.upsert(docs(id..id + 1, 2)).await.unwrap();
+                written += 1;
+            }
+        };
+        tokio::select! {
+            result = store.optimize(&collection, None) => assert_eq!(result.unwrap(), Optimized::Done),
+            () = writes => (),
+        }
+        assert!(written > 1);
+        let unindexed = collection.unindexed_rows().await.unwrap() as usize;
+        assert!(unindexed <= written, "{unindexed} of {written}");
+
+        // The small files became one, and the large ones are still in place.
+        store.optimize(&collection, None).await.unwrap();
+        assert_eq!(collection.unindexed_rows().await.unwrap(), 0);
+        assert!((4..=5).contains(&files().await), "{}", files().await);
+        assert_eq!(collection.table.count_rows(None).await.unwrap(), 3000);
+        let minimum = async |rows| store.optimize(&collection, Some(rows)).await.unwrap();
+        assert_eq!(minimum(1).await, Optimized::NotNeeded);
+        let _guard = collection.maintenance.lock().await;
+        assert_eq!(minimum(0).await, Optimized::Busy);
     }
 
     #[tokio::test]

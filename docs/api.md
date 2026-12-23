@@ -114,7 +114,7 @@ printf 'Authorization: Bearer %s\n' "$TEXTQ_MASTER_KEY" |
   curl -fsS -H @- -X DELETE "$URL/indexes/problems-old"
 ```
 
-A successful request returns `{"status":"ok"}`. Repeating it returns HTTP 404. If you create an index with the same name afterwards, another server that still had the old one open answers one request with HTTP 503 and the code `index_replaced`. Retry that request. Stop writers before dropping an index, because a delayed event could otherwise reach its replacement.
+A successful request returns `{"status":"ok"}`. Repeating it returns HTTP 404. If you create an index with the same name afterwards, another server that still had the old one open answers one request with HTTP 503 and the code `index_replaced`. Retry that request. Stop writers before dropping an index, because a delayed event could otherwise reach its replacement. While another server optimizes the index, the request fails with HTTP 503 and the code `busy`. Retry it later. If that server has stopped midway, this can take five minutes.
 
 ## Insert or replace documents
 
@@ -392,7 +392,9 @@ printf 'Authorization: Bearer %s\n' "$TEXTQ_MASTER_KEY" |
   curl -fsS -H @- -X POST "$URL/indexes/problems/optimize"
 ```
 
-Send an empty body. A successful call returns `{"status":"ok"}`. This operation compacts files, builds indexes for filters, updates every index and rebuilds any that [`stats`](#list-inspect-and-drop-indexes) reports as `outdated`. Changes are searchable before optimization. Run it after bulk loads or when accumulated updates affect performance. While it runs, filters by value can briefly read every document.
+Send an empty body. A successful call returns `{"status":"ok"}`. This operation compacts files, builds indexes for filters, updates every index and rebuilds any that [`stats`](#list-inspect-and-drop-indexes) reports as `outdated`. Changes are searchable before optimization. TextQ also [runs it in the background](operations.md#optimizing-indexes) once enough changes have accumulated, so call it yourself mainly after bulk loads. Writes continue meanwhile. If other servers write so steadily that the files cannot be merged, the indexes are still updated and the call returns HTTP 503. While it runs, filters by value can briefly read every document.
+
+To call it on a schedule, add `?minUnindexedRows=500`. It then returns `{"status":"skipped"}` without changing anything if fewer rows are waiting or another server is already optimizing the index.
 
 Every change leaves an older table version behind, and its files keep using storage. Optimization preserves them.
 
@@ -422,7 +424,7 @@ Every TextQ error is a JSON object such as `{"error":"index already exists","cod
 | 413 | `body_too_large` | The body exceeds 1 MiB for searches or 8 MiB otherwise. | Split the batch. |
 | 500 | `internal` | Internal search or storage failure. | Check server logs. Verify the state before replaying writes. |
 | 501 | `unsafe_storage` | The storage backend failed the conditional creation check. | Use storage with atomic conditional object creation. |
-| 503 | `busy` | The process has no free request slot. | Retry with backoff or add instances. |
+| 503 | `busy` | The process has no free request slot, or another server is optimizing the index that you want to drop. | Retry with backoff or add instances. |
 | 503 | `write_contention`, `index_initializing`, `index_replaced` | Another write or the first index build is in progress, or a peer recreated the index. | Retry with the same document versions. |
 | 503 | `embedding_unavailable` | The embedding endpoint failed while encoding documents. Nothing was written. | Retry with the same document versions. |
 | 503 | `storage_unavailable` | The readiness check could not reach storage. | Check storage and credentials. |
