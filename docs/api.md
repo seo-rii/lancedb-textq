@@ -33,7 +33,7 @@ Send UTF-8 JSON with `Content-Type: application/json` for requests with bodies. 
 - The **admin key** (`TEXTQ_MASTER_KEY`) can manage every index and search all active documents, including private ones. Keep it on a trusted server.
 - Each **writer key** in `TEXTQ_WRITE_KEYS` can insert, replace and delete documents in its listed indexes. It cannot search, read documents or definitions, create or drop indexes or run optimization.
 - Each **reader key** in `TEXTQ_SEARCH_KEYS` has a fixed list of allowed index names and an optional `subject`. The server assigns these at startup. Clients cannot select a subject through a search request.
-- The **optimization key** in `TEXTQ_OPTIMIZE_KEY` can only call [`optimize`](#optimize-an-index), on every index.
+- The **optimization key** in `TEXTQ_OPTIMIZE_KEY` can only call [`optimize`](#optimize-an-index), on every index. This can also remove old versions.
 - Without an `access` rule, a reader authorized for the index can see every active document in it. With a rule, a reader can see a document when its public field is `true` or its owner matches the reader's subject. Missing or null public fields count as private.
 - Access applies to the **entire document**. A reader can omit `attributesToRetrieve` to receive all original fields, including those absent from the index definition. Remove sensitive fields before ingestion or use a separate index with its own keys. See [keys and document visibility](operations.md#keys-and-document-visibility) for configuration.
 
@@ -115,7 +115,7 @@ printf 'Authorization: Bearer %s\n' "$TEXTQ_MASTER_KEY" |
   curl -fsS -H @- -X DELETE "$URL/indexes/problems-old"
 ```
 
-A successful request returns `{"status":"ok"}`. Repeating it returns HTTP 404. If you create an index with the same name afterwards, another server that still had the old one open answers one request with HTTP 503 and the code `index_replaced`. Retry that request. Stop writers before dropping an index, because a delayed event could otherwise reach its replacement. A write or optimization that is still running on another server then fails and never changes the new index. The request waits for an optimization on the same server. It fails with HTTP 503 and the code `busy` if another server optimizes the index or another request already waits. Retry it later. If a server has stopped midway, this can take five minutes.
+A successful request returns `{"status":"ok"}`. Repeating it returns HTTP 404. If you create an index with the same name afterwards, another server that still had the old one open answers one request with HTTP 503 and the code `index_replaced`. Retry that request. Stop writers before dropping an index, because a delayed event could otherwise reach its replacement. A write or optimization that is still running on another server then fails and never changes the new index. The request waits for an optimization on the same server. It fails with HTTP 503 and the code `busy` if another server optimizes the index or another request already waits. Retry it later. If a server has crashed midway, this can take five minutes.
 
 ## Insert or replace documents
 
@@ -340,7 +340,7 @@ printf 'Authorization: Bearer %s\n' "$READER_KEY" |
     ]}'
 ```
 
-Submit 1–10 searches. Each entry adds `index` to a regular search request. TextQ authorizes all indexes before running the searches sequentially. The response contains one result per query in input order. The second example skips its only match. If any query fails, the request returns an error without partial results. Input errors start with the position of the query, for example `queries[1]: `. A misspelled option is an error, as in a single search. Separate searches can see different snapshots.
+Submit 1–10 searches. Each entry adds `index` to a regular search request. TextQ authorizes all indexes before running the searches. Up to four of them run at the same time while at least half of the [slots](#concurrency-and-timeouts) are free, except for hybrid searches that need an embedding. The response contains one result per query in input order. The second example skips its only match. If any query fails, the request returns an error without partial results. Input errors start with the position of the query, for example `queries[1]: `. A misspelled option is an error, as in a single search. Separate searches can see different snapshots.
 
 For admin requests, `X-TextQ-Cache` lists each query's status in input order, for example `redis,memory`.
 
@@ -397,7 +397,7 @@ Send an empty body. A successful call returns `{"status":"ok"}`. This operation 
 
 To call it on a schedule, add `?minUnindexedRows=500`. It then returns `{"status":"skipped"}` without changing anything if fewer rows are waiting, the server is resting after a run on this index, or an optimization is already in progress. Use the optimization key for such calls.
 
-Every change leaves an older table version behind, and its files keep using storage. Optimization preserves them.
+Every change leaves an older table version behind, and its files keep using storage. This call preserves them. With `minUnindexedRows`, it also [removes versions](operations.md#removing-old-versions) that were replaced more than seven days ago, whatever the status, unless you set another time. That can make it take longer now and then.
 
 ## Remove old versions
 
@@ -425,7 +425,7 @@ Every TextQ error is a JSON object such as `{"error":"index already exists","cod
 | 413 | `body_too_large` | The body exceeds the [limit](#request-format-and-access) for the route and key. | Split the batch. |
 | 500 | `internal` | Internal search or storage failure. | Check server logs. Verify the state before replaying writes. |
 | 501 | `unsafe_storage` | The storage backend failed the conditional creation check. | Use storage with atomic conditional object creation. |
-| 503 | `busy` | The process has no free request slot or no room for the response, or the index that you want to optimize or drop is being optimized. | Retry with backoff or add instances. |
+| 503 | `busy` | The process has no free request slot or no room for the response, the index that you want to optimize or drop is being optimized, or the server shuts down during an optimization. | Retry with backoff or add instances. |
 | 503 | `write_contention`, `index_initializing`, `index_replaced` | Another write or the first index build is in progress, or a peer recreated the index. | Retry with the same document versions. |
 | 503 | `embedding_unavailable` | The embedding endpoint did not answer or was overloaded while encoding documents. Nothing was written. | Retry with the same document versions. |
 | 503 | `storage_unavailable` | The readiness check could not reach storage. | Check storage and credentials. |
@@ -435,7 +435,9 @@ Every 503 includes `Retry-After: 1`. Use bounded retries with backoff. Keep vers
 
 ### Concurrency and timeouts
 
-Each process works on up to 16 reader requests and, separately, up to 16 writer and administrator requests. Heavy search traffic therefore cannot block ingestion or management. The optimization key has 4 slots of its own. Receiving a body does not take one of these slots. A process receives up to 128 reader bodies for up to 10 seconds each, 32 writer and administrator bodies for up to 60 seconds each, and 32 bodies with the optimization key for up to 10 seconds each. Above these limits it answers `busy` at once.
+Each process works on up to 16 reader requests and, separately, up to 16 writer and administrator requests. Heavy search traffic therefore cannot block ingestion or management. The optimization key has 4 slots of its own. A request that finds no free slot waits for up to half a second and then gets `busy`.
+
+Receiving a body does not take one of these slots. A process receives up to 128 reader bodies for up to 10 seconds each, 32 writer and administrator bodies for up to 60 seconds each, and 32 bodies with the optimization key for up to 10 seconds each. Requests that wait for a slot count towards these numbers. Above them the process answers `busy` at once.
 
 Read responses without long pauses. A process keeps up to 128 MiB of unread responses for reader keys, and as much for each of the other two groups. Responses up to 64 KiB do not count. Above this limit it answers `busy`. The server closes a connection that accepts no data for 20 seconds.
 

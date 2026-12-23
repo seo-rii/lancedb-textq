@@ -467,14 +467,16 @@ paths:
       description: >-
         Requires the admin key. Also builds indexes for filters and rebuilds full-text
         indexes from earlier releases that omit long words. Previous table versions are
-        retained. Writes continue meanwhile.
+        retained unless minUnindexedRows is set. Writes continue meanwhile.
       parameters:
         - $ref: '#/components/parameters/Index'
         - name: minUnindexedRows
           in: query
           description: >-
             Skip the work if fewer rows are missing from the search indexes, the server is
-            resting after a run on this index, or an optimization is already in progress.
+            resting after a run on this index, or an optimization is already in progress. Also
+            removes table versions that were replaced longer ago than the server is set to
+            keep them, seven days by default.
           schema: {type: integer, minimum: 0}
       responses:
         '200':

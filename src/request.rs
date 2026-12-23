@@ -18,7 +18,7 @@ use axum::{
 use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
 use http_body::{Frame, SizeHint};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 
 use crate::{
     api::Shared,
@@ -35,6 +35,9 @@ const MAX_EXCESS: usize = 16 << 20;
 const MAX_UNREAD: usize = 128 << 20;
 /// Smaller responses always fit, above all those to writes.
 const SMALL_RESPONSE: usize = 64 << 10;
+/// How long a request waits for a work slot. Short bursts pass, and a client still learns
+/// of an overload before it gives up.
+const PATIENCE: Duration = Duration::from_millis(500);
 /// Pass on this much of a response at a time, to notice when the client has read it.
 const CHUNK: usize = 64 << 10;
 
@@ -62,6 +65,16 @@ impl Lane {
         }
     }
 
+    /// Receive a body, then wait a little for a work slot. A waiting request still counts as
+    /// an upload, so all bodies together stay within the same limit.
+    async fn enter(&self, body: Body, limit: usize) -> Result<(Bytes, OwnedSemaphorePermit)> {
+        let _upload = self.uploads.try_acquire().map_err(|_| Error::busy())?;
+        let body = receive(body, limit, self.upload_timeout).await?;
+        let slot = tokio::time::timeout(PATIENCE, self.work.clone().acquire_owned()).await;
+        let slot = slot.map_err(|_| Error::busy())?.map_err(Error::internal)?;
+        Ok((body, slot))
+    }
+
     /// Count a large response until its client has read it.
     async fn send(&self, response: Response) -> Result<Response> {
         let (parts, body) = response.into_parts();
@@ -81,6 +94,34 @@ impl Lane {
 
     pub fn active(&self) -> usize {
         self.slots as usize - self.work.available_permits()
+    }
+
+    /// Let the parts of an admitted request run at the same time.
+    pub fn share(&self) -> Share<'_> {
+        let own = Semaphore::new(1);
+        Share { lane: self, own }
+    }
+}
+
+/// The slot of a request, and others that nobody needs right now. Each part takes one, so the
+/// work of a lane never takes more memory than its number of slots allows.
+pub(crate) struct Share<'a> {
+    lane: &'a Lane,
+    own: Semaphore,
+}
+
+impl Share<'_> {
+    pub async fn slot(&self) -> Result<SemaphorePermit<'_>> {
+        if let Ok(own) = self.own.try_acquire() {
+            return Ok(own);
+        }
+        // Leave half of the slots to other requests.
+        if self.lane.active() < self.lane.slots as usize / 2
+            && let Ok(free) = self.lane.work.try_acquire()
+        {
+            return Ok(free);
+        }
+        self.own.acquire().await.map_err(Error::internal)
     }
 }
 
@@ -130,7 +171,7 @@ impl Default for Lanes {
 }
 
 impl Lanes {
-    fn of(&self, who: &Principal) -> &Lane {
+    pub fn of(&self, who: &Principal) -> &Lane {
         match who {
             Principal::Reader { .. } => &self.readers,
             Principal::Admin | Principal::Writer { .. } => &self.trusted,
@@ -181,15 +222,7 @@ pub(crate) async fn admit(
     {
         return Err(Error::too_large(limit));
     }
-    let body = {
-        let _slot = lane.uploads.try_acquire().map_err(|_| Error::busy())?;
-        receive(body, limit, lane.upload_timeout).await?
-    };
-    let permit = lane
-        .work
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| Error::busy())?;
+    let (body, permit) = lane.enter(body, limit).await?;
     parts.extensions.insert(who);
     let request = Request::from_parts(parts, Body::from(body));
     let work = async move {
@@ -264,6 +297,55 @@ mod tests {
         drop(second);
         // One response can be larger than the limit if it is the only one.
         send(MAX_UNREAD + 1).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_request_waits_a_moment_for_a_free_slot() {
+        let lane = Lane::new("reader", 2, Duration::from_secs(1), 1);
+        let enter = || lane.enter(Body::from("body"), 10);
+        let (_, running) = enter().await.unwrap();
+        // The second request gets the slot as soon as the first one has finished.
+        let finish = async {
+            tokio::time::sleep(PATIENCE / 10).await;
+            assert_eq!(lane.active(), 1);
+            // It counts as an upload meanwhile, and so there is room for only one more.
+            let third = lane.uploads.try_acquire().unwrap();
+            assert!(enter().await.is_err());
+            drop((third, running));
+        };
+        let (second, ()) = tokio::join!(enter(), finish);
+        let (body, _running) = second.unwrap();
+        assert_eq!(body, "body");
+
+        let started = std::time::Instant::now();
+        let error = enter().await.unwrap_err();
+        assert!(started.elapsed() >= PATIENCE);
+        assert_eq!(
+            error.into_response().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(lane.uploads.available_permits(), 2);
+    }
+
+    #[tokio::test]
+    async fn parts_of_a_request_leave_half_of_the_slots_to_others() {
+        let lane = Lane::new("reader", 8, Duration::from_secs(1), 6);
+        let _admitted = lane.enter(Body::empty(), 10).await.unwrap();
+        let share = lane.share();
+        let own = share.slot().await.unwrap();
+        let free = [share.slot().await.unwrap(), share.slot().await.unwrap()];
+        assert_eq!(lane.active(), 3);
+        // Further parts wait for the slot of the request, which nobody else can take.
+        let mut next = Box::pin(share.slot());
+        assert!(futures::poll!(&mut next).is_pending());
+        drop(free);
+        assert_eq!(lane.active(), 1);
+        drop(own);
+        let _next = next.await.unwrap();
+
+        // A busy server runs the parts one after the other.
+        let _others = lane.work.try_acquire_many(3).unwrap();
+        assert!(futures::poll!(Box::pin(share.slot())).is_pending());
     }
 
     #[tokio::test]

@@ -18,7 +18,9 @@ use crate::{
     env,
     error::Error,
     maintenance::Maintenance,
-    metrics, request,
+    metrics,
+    model::check_index,
+    request,
     store::Store,
 };
 
@@ -39,6 +41,7 @@ pub struct AppBuilder {
     encryption: EncryptionConfig,
     profiles: SearchProfiles,
     maintenance: MaintenanceConfig,
+    preload: Vec<String>,
 }
 
 impl AppBuilder {
@@ -53,6 +56,7 @@ impl AppBuilder {
             encryption: EncryptionConfig::default(),
             profiles: SearchProfiles::default(),
             maintenance: MaintenanceConfig::default(),
+            preload: Vec::new(),
         }
     }
 
@@ -69,7 +73,8 @@ impl AppBuilder {
             .cache(CacheConfig::from_env()?)
             .encryption(EncryptionConfig::from_env()?)
             .profiles(SearchProfiles::from_env()?)
-            .maintenance(MaintenanceConfig::from_env()?))
+            .maintenance(MaintenanceConfig::from_env()?)
+            .preload(names("TEXTQ_PRELOAD_INDEXES")?))
     }
 
     pub fn readers(mut self, keys: Vec<SearchKey>) -> Self {
@@ -111,7 +116,17 @@ impl AppBuilder {
         self
     }
 
+    /// Open these indexes in [`build`](Self::build), so that the first search on each of
+    /// them need not wait for that. An index that cannot be opened is no error.
+    pub fn preload(mut self, indexes: Vec<String>) -> Self {
+        self.preload = indexes;
+        self
+    }
+
     pub async fn build(self) -> anyhow::Result<App> {
+        for name in &self.preload {
+            check_index(name).map_err(|e| anyhow::anyhow!("preload {name:?}: {}", e.message()))?;
+        }
         let optimizer = self.optimizer.as_deref();
         let maintenance = Maintenance::new(self.maintenance, optimizer)?;
         let keys = Keys::new(&self.master_key, self.readers, self.writers, optimizer)?;
@@ -119,10 +134,21 @@ impl AppBuilder {
         let files = self.cache.file_memory_mib;
         let cache = SearchCache::new(self.cache, secret)?;
         let store = Store::connect(&self.uri, &self.encryption, self.profiles, files).await?;
-        Ok(App {
-            service: Arc::new(Service::new(store, cache, keys, maintenance)),
-        })
+        let service = Arc::new(Service::new(store, cache, keys, maintenance));
+        service.start_reviews();
+        service.preload(&self.preload).await;
+        Ok(App { service })
     }
+}
+
+/// Index names contain no commas.
+fn names(variable: &str) -> anyhow::Result<Vec<String>> {
+    let names = env::optional(variable)?.unwrap_or_default();
+    let names = names.split(',').map(str::trim);
+    Ok(names
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect())
 }
 
 fn scoped_keys<T: DeserializeOwned>(name: &str) -> anyhow::Result<Vec<T>> {
@@ -182,12 +208,23 @@ impl App {
             .with_state(service)
     }
 
+    /// Call this when a shutdown begins that may take this long. It stops optimizations in
+    /// the background at once, and shortly before the end also those that a client waits
+    /// for, so that another server can take over right away. Everything else goes on.
+    pub fn begin_shutdown(&self, grace: Duration) {
+        self.service.maintenance.stop(grace);
+    }
+
     /// Wait for admitted requests. A write continues even if its client is gone, so
-    /// call this after the listener has stopped and before the process exits.
+    /// call this after the listener has stopped and before the process exits. It includes
+    /// [`begin_shutdown`](Self::begin_shutdown).
     pub async fn drain(&self, limit: Duration) -> bool {
-        tokio::time::timeout(limit, self.service.lanes.drain())
-            .await
-            .is_ok()
+        self.begin_shutdown(limit);
+        let finished = async {
+            self.service.lanes.drain().await;
+            self.service.maintenance.drain().await;
+        };
+        tokio::time::timeout(limit, finished).await.is_ok()
     }
 }
 
@@ -257,4 +294,42 @@ pub async fn app_with_profiles(
         .build()
         .await?;
     Ok(app.router())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn preloading_opens_the_indexes_that_exist() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let start = async |preload: &[&str]| {
+            AppBuilder::new(dir.path().to_str().unwrap(), "administrator-key")
+                .preload(preload.iter().map(|name| (*name).to_owned()).collect())
+                .build()
+                .await
+        };
+        let store = &start(&[]).await.unwrap().service.store;
+        for name in ["empty", "full", "other"] {
+            let config = json!({
+                "name":name, "searchableAttributes":[{"field":"body","type":"fulltext"}]
+            });
+            let config = serde_json::from_value(config).unwrap();
+            store.create(config).await.unwrap();
+        }
+        let doc = serde_json::from_value(json!({"id":"a", "_version":1, "body":"graph"}));
+        let full = store.get("full").await.unwrap();
+        full.upsert(vec![doc.unwrap()]).await.unwrap();
+
+        // One that is missing does not keep the server from starting.
+        let app = start(&["empty", "missing", "full"]).await.unwrap();
+        let open = app.service.store.review().await;
+        let mut open: Vec<_> = open.iter().map(|index| index.config.name.clone()).collect();
+        open.sort();
+        assert_eq!(open, ["empty", "full"]);
+        let error = start(&["Full"]).await.err().unwrap().to_string();
+        assert!(error.contains("\"Full\""), "{error}");
+    }
 }

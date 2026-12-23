@@ -1,5 +1,6 @@
 //! Validate a request, choose the scans for it and assemble the page.
 pub(crate) mod hybrid;
+mod parallel;
 mod plan;
 mod scan;
 mod spelling;
@@ -33,6 +34,19 @@ use crate::{
     store::Collection,
     text::{MAX_QUERY_BYTES, MAX_QUERY_TERMS},
 };
+
+/// Listing more documents than this in advance would take too long.
+const MAX_LISTED: usize = 100_000;
+
+/// A random word that a search tries to correct, so it consists of letters only.
+fn unknown_word() -> String {
+    let digits = uuid::Uuid::new_v4().simple().to_string();
+    let letter = |digit| match digit {
+        '0'..='9' => (digit as u8 - b'0' + b'g') as char,
+        letter => letter,
+    };
+    digits.chars().map(letter).collect()
+}
 
 pub(crate) fn column<'a, T: Array + 'static>(batch: &'a RecordBatch, name: &str) -> Result<&'a T> {
     batch
@@ -132,6 +146,27 @@ impl Collection {
         self.read(hybrid.is_none(), run).await
     }
 
+    /// Load what every search needs with two of them.
+    pub async fn warm(&self, cache: &SearchCache) -> Result<()> {
+        // Correcting a word that nobody wrote opens every index for text.
+        let word = unknown_word();
+        let mut searches = vec![serde_json::json!({"q": word})];
+        // Listing the documents opens the data files.
+        if self.snapshot().await?.count_rows(None).await? <= MAX_LISTED {
+            searches.push(serde_json::json!({"limit": 1}));
+        }
+        // No cache has a page for this reader, who also needs the index of owners.
+        let reader = Principal::Reader {
+            indexes: Default::default(),
+            subject: Some(word),
+        };
+        for request in searches {
+            let request = serde_json::from_value(request).map_err(Error::internal)?;
+            self.search(&reader, request, cache).await?;
+        }
+        Ok(())
+    }
+
     /// One document by ID, under the same visibility rules as a search.
     pub async fn document(&self, who: &Principal, id: &str) -> Result<Box<RawValue>> {
         model::check_id(id)?;
@@ -191,35 +226,45 @@ impl Collection {
             }
             Input::Boolean(program) => {
                 let mut rows = HashMap::new();
-                for (i, (scan, bits)) in program.scans.iter().enumerate() {
-                    let mut collect = Collector::Leaf {
-                        rows: &mut rows,
-                        scan: i,
-                        bits: *bits,
-                        score: program.positive_text & bits != 0,
-                    };
-                    match scan {
-                        Scan::Term(term, fields) => {
-                            let plan = Plan::new(term, &self.config, *fields);
-                            collect.term(&base, &plan).await?;
+                let plans: Vec<_> = program
+                    .scans
+                    .iter()
+                    .map(|(scan, _)| match scan {
+                        Scan::Term(term, fields) | Scan::Literal(term, fields, _) => {
+                            Some(Plan::new(term, &self.config, *fields))
                         }
                         Scan::Body(text, fields) => {
-                            let plan = Plan::new(text, &self.config, *fields).bodies_only();
-                            collect.term(&base, &plan).await?;
+                            Some(Plan::new(text, &self.config, *fields).bodies_only())
                         }
-                        Scan::Literal(term, fields, mode) => {
-                            let plan = Plan::new(term, &self.config, *fields);
-                            collect.literal(&base, &plan, *mode).await?;
+                        Scan::Filter(_) => None,
+                    })
+                    .collect();
+                let mut scans = Vec::new();
+                for (i, ((scan, _), plan)) in program.scans.iter().zip(&plans).enumerate() {
+                    let found = match (scan, plan) {
+                        (Scan::Filter(condition), _) => vec![(
+                            base.clone().only_if(condition),
+                            Source::Unscored(Rank::Fulltext),
+                        )],
+                        (Scan::Literal(_, _, mode), Some(plan)) => {
+                            scan::literal(&base, plan, *mode)?
                         }
-                        Scan::Filter(condition) => {
-                            collect
-                                .scan(
-                                    base.clone().only_if(condition),
-                                    Source::Unscored(Rank::Fulltext),
-                                )
-                                .await?;
-                        }
+                        (_, Some(plan)) => scan::term(&base, plan)?,
+                        (_, None) => unreachable!("only filters have no plan"),
+                    };
+                    scans.extend(found.into_iter().map(|found| (i, found)));
+                }
+                let mut scans = scan::terms(scans);
+                while let Some((scan, source)) = scans.next() {
+                    let bits = program.scans[scan].1;
+                    Collector::Leaf {
+                        rows: &mut rows,
+                        scan,
+                        bits,
+                        score: program.positive_text & bits != 0,
                     }
+                    .collect_all(source, &mut scans)
+                    .await?;
                 }
                 window.resolve(table, &base, Some(program), rows).await?;
             }
@@ -235,5 +280,17 @@ impl Collection {
             fuzzy,
             semantic,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unknown_word_can_be_corrected() {
+        let words = [unknown_word(), unknown_word()];
+        assert!(words.iter().all(|word| crate::text::allow_fuzzy(word)));
+        assert_ne!(words[0], words[1]);
     }
 }

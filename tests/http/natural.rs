@@ -355,6 +355,9 @@ struct Mock {
     /// Permanently reject requests that contain this text.
     rejected: Mutex<Option<&'static str>>,
     dimensions: Mutex<Option<Value>>,
+    /// How many requests have been in progress at the same time.
+    active: AtomicUsize,
+    peak: AtomicUsize,
 }
 
 impl Mock {
@@ -378,6 +381,10 @@ async fn provider() -> (String, Arc<Mock>, tokio::task::JoinHandle<()>) {
                 let inputs: Vec<String> = serde_json::from_value(value["input"].clone()).unwrap();
                 assert!((1..=16).contains(&inputs.len()));
                 state.calls.lock().unwrap().push(inputs.clone());
+                let active = 1 + state.active.fetch_add(1, Ordering::SeqCst);
+                state.peak.fetch_max(active, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                state.active.fetch_sub(1, Ordering::SeqCst);
                 *state.dimensions.lock().unwrap() = value.get("dimensions").cloned();
                 let rejected = *state.rejected.lock().unwrap();
                 if rejected.is_some_and(|text| inputs.iter().any(|input| input.contains(text))) {
@@ -780,6 +787,29 @@ async fn searches_leave_a_failing_provider_alone_for_a_while() {
         assert_eq!(search(format!("word{i}")).await, "unavailable");
     }
     assert_eq!(state.calls().len(), 6);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn a_multi_search_takes_one_place_at_the_provider() {
+    let dir = TempDir::new().unwrap();
+    let (url, state, handle) = provider().await;
+    let app = profiled(&dir, provider_profile(), Some(&url), CacheConfig::default()).await;
+    request(&app, "POST", "/indexes", ADMIN, vector_config(), 201).await;
+    let docs = json!({"documents":[vdoc("a", 1, "oak", [1., 0.])]});
+    post(&app, DOCUMENTS, WRITER, docs).await;
+    let queries: Vec<_> = (0..6)
+        .map(|i| {
+            let natural = json!({"hybrid":{"when":"always"}});
+            json!({"index":"problems","q":format!("word{i}"),"natural":natural})
+        })
+        .collect();
+    let batch = json!({"queries":queries});
+    let pages = post(&app, "/multi-search", PUBLIC, batch).await;
+    let pages = pages["results"].as_array().unwrap();
+    assert!(pages.iter().all(|page| page["semantic"] == "used"));
+    assert_eq!(state.calls().len(), 6);
+    assert_eq!(state.peak.load(Ordering::SeqCst), 1);
     handle.abort();
 }
 

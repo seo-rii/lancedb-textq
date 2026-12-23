@@ -1,10 +1,11 @@
 //! Keep recently read parts of table files in memory. Lance writes each data, index and
 //! deletion file once under a unique name, so a part that was read never changes.
 use std::{
+    collections::HashMap,
     fmt,
     ops::Range,
     sync::{
-        Arc,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -12,7 +13,8 @@ use std::{
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::{
-    StreamExt,
+    FutureExt, StreamExt,
+    future::{BoxFuture, Shared, WeakShared},
     stream::{self, BoxStream},
 };
 use lance_io::object_store::WrappingObjectStore;
@@ -28,6 +30,10 @@ const MAX_PART: u64 = 1024 * 1024;
 
 type Key = (Path, Option<(u64, u64)>);
 
+/// A read in progress. Everyone who waits for it can drive it, even if the one who started
+/// it does nothing for a while. It ends when nobody waits any more.
+type Read = BoxFuture<'static, Option<Part>>;
+
 #[derive(Clone)]
 struct Part {
     meta: ObjectMeta,
@@ -38,6 +44,7 @@ struct Part {
 pub(crate) struct FileCache {
     base: Path,
     parts: Cache<Key, Part>,
+    reading: Mutex<HashMap<Key, WeakShared<Read>>>,
     hits: AtomicU64,
     misses: AtomicU64,
 }
@@ -54,6 +61,7 @@ impl FileCache {
         Self {
             base,
             parts: parts.build(),
+            reading: Mutex::default(),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
         }
@@ -70,6 +78,7 @@ impl FileCache {
             ("storage", self.misses.load(Ordering::Relaxed)),
         ]
     }
+
     fn key(&self, location: &Path, options: &GetOptions) -> Option<Key> {
         // Below the database, a path is table/folder/file. Manifests stay out, because an
         // index that is dropped and created again reuses their names.
@@ -90,6 +99,52 @@ impl FileCache {
         };
         Some((location.clone(), range))
     }
+
+    fn reading(&self) -> MutexGuard<'_, HashMap<Key, WeakShared<Read>>> {
+        self.reading.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Searches that start together need the same parts, above all after a change. Let all
+    /// of them wait for one request. The others get `false`.
+    fn join(
+        self: &Arc<Self>,
+        key: Key,
+        read: impl Future<Output = Option<Part>> + Send + 'static,
+    ) -> (Shared<Read>, bool) {
+        let mut reading = self.reading();
+        if let Some(read) = reading.get(&key).and_then(WeakShared::upgrade) {
+            return (read, false);
+        }
+        let end = End(self.clone(), key.clone());
+        let read = async move {
+            let part = read.await;
+            if let Some(part) = &part {
+                end.0.parts.insert(end.1.clone(), part.clone()).await;
+            }
+            part
+        };
+        let read = read.boxed().shared();
+        reading.extend(read.downgrade().map(|read| (key, read)));
+        (read, true)
+    }
+}
+
+/// Forget a read when it ends, also if everyone has left before.
+struct End(Arc<FileCache>, Key);
+
+impl Drop for End {
+    fn drop(&mut self) {
+        self.0.reading().remove(&self.1);
+    }
+}
+
+async fn part(result: GetResult) -> Result<Part> {
+    Ok(Part {
+        meta: result.meta.clone(),
+        range: result.range.clone(),
+        // A response can be a slice of a much larger network buffer.
+        data: Bytes::copy_from_slice(&result.bytes().await?),
+    })
 }
 
 impl From<Part> for GetResult {
@@ -168,17 +223,30 @@ impl ObjectStore for Cached {
             cache.hits.fetch_add(1, Ordering::Relaxed);
             return Ok(part.into());
         }
+        if key
+            .1
+            .is_some_and(|(start, end)| end.saturating_sub(start) <= MAX_PART)
+        {
+            let (inner, location, options) =
+                (self.inner.clone(), location.clone(), options.clone());
+            let read = async move {
+                let result = inner.get_opts(&location, options).await.ok()?;
+                part(result).await.ok()
+            };
+            let (read, first) = cache.join(key.clone(), read);
+            let count = if first { &cache.misses } else { &cache.hits };
+            count.fetch_add(1, Ordering::Relaxed);
+            if let Some(part) = read.await {
+                return Ok(part.into());
+            }
+            // An error belongs to one caller only, so each of them gets its own.
+        }
         cache.misses.fetch_add(1, Ordering::Relaxed);
         let result = self.inner.get_opts(location, options).await?;
         if result.range.end - result.range.start > MAX_PART {
             return Ok(result);
         }
-        let part = Part {
-            meta: result.meta.clone(),
-            range: result.range.clone(),
-            // A response can be a slice of a much larger network buffer.
-            data: Bytes::copy_from_slice(&result.bytes().await?),
-        };
+        let part = part(result).await?;
         cache.parts.insert(key, part.clone()).await;
         Ok(part.into())
     }
@@ -255,5 +323,112 @@ mod tests {
         assert_eq!(cache.reads(), [("memory", 2), ("storage", 4)]);
         cache.parts.run_pending_tasks().await;
         assert_eq!(cache.parts.entry_count(), 2);
+    }
+    /// Answers no request before it may.
+    #[derive(Debug)]
+    struct Gate {
+        inner: Arc<dyn ObjectStore>,
+        open: tokio::sync::Semaphore,
+        requests: AtomicU64,
+    }
+
+    impl fmt::Display for Gate {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            self.inner.fmt(f)
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStore for Gate {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            data: PutPayload,
+            options: PutOptions,
+        ) -> Result<PutResult> {
+            self.inner.put_opts(location, data, options).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            options: PutMultipartOptions,
+        ) -> Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, options).await
+        }
+
+        async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
+            self.requests.fetch_add(1, Ordering::Relaxed);
+            self.open.acquire().await.unwrap().forget();
+            self.inner.get_opts(location, options).await
+        }
+
+        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, Result<Path>>,
+        ) -> BoxStream<'static, Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    #[tokio::test]
+    async fn simultaneous_reads_share_one_request() {
+        let gate = Arc::new(Gate {
+            inner: Arc::new(InMemory::new()),
+            open: tokio::sync::Semaphore::new(0),
+            requests: AtomicU64::new(0),
+        });
+        let cache = Arc::new(FileCache::new(Path::from("db"), 4));
+        let store = Wrapper(cache.clone()).wrap("", gate.clone());
+        let path = Path::from("db/textq_a.lance/data/x.lance");
+        let data = PutPayload::from_static(b"0123456789");
+        gate.inner.put(&path, data).await.unwrap();
+        let read = |path: &Path| {
+            let (store, path) = (store.clone(), path.clone());
+            Box::pin(async move { store.get_range(&path, 2..5).await })
+        };
+
+        // The first reader stops halfway without giving up, and another one leaves.
+        let mut first = read(&path);
+        assert!(futures::poll!(&mut first).is_pending());
+        let mut second = read(&path);
+        assert!(futures::poll!(&mut second).is_pending());
+        let mut left = read(&path);
+        assert!(futures::poll!(&mut left).is_pending());
+        drop(left);
+        gate.open.add_permits(1);
+        assert_eq!(second.await.unwrap(), "234");
+        assert_eq!(first.await.unwrap(), "234");
+        assert_eq!(read(&path).await.unwrap(), "234");
+        assert_eq!(gate.requests.load(Ordering::Relaxed), 1);
+        assert_eq!(cache.reads(), [("memory", 3), ("storage", 1)]);
+
+        // Nothing remains of a read that everyone has left.
+        let other = Path::from("db/textq_a.lance/data/missing.lance");
+        let mut left = read(&other);
+        assert!(futures::poll!(&mut left).is_pending());
+        assert_eq!(cache.reading().len(), 1);
+        drop(left);
+        assert_eq!(cache.reading().len(), 0);
+
+        // Everyone gets the actual error.
+        gate.open.add_permits(10);
+        let (one, two) = tokio::join!(read(&other), read(&other));
+        for error in [one.unwrap_err(), two.unwrap_err()] {
+            assert!(matches!(error, object_store::Error::NotFound { .. }));
+        }
+        assert_eq!(cache.reading().len(), 0);
     }
 }

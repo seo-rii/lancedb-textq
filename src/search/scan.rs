@@ -1,20 +1,20 @@
 //! Run one query over the pinned revision and hand every match to its collector.
 use std::collections::HashMap;
 
-use arrow_array::{Float32Array, RecordBatch, StringArray, UInt64Array};
-use futures::{TryStreamExt, future::try_join_all};
+use arrow_array::{Float32Array, StringArray, UInt64Array};
+use futures::{StreamExt, TryStreamExt, stream};
 use lance_index::scalar::{
     FullTextSearchQuery,
     inverted::query::{MatchQuery, Operator},
 };
 use lancedb::{
-    arrow::SendableRecordBatchStream,
     expr::{DfExpr, col, contains, expr_to_sql_string, lit},
     query::{ExecutableQuery, HasQuery, Query, QueryBase, QueryExecutionOptions, Select},
 };
 
 use super::{
     column,
+    parallel::{Parallel, Start},
     plan::{Plan, join},
     spelling::word_matches,
     window::{Evidence, Last, Rank, Window, check_candidate_limit},
@@ -60,12 +60,6 @@ impl<'a> Source<'a> {
     fn numbered(self) -> bool {
         matches!(self, Self::Substring(plan) if plan.number)
     }
-}
-
-struct Started<'a> {
-    source: Source<'a>,
-    first: Option<RecordBatch>,
-    rest: SendableRecordBatchStream,
 }
 
 // One field per query. If a query names several, Lance scores rows that are not indexed
@@ -160,58 +154,26 @@ impl Collector<'_> {
         self.scan_all(vec![(query, source)]).await
     }
 
-    /// Start all scans at the same time, but collect their matches in this order.
+    /// Run all scans at the same time, but collect their matches in this order.
     async fn scan_all(&mut self, scans: Vec<(Query, Source<'_>)>) -> Result<()> {
-        let started = scans
-            .into_iter()
-            .map(|(query, source)| self.start(query, source));
-        for scan in try_join_all(started).await? {
-            self.finish(scan).await?;
+        let (names, options) = match self {
+            Self::Page(w) => (w.columns(), w.options()),
+            Self::Leaf { .. } | Self::Concept(_) => Default::default(),
+        };
+        let start = |(query, source)| (source, start(query, source, &names, &options));
+        let mut scans = Parallel::new(scans.into_iter().map(start).collect());
+        while let Some(source) = scans.next() {
+            self.collect_all(source, &mut scans).await?;
         }
         Ok(())
     }
 
-    /// Run a scan up to its first batch. Later batches wait until someone asks for them.
-    fn start<'a>(
-        &self,
-        mut query: Query,
-        source: Source<'a>,
-    ) -> impl Future<Output = Result<Started<'a>>> + use<'a> {
-        let (mut names, options) = match self {
-            Self::Page(w) => (w.columns(), w.options()),
-            Self::Leaf { .. } | Self::Concept(_) => (Vec::new(), QueryExecutionOptions::default()),
-        };
-        names.extend(source.columns().iter().map(String::as_str));
-        if source.numbered() {
-            names.push(columns::NUMBER);
-        }
-        if matches!(
-            source,
-            Source::Fulltext | Source::FulltextAgain | Source::ScopedSpelling(..)
-        ) {
-            names.push(columns::SCORE);
-            // The SDK sets a top-10 default for FTS. We need every eligible
-            // score to compute exact totals, custom sorts and stable tie breaks.
-            query.mut_query().limit = None;
-        }
-        let query = query.select(Select::columns(&names)).with_row_id();
-        async move {
-            let mut rest = query.execute_with_options(options).await?;
-            let first = rest.try_next().await?;
-            Ok(Started {
-                source,
-                first,
-                rest,
-            })
-        }
-    }
-
-    async fn finish(&mut self, scan: Started<'_>) -> Result<()> {
-        let Started {
-            source,
-            first: mut next,
-            rest: mut batches,
-        } = scan;
+    /// Collect the matches of the current scan.
+    pub async fn collect_all<T>(
+        &mut self,
+        source: Source<'_>,
+        scans: &mut Parallel<T>,
+    ) -> Result<()> {
         let (sorted, counting) = match self {
             Self::Page(w) => (w.sorted, w.facets.columns().len() != 0),
             Self::Leaf { .. } | Self::Concept(_) => (false, false),
@@ -222,7 +184,7 @@ impl Collector<'_> {
         let columns = source.columns();
         let numbered = source.numbered();
         let mut accepted = Vec::new();
-        while let Some(batch) = next {
+        while let Some(batch) = scans.batch().await? {
             accepted.clear();
             // Intermediate scans need only row IDs. Resolve keys just once
             // for the authorized union before pagination.
@@ -283,90 +245,17 @@ impl Collector<'_> {
             if let Self::Page(window) = self {
                 window.facets.count(&batch, &accepted)?;
             }
-            next = batches.try_next().await?;
         }
         Ok(())
     }
 
     pub async fn term(&mut self, base: &Query, plan: &Plan<'_>) -> Result<()> {
-        let mut scans = Vec::new();
-        if let Some(substring_match) = &plan.substring_match {
-            let substrings = base.clone().only_if(expr_to_sql_string(substring_match)?);
-            scans.push((substrings, Source::Substring(plan)));
-        }
-        scans.extend(Self::bodies(base, plan)?);
-        self.scan_all(scans).await
-    }
-
-    // Every term must occur in the same full-text field.
-    fn bodies<'a>(base: &Query, plan: &Plan<'_>) -> Result<Vec<(Query, Source<'a>)>> {
-        let mut scans = Vec::new();
-        if plan.bodies.is_empty() {
-            return Ok(scans);
-        }
-        let words = plan.words.join(" ");
-        let mut literal = Vec::new();
-        for body in &plan.bodies {
-            let symbols = plan
-                .symbols
-                .iter()
-                .map(|symbol| contains(col(&body.column), lit((*symbol).to_owned())))
-                .collect();
-            let symbols = join(symbols, DfExpr::and);
-            let mut query = base.clone();
-            if let Some(symbols) = symbols {
-                // The tokenizer drops a particle on its own. Requiring it would discard
-                // every row that contains the symbols.
-                let tokens = |word: &&str| text::has_tokens(body.tokenizer, word);
-                if !plan.words.iter().any(tokens) {
-                    literal.push(symbols);
-                    continue;
-                }
-                query = query.only_if(expr_to_sql_string(&symbols)?);
-            }
-            let query = query.full_text_search(fulltext(&words, &body.column, 0)?);
-            scans.push((query, Source::fulltext(scans.is_empty())));
-        }
-        if let Some(condition) = join(literal, DfExpr::or) {
-            scans.push((
-                base.clone().only_if(expr_to_sql_string(&condition)?),
-                Source::Unscored(Rank::Fulltext),
-            ));
-        }
-        Ok(scans)
+        self.scan_all(term(base, plan)?).await
     }
 
     /// Compare whole field values instead of words.
     pub async fn literal(&mut self, base: &Query, plan: &Plan<'_>, mode: TextMode) -> Result<()> {
-        let mut conditions = Vec::new();
-        let value = lit(plan.q.to_owned());
-        if plan.number {
-            conditions.push(expr_to_sql_string(&col(columns::NUMBER).eq(value.clone()))?);
-        }
-        let bodies = plan.bodies.iter().map(|b| &b.column);
-        for name in plan.substrings.iter().chain(bodies) {
-            let sql = match mode {
-                TextMode::Phrase => expr_to_sql_string(&contains(col(name), value.clone()))?,
-                TextMode::Exact => expr_to_sql_string(&col(name).eq(value.clone()))?,
-                TextMode::Prefix => format!("starts_with({name}, {})", expr_to_sql_string(&value)?),
-                _ => unreachable!("non-literal query mode"),
-            };
-            conditions.push(sql);
-        }
-        if conditions.is_empty() {
-            return Ok(());
-        }
-        let rank = if matches!(mode, TextMode::Exact) {
-            Rank::Exact
-        } else {
-            Rank::Substring
-        };
-        self.scan(
-            base.clone()
-                .only_if(format!("({})", conditions.join(" OR "))),
-            Source::Unscored(rank),
-        )
-        .await
+        self.scan_all(literal(base, plan, mode)?).await
     }
 
     pub async fn fuzzy(&mut self, base: Query, plan: &Plan<'_>) -> Result<()> {
@@ -391,4 +280,129 @@ impl Collector<'_> {
         }
         self.scan_all(scans).await
     }
+}
+
+fn start(
+    mut query: Query,
+    source: Source<'_>,
+    names: &[&str],
+    options: &QueryExecutionOptions,
+) -> Start {
+    let compared = source.columns().iter().map(String::as_str);
+    let mut names: Vec<_> = names.iter().copied().chain(compared).collect();
+    if source.numbered() {
+        names.push(columns::NUMBER);
+    }
+    if matches!(
+        source,
+        Source::Fulltext | Source::FulltextAgain | Source::ScopedSpelling(..)
+    ) {
+        names.push(columns::SCORE);
+        // The SDK sets a top-10 default for FTS. We need every eligible
+        // score to compute exact totals, custom sorts and stable tie breaks.
+        query.mut_query().limit = None;
+    }
+    let query = query.select(Select::columns(&names)).with_row_id();
+    let options = options.clone();
+    Box::new(move || {
+        let (query, options) = (query.clone(), options.clone());
+        stream::once(async move { query.execute_with_options(options).await })
+            .try_flatten()
+            .map_err(Error::from)
+            .boxed()
+    })
+}
+
+/// Scans of several terms for a `Leaf` or `Concept`, each with the term it belongs to.
+pub(super) fn terms<'a, T>(
+    scans: impl IntoIterator<Item = (T, (Query, Source<'a>))>,
+) -> Parallel<(T, Source<'a>)> {
+    let options = QueryExecutionOptions::default();
+    let start = |(term, (query, source))| ((term, source), start(query, source, &[], &options));
+    Parallel::new(scans.into_iter().map(start).collect())
+}
+
+/// The scans that find a term in the searched fields.
+pub(super) fn term<'a>(base: &Query, plan: &'a Plan<'a>) -> Result<Vec<(Query, Source<'a>)>> {
+    let mut scans = Vec::new();
+    if let Some(substring_match) = &plan.substring_match {
+        let substrings = base.clone().only_if(expr_to_sql_string(substring_match)?);
+        scans.push((substrings, Source::Substring(plan)));
+    }
+    scans.extend(bodies(base, plan)?);
+    Ok(scans)
+}
+
+// Every term must occur in the same full-text field.
+fn bodies<'a>(base: &Query, plan: &Plan<'_>) -> Result<Vec<(Query, Source<'a>)>> {
+    let mut scans = Vec::new();
+    if plan.bodies.is_empty() {
+        return Ok(scans);
+    }
+    let words = plan.words.join(" ");
+    let mut literal = Vec::new();
+    for body in &plan.bodies {
+        let symbols = plan
+            .symbols
+            .iter()
+            .map(|symbol| contains(col(&body.column), lit((*symbol).to_owned())))
+            .collect();
+        let symbols = join(symbols, DfExpr::and);
+        let mut query = base.clone();
+        if let Some(symbols) = symbols {
+            // The tokenizer drops a particle on its own. Requiring it would discard
+            // every row that contains the symbols.
+            let tokens = |word: &&str| text::has_tokens(body.tokenizer, word);
+            if !plan.words.iter().any(tokens) {
+                literal.push(symbols);
+                continue;
+            }
+            query = query.only_if(expr_to_sql_string(&symbols)?);
+        }
+        let query = query.full_text_search(fulltext(&words, &body.column, 0)?);
+        scans.push((query, Source::fulltext(scans.is_empty())));
+    }
+    if let Some(condition) = join(literal, DfExpr::or) {
+        scans.push((
+            base.clone().only_if(expr_to_sql_string(&condition)?),
+            Source::Unscored(Rank::Fulltext),
+        ));
+    }
+    Ok(scans)
+}
+
+/// At most one scan. No condition is left if the fields hold no such text.
+pub(super) fn literal<'a>(
+    base: &Query,
+    plan: &Plan<'_>,
+    mode: TextMode,
+) -> Result<Vec<(Query, Source<'a>)>> {
+    let mut conditions = Vec::new();
+    let value = lit(plan.q.to_owned());
+    if plan.number {
+        conditions.push(expr_to_sql_string(&col(columns::NUMBER).eq(value.clone()))?);
+    }
+    let bodies = plan.bodies.iter().map(|b| &b.column);
+    for name in plan.substrings.iter().chain(bodies) {
+        let sql = match mode {
+            TextMode::Phrase => expr_to_sql_string(&contains(col(name), value.clone()))?,
+            TextMode::Exact => expr_to_sql_string(&col(name).eq(value.clone()))?,
+            TextMode::Prefix => format!("starts_with({name}, {})", expr_to_sql_string(&value)?),
+            _ => unreachable!("non-literal query mode"),
+        };
+        conditions.push(sql);
+    }
+    if conditions.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rank = if matches!(mode, TextMode::Exact) {
+        Rank::Exact
+    } else {
+        Rank::Substring
+    };
+    let condition = format!("({})", conditions.join(" OR "));
+    Ok(vec![(
+        base.clone().only_if(condition),
+        Source::Unscored(rank),
+    )])
 }

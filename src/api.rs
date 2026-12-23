@@ -10,6 +10,7 @@ use axum::{
     http::{StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
 };
+use futures::{StreamExt, TryStreamExt, stream};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json, value::RawValue};
 use tokio::sync::Mutex;
@@ -18,15 +19,22 @@ use crate::{
     auth::{Keys, Principal},
     cache::SearchCache,
     error::{Error, Result},
-    maintenance::Maintenance,
+    maintenance::{Maintenance, Work},
     metrics::Metrics,
-    model::{Config, Deletion, Documents, MultiSearch, Search, Tombstone, WriteStats},
+    model::{
+        Config, Deletion, Documents, IndexedSearch, MultiSearch, Search, Tombstone, WriteStats,
+    },
     request::Lanes,
     store::{Optimized, Pruned, Stats, Store},
 };
 
 const READY_TTL: Duration = Duration::from_secs(5);
 const READY_TIMEOUT: Duration = Duration::from_secs(3);
+/// Open this many indexes at a time, and start without the rest after this time.
+const PRELOADS: usize = 4;
+const PRELOAD_TIMEOUT: Duration = Duration::from_secs(30);
+/// Searches of one request that run at the same time if enough slots are free.
+const MAX_PARALLEL_QUERIES: usize = 4;
 
 pub(crate) struct Service {
     pub store: Store,
@@ -52,6 +60,30 @@ impl Service {
             maintenance,
             writer_id: uuid::Uuid::new_v4().to_string(),
             ready: Mutex::new(None),
+        }
+    }
+
+    /// Open these indexes and load what every search needs. The server starts even if that
+    /// fails or takes too long, and then the first searches do the rest.
+    pub async fn preload(&self, indexes: &[String]) {
+        let started = Instant::now();
+        let load = async |name: &String| {
+            let loaded = async {
+                let index = self.store.get(name).await?;
+                index.warm(&self.cache).await
+            };
+            match loaded.await {
+                Ok(()) => tracing::info!(index = %name, "index is open"),
+                Err(e) => {
+                    tracing::warn!(index = %name, reason = e.detail(), "cannot open index yet");
+                }
+            }
+        };
+        let all = stream::iter(indexes).map(load).buffer_unordered(PRELOADS);
+        let all = all.for_each(|()| async {});
+        if tokio::time::timeout(PRELOAD_TIMEOUT, all).await.is_err() {
+            let seconds = started.elapsed().as_secs();
+            tracing::warn!(seconds, "starting before every index is open");
         }
     }
 }
@@ -293,11 +325,15 @@ pub(crate) async fn optimize(
     let collection = app.store.writable(&index).await?;
     let outcome = match options.min_unindexed_rows {
         Some(rows) => app.check(&collection, rows).await?,
-        None => app.store.optimize(&collection, None).await?,
+        None => {
+            let stop = app.maintenance.stopped(Work::Requested);
+            app.store.optimize(&collection, None, stop).await?
+        }
     };
     let status = match outcome {
         Optimized::Done => "ok",
         Optimized::NotNeeded | Optimized::Busy => "skipped",
+        Optimized::Stopped => return Err(Error::stopping()),
     };
     Ok(Json(json!({"status": status})))
 }
@@ -361,15 +397,28 @@ pub(crate) async fn multi_search(
     for query in &batch.queries {
         who.read(&query.index)?;
     }
-    let mut results = Vec::with_capacity(batch.queries.len());
-    for (i, query) in batch.queries.into_iter().enumerate() {
+    let share = app.lanes.of(&who).share();
+    // One request takes only one of the few places at the embedding endpoint.
+    let embedding = tokio::sync::Mutex::new(());
+    let search = async |(i, query): (usize, IndexedSearch)| {
+        let natural = query.request.natural.as_ref();
+        let _embedding = match natural.is_some_and(|natural| natural.may_embed()) {
+            true => Some(embedding.lock().await),
+            false => None,
+        };
+        let _slot = share.slot().await?;
         let within = |e: Error| e.within(format_args!("queries[{i}]"));
         let collection = app.store.get(&query.index).await.map_err(within)?;
         let page = collection.search(&who, query.request, &app.cache).await;
         let page = collection.confirm(page).await.map_err(within)?;
         app.metrics.page(page.status);
-        results.push(page);
-    }
+        Ok::<_, Error>(page)
+    };
+    let queries = batch.queries.into_iter().enumerate();
+    let results: Vec<_> = stream::iter(queries.map(search))
+        .buffered(MAX_PARALLEL_QUERIES)
+        .try_collect()
+        .await?;
     #[derive(Serialize)]
     struct Batch<'a> {
         results: Vec<&'a RawValue>,

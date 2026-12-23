@@ -20,6 +20,11 @@ use tracing_subscriber::EnvFilter;
 
 use self::listener::Impatient;
 
+/// Searches allocate from many threads at once, which slows down the allocator of glibc.
+#[cfg(all(feature = "jemalloc", target_os = "linux", target_env = "gnu"))]
+#[global_allocator]
+static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 /// How long a client may accept no data of its response. Shorter than the default grace
 /// period, so that such a client does not delay a shutdown until its end.
 const STALL_LIMIT: Duration = Duration::from_secs(20);
@@ -91,7 +96,16 @@ async fn serve() -> anyhow::Result<()> {
         "TEXTQ_SHUTDOWN_TIMEOUT_SECONDS must be at most {MAX_GRACE}"
     );
     let grace = Duration::from_secs(grace);
-    let app = AppBuilder::from_env()?.build().await?;
+    // Opening indexes can take a while. As the first process of a container, the server would
+    // miss a signal that arrives before it listens for one.
+    let mut shutdown = std::pin::pin!(shutdown()?);
+    let app = tokio::select! {
+        app = AppBuilder::from_env()?.build() => app?,
+        () = &mut shutdown => {
+            tracing::info!("stopping before the start");
+            return Ok(());
+        }
+    };
     let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).await?;
     tracing::info!(address = %listener.local_addr()?, "TextQ listening");
     let listener = Impatient {
@@ -99,23 +113,23 @@ async fn serve() -> anyhow::Result<()> {
         limit: STALL_LIMIT,
     };
 
+    // The server ends by itself as soon as it may and has no connections. Let it do so only
+    // after the signal has arrived here, because more has to happen before the exit.
     let stopping = Arc::new(Notify::new());
     let stop = {
         let stopping = stopping.clone();
-        async move {
-            shutdown().await;
-            stopping.notify_one();
-        }
+        async move { stopping.notified().await }
     };
     let server = axum::serve(listener, app.router()).with_graceful_shutdown(stop);
     let mut server = std::pin::pin!(server.into_future());
     tokio::select! {
         result = &mut server => return Ok(result?),
-        () = stopping.notified() => (),
+        () = shutdown => stopping.notify_one(),
     }
     // One stalled client must not hold the process until the platform kills it.
     tracing::info!("shutting down");
     let deadline = Instant::now() + grace;
+    app.begin_shutdown(grace);
     match timeout_at(deadline, server).await {
         Ok(result) => result?,
         Err(_) => tracing::warn!("closing connections that did not finish in time"),
@@ -127,18 +141,25 @@ async fn serve() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn shutdown() {
+/// Listen for the signals that stop the server from now on, and wait for the first one.
+fn shutdown() -> std::io::Result<impl Future<Output = ()>> {
     #[cfg(unix)]
     {
-        let mut terminate = signal::unix::signal(signal::unix::SignalKind::terminate())
-            .expect("register SIGTERM handler");
-        tokio::select! {
-            _ = signal::ctrl_c() => (),
-            _ = terminate.recv() => (),
-        }
+        use signal::unix::{SignalKind, signal};
+
+        let mut terminate = signal(SignalKind::terminate())?;
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        Ok(async move {
+            tokio::select! {
+                _ = terminate.recv() => (),
+                _ = interrupt.recv() => (),
+            }
+        })
     }
     #[cfg(not(unix))]
-    let _ = signal::ctrl_c().await;
+    Ok(async {
+        let _ = signal::ctrl_c().await;
+    })
 }
 
 #[cfg(test)]

@@ -2,10 +2,11 @@
 //! the same gated query and end in the ordinary projection / facet window.
 use std::{cmp::Ordering, collections::HashMap};
 
+use futures::try_join;
 use lancedb::{Table, query::Query};
 use serde::{Deserialize, Serialize};
 
-use super::{Collector, Evidence, Plan, Rank, Source, Window, window::check_candidate_limit};
+use super::{Collector, Evidence, Plan, Rank, Source, Window, scan, window::check_candidate_limit};
 use crate::{
     cache::SearchCache,
     error::{Error, Result},
@@ -44,7 +45,24 @@ fn default_min_score() -> f32 {
     0.5
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+impl Natural {
+    /// Whether the search can need the embedding endpoint.
+    pub fn may_embed(&self) -> bool {
+        self.hybrid.as_ref().is_some_and(|h| h.vector.is_none())
+    }
+}
+
+impl Hybrid {
+    fn when(&self) -> When {
+        self.when.unwrap_or(if self.vector.is_some() {
+            When::Always
+        } else {
+            When::Auto
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 enum When {
     Auto,
@@ -238,6 +256,7 @@ impl Analyzed<'_> {
         base: &Query,
     ) -> Result<HashMap<u64, Lexical>> {
         let mut rows = HashMap::<u64, Lexical>::new();
+        let mut plans = Vec::new();
         for (concept, group) in self.groups.iter().enumerate() {
             let variants = group
                 .originals
@@ -247,24 +266,32 @@ impl Analyzed<'_> {
                 .chain(group.related.iter().map(|s| (Kind::Related, s)));
             for (kind, term) in variants {
                 let plan = Plan::new(term, &collection.config, self.fields);
-                let whole = term == self.q;
-                Collector::Concept(&mut |row, rank, score| {
-                    check_candidate_limit(&rows, row)?;
-                    let result = rows.entry(row).or_default();
-                    if whole && matches!(rank, Rank::Number | Rank::Exact) {
-                        result.pin = Some(rank);
-                    }
-                    result.record(Match {
-                        concept: concept as u8,
-                        kind,
-                        rank,
-                        score,
-                    });
-                    Ok(())
-                })
-                .term(base, &plan)
-                .await?;
+                plans.push(((concept as u8, kind, term == self.q), plan));
             }
+        }
+        let mut scans = Vec::new();
+        for (term, plan) in &plans {
+            let found = scan::term(base, plan)?;
+            scans.extend(found.into_iter().map(|found| (*term, found)));
+        }
+        let mut scans = scan::terms(scans);
+        while let Some(((concept, kind, whole), source)) = scans.next() {
+            Collector::Concept(&mut |row, rank, score| {
+                check_candidate_limit(&rows, row)?;
+                let result = rows.entry(row).or_default();
+                if whole && matches!(rank, Rank::Number | Rank::Exact) {
+                    result.pin = Some(rank);
+                }
+                result.record(Match {
+                    concept,
+                    kind,
+                    rank,
+                    score,
+                });
+                Ok(())
+            })
+            .collect_all(source, &mut scans)
+            .await?;
         }
         rows.values_mut().for_each(Lexical::finish_concept);
         if let Some(text) = &self.together {
@@ -301,12 +328,7 @@ impl Analyzed<'_> {
     }
 
     fn should_embed(&self, hybrid: &Hybrid, rows: &HashMap<u64, Lexical>) -> bool {
-        let default = if hybrid.vector.is_some() {
-            When::Always
-        } else {
-            When::Auto
-        };
-        match hybrid.when.unwrap_or(default) {
+        match hybrid.when() {
             When::Always => true,
             When::NoHits => rows.is_empty(),
             When::Auto => {
@@ -337,34 +359,58 @@ impl Analyzed<'_> {
                 .await?;
             return Ok(None);
         }
-        let lexical = self.lexical(collection, base).await?;
-        let mut status = None;
-        let mut vectors = Vec::new();
-        if let Some(hybrid) = &self.hybrid {
-            status = Some(Semantic::Skipped);
-            if self.should_embed(hybrid, &lexical) && vector::has_candidates(base).await? {
-                let query = match &hybrid.vector {
-                    Some(input) => Ok(input.clone()),
-                    None => {
-                        let encoder = collection
-                            .profile
-                            .encoder(&collection.config)?
-                            .ok_or_else(|| Error::bad("no embedding provider"))?;
-                        cache.embedding(table, &encoder, self.q).await
-                    }
-                };
-                if let Ok(input) = query {
-                    vectors = vector::nearest(base, &input, hybrid.k, hybrid.min_score).await?;
-                    status = Some(Semantic::Used);
-                } else {
-                    status = Some(Semantic::Unavailable);
-                    tracing::warn!("embedding unavailable, returning lexical matches only");
-                }
+        let hybrid = self.hybrid.as_ref();
+        let vectors = |hybrid| self.vectors(hybrid, collection, table, base, cache);
+        // Only the other cases depend on the lexical matches.
+        let always = async {
+            match hybrid.filter(|hybrid| hybrid.when() == When::Always) {
+                Some(hybrid) => vectors(hybrid).await.map(Some),
+                None => Ok(None),
             }
-        }
+        };
+        let (lexical, semantic) = try_join!(self.lexical(collection, base), always)?;
+        let (status, vectors) = match (hybrid, semantic) {
+            (None, _) => (None, Vec::new()),
+            (_, Some((status, vectors))) => (Some(status), vectors),
+            (Some(hybrid), None) if self.should_embed(hybrid, &lexical) => {
+                let (status, vectors) = vectors(hybrid).await?;
+                (Some(status), vectors)
+            }
+            (Some(_), None) => (Some(Semantic::Skipped), Vec::new()),
+        };
         let evidence = fuse(lexical, vectors)?;
         window.resolve(table, base, None, evidence).await?;
         Ok(status)
+    }
+
+    /// The nearest documents. An unavailable provider only costs the semantic matches.
+    async fn vectors(
+        &self,
+        hybrid: &Hybrid,
+        collection: &Collection,
+        table: &Table,
+        base: &Query,
+        cache: &SearchCache,
+    ) -> Result<(Semantic, Vec<(u64, f32)>)> {
+        if !vector::has_candidates(base).await? {
+            return Ok((Semantic::Skipped, Vec::new()));
+        }
+        let input = match &hybrid.vector {
+            Some(input) => Ok(input.clone()),
+            None => {
+                let encoder = collection
+                    .profile
+                    .encoder(&collection.config)?
+                    .ok_or_else(|| Error::bad("no embedding provider"))?;
+                cache.embedding(table, &encoder, self.q).await
+            }
+        };
+        let Ok(input) = input else {
+            tracing::warn!("embedding unavailable, returning lexical matches only");
+            return Ok((Semantic::Unavailable, Vec::new()));
+        };
+        let found = vector::nearest(base, &input, hybrid.k, hybrid.min_score).await?;
+        Ok((Semantic::Used, found))
     }
 }
 

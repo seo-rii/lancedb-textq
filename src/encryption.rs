@@ -1,7 +1,7 @@
 //! Key loading, authenticated encryption and the database-wide storage mode.
 mod objects;
 
-use std::{env, fs::File, io::Read, sync::Arc};
+use std::{env, fs::File, io::Read, sync::Arc, time::SystemTime};
 
 use anyhow::{Context, ensure};
 use aws_lc_rs::aead::{AES_256_GCM_SIV, Aad, NONCE_LEN, Nonce, RandomizedNonceKey};
@@ -373,6 +373,19 @@ impl Storage {
         Ok(first.transpose().map_err(Error::internal)?.is_some())
     }
 
+    /// Whether a table had a version at that time that was already replaced by then. This
+    /// only lists the versions, unlike everything that Lance can tell about their age.
+    pub async fn replaced_by(&self, table: &str, time: SystemTime) -> Result<bool> {
+        let versions = self.base.clone().join(table).join("_versions");
+        let mut found = self.raw.inner.list(Some(&versions));
+        let mut older = 0;
+        while let Some(version) = found.try_next().await.map_err(Error::internal)? {
+            let manifest = version.location.extension() == Some("manifest");
+            older += usize::from(manifest && SystemTime::from(version.last_modified) <= time);
+        }
+        Ok(older > 1)
+    }
+
     /// Claim the maintenance of an index. The object is not encrypted and holds no data.
     pub async fn lease(&self, index: &str) -> Result<Option<Lease>> {
         let path = self.base.clone().join(format!(".textq-optimize-{index}"));
@@ -389,6 +402,8 @@ impl Storage {
 
 #[cfg(test)]
 mod tests {
+    use std::future::pending;
+
     use super::*;
     use crate::profiles::SearchProfiles;
 
@@ -501,7 +516,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        store.optimize(&index, None).await.unwrap();
+        store.optimize(&index, None, pending()).await.unwrap();
         drop(index);
         drop(store);
         let db = Storage::open(uri, &config).await.unwrap();
