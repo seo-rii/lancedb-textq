@@ -1,12 +1,14 @@
 //! Operator-controlled settings live outside immutable table metadata. A caller
 //! can select a search mode but can never select an endpoint or export fields.
-use std::{collections::HashMap, env, fs::File, io::Read, sync::Arc};
+use std::{collections::HashMap, fs::File, io::Read, sync::Arc, time::Duration};
 
 use anyhow::{Context, ensure};
+use moka::future::Cache;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    embedding::Provider,
+    embedding::{Model, Provider},
+    env,
     error::{Error, Result},
     model::{self, Config},
     natural::Rules,
@@ -15,6 +17,8 @@ use crate::{
 };
 
 const MAX_PROFILE_BYTES: usize = 4 * 1024 * 1024;
+const RECENT_BYTES: u64 = 32 << 20;
+const RECENT_TTL: Duration = Duration::from_secs(600);
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -26,6 +30,8 @@ struct Settings {
     query_prefix: String,
     #[serde(default = "default_input_bytes")]
     max_input_bytes: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    send_dimensions: bool,
 }
 
 fn default_input_bytes() -> usize {
@@ -45,6 +51,23 @@ pub(crate) struct Profile {
     pub revision: [u8; 32],
     #[serde(skip)]
     provider_revision: [u8; 32],
+    #[serde(skip)]
+    recent: Option<Recent>,
+}
+
+/// Document vectors that a batch has paid for but may not have committed. If a
+/// later request or the write fails, a retry does not send the same text again.
+/// Each index has its own store, so a writer cannot probe another index.
+pub(crate) type Recent = Cache<String, Arc<[f32]>>;
+
+fn recent() -> Recent {
+    Cache::builder()
+        .max_capacity(RECENT_BYTES)
+        .weigher(|source: &String, vector: &Arc<[f32]>| {
+            (source.len() + size_of_val(&vector[..]) + 128) as u32
+        })
+        .time_to_live(RECENT_TTL)
+        .build()
 }
 
 /// Per-index query rules and, if explicitly configured, an HTTP embedding service.
@@ -109,10 +132,15 @@ impl SearchProfiles {
                     "invalid embedding input limit or prefix length in {index}"
                 );
                 profile.provider = provider.clone();
+                profile.recent = Some(recent());
                 // Each input already includes its own prefix and truncation.
                 // A query-only change must not invalidate stored document vectors.
-                profile.provider_revision =
-                    *blake3::hash(&serde_json::to_vec(&(url, &settings.model))?).as_bytes();
+                let identity = if settings.send_dimensions {
+                    serde_json::to_vec(&(url, &settings.model, "dimensions"))?
+                } else {
+                    serde_json::to_vec(&(url, &settings.model))?
+                };
+                profile.provider_revision = *blake3::hash(&identity).as_bytes();
             }
             profile.revision = *blake3::hash(&serde_json::to_vec(&(
                 &profile.rules,
@@ -127,14 +155,7 @@ impl SearchProfiles {
 
     /// Read the optional TEXTQ_SEARCH_PROFILES file and embedding environment settings.
     pub fn from_env() -> anyhow::Result<Self> {
-        fn optional(name: &str) -> anyhow::Result<Option<String>> {
-            match env::var(name) {
-                Ok(value) if !value.is_empty() => Ok(Some(value)),
-                Ok(_) | Err(env::VarError::NotPresent) => Ok(None),
-                Err(_) => anyhow::bail!("invalid {name}"),
-            }
-        }
-        let json = if let Some(path) = optional("TEXTQ_SEARCH_PROFILES")? {
+        let json = if let Some(path) = env::optional("TEXTQ_SEARCH_PROFILES")? {
             let mut json = String::new();
             File::open(path)
                 .context("cannot open TEXTQ_SEARCH_PROFILES")?
@@ -145,15 +166,11 @@ impl SearchProfiles {
         } else {
             "{}".to_owned()
         };
-        let timeout = optional("TEXTQ_EMBEDDING_TIMEOUT_MS")?
-            .map(|n| n.parse())
-            .transpose()
-            .context("invalid TEXTQ_EMBEDDING_TIMEOUT_MS")?
-            .unwrap_or(2000);
+        let timeout = env::parsed("TEXTQ_EMBEDDING_TIMEOUT_MS")?.unwrap_or(2000);
         Self::from_json(
             &json,
-            optional("TEXTQ_EMBEDDING_URL")?.as_deref(),
-            optional("TEXTQ_EMBEDDING_KEY")?.as_deref(),
+            env::optional("TEXTQ_EMBEDDING_URL")?.as_deref(),
+            env::optional("TEXTQ_EMBEDDING_KEY")?.as_deref(),
             timeout,
         )
     }
@@ -167,32 +184,61 @@ pub(crate) struct Encoder<'a> {
     pub provider: &'a Provider,
     pub vector: &'a VectorConfig,
     pub revision: &'a [u8; 32],
+    pub recent: &'a Recent,
     settings: &'a Settings,
 }
 
 impl Profile {
+    /// Whether the profile fits this index. The caller creating an index can fix a
+    /// mismatch. For an existing index only the operator can, see [`Self::encoder`].
+    pub fn check(&self, config: &Config) -> Result<()> {
+        let Some(settings) = &self.embedding else {
+            return Ok(());
+        };
+        match &config.vector {
+            Some(vector) if vector.model == settings.model => Ok(()),
+            Some(_) => Err(Error::bad(
+                "index vector model must match its embedding profile",
+            )),
+            None => Err(Error::bad(
+                "an index with an embedding profile needs a vector configuration",
+            )),
+        }
+    }
+
     pub fn encoder<'a>(&'a self, config: &'a Config) -> Result<Option<Encoder<'a>>> {
         let Some(settings) = &self.embedding else {
             return Ok(None);
         };
-        let vector = config
-            .vector
-            .as_ref()
-            .filter(|v| v.model == settings.model)
-            .ok_or_else(|| Error::bad("index vector model must match its embedding profile"))?;
+        let unusable = |reason: &str| {
+            tracing::error!(index = %config.name, reason, "embedding profile unusable");
+            Error::misconfigured("the server's embedding profile does not match this index")
+        };
+        self.check(config).map_err(|e| unusable(e.message()))?;
+        let (Some(vector), Some(provider), Some(recent)) =
+            (&config.vector, self.provider.as_deref(), &self.recent)
+        else {
+            return Err(unusable("missing embedding provider"));
+        };
         Ok(Some(Encoder {
-            provider: self
-                .provider
-                .as_deref()
-                .ok_or_else(|| Error::unavailable("missing embedding provider"))?,
+            provider,
             vector,
             settings,
+            recent,
             revision: &self.provider_revision,
         }))
     }
 }
 
 impl Encoder<'_> {
+    pub fn model(&self) -> Model<'_> {
+        Model {
+            name: &self.vector.model,
+            dimensions: self.vector.dimensions,
+            send_dimensions: self.settings.send_dimensions,
+        }
+    }
+
     pub fn document(&self, fields: impl Iterator<Item = impl AsRef<str>>) -> Option<String> {
         let mut input = self.settings.document_prefix.clone();
         let limit = input.len() + self.settings.max_input_bytes;
@@ -236,6 +282,7 @@ mod tests {
         }))
         .unwrap();
         let profile = profiles.get("articles");
+        assert!(profile.check(&config).is_err());
         assert!(profile.encoder(&config).is_err());
         config.vector.as_mut().unwrap().model = "v1".into();
         assert!(profiles.get("other").encoder(&config).unwrap().is_none());
@@ -246,5 +293,25 @@ mod tests {
         );
         assert_eq!(encoder.document(["", ""].into_iter()), None);
         assert_eq!(encoder.query("hello"), "query: hello");
+    }
+
+    #[test]
+    fn requesting_dimensions_changes_the_identity_of_stored_vectors() {
+        let revision = |settings: serde_json::Value| {
+            let json = json!({"articles":{"embedding":settings}}).to_string();
+            SearchProfiles::from_json(&json, Some("http://localhost:8181/embed"), None, 1000)
+                .unwrap()
+                .get("articles")
+                .provider_revision
+        };
+        let plain = revision(json!({"model":"v1"}));
+        // Vectors stored before this option existed must remain reusable.
+        let expected = serde_json::to_vec(&(Some("http://localhost:8181/embed"), "v1")).unwrap();
+        assert_eq!(plain, *blake3::hash(&expected).as_bytes());
+        assert_eq!(
+            plain,
+            revision(json!({"model":"v1","sendDimensions":false}))
+        );
+        assert_ne!(plain, revision(json!({"model":"v1","sendDimensions":true})));
     }
 }

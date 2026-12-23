@@ -1,27 +1,36 @@
 //! A self-hosted HTTP search service with versioned documents and scoped readers and writers.
 
 mod api;
+mod auth;
 mod cache;
+mod columns;
 mod create;
+mod document;
 mod embedding;
 mod encryption;
+mod env;
 mod error;
 mod facets;
 mod filter;
 mod ingest;
+mod metrics;
 mod model;
 mod natural;
 mod profiles;
 mod query;
+mod request;
+mod schema;
 mod search;
+mod server;
 mod store;
 mod text;
 mod vector;
 
-pub use api::{
-    SearchKey, WriteKey, app, app_with_cache, app_with_encryption, app_with_profiles,
-    app_with_write_keys,
-};
+pub use auth::{SearchKey, WriteKey};
 pub use cache::CacheConfig;
 pub use encryption::EncryptionConfig;
 pub use profiles::SearchProfiles;
+pub use server::{
+    App, AppBuilder, app, app_with_cache, app_with_encryption, app_with_profiles,
+    app_with_write_keys,
+};

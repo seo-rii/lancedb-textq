@@ -15,7 +15,8 @@ If you cannot reach the maintainer privately, open a [contact request](https://g
 - Restrict access to the service and its backing storage. Direct access to plaintext data or to both encrypted data and its storage key bypasses HTTP permissions.
 - Keep administrator and subject-specific reader keys in trusted services. A reader key grants the same access to every holder. Replace exposed keys on every replica.
 - Use HTTPS for remote traffic and terminate TLS at a trusted reverse proxy. Configure request limits and redact credentials and payloads in proxy and application logs.
-- Index only fields you are willing to return together. Deletions hide documents from search. Historical table versions and backups can retain the contents.
+- `/health` and `/ready` need no key and reveal only whether the process and its storage respond. `/metrics` needs the administrator key. Metrics and access logs contain route templates instead of index names, queries or IDs. Error logs can include details from the storage engine, so restrict access to them.
+- Index only fields you are willing to return together. Deletions hide documents from search. Historical table versions and backups can retain the contents. [Remove old versions](docs/operations.md#removing-old-versions) when the contents must go, and check object versioning, soft deletion and backups separately.
 - Restrict Redis network access and use `rediss://` where available. TextQ encrypts shared result pages, but plaintext connections can expose Redis credentials. Grant access only to the required key prefix (`textq:v1:*`) and commands (`GETRANGE` and `SET`, plus connection setup). Old results can remain in the caches until expiration.
 
 ## Encryption boundaries

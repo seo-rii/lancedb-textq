@@ -17,6 +17,7 @@ For example, a reader can find **그래프 탐색** (graph traversal) by typing 
 | Replay a change stream | Each document has a monotonically increasing version. Retries and out-of-order events cannot undo newer updates or deletions. |
 | Run multiple replicas | Multiple processes can share a filesystem or write directly to compatible GCS or S3 storage with atomic conditional creation. |
 | Speed up repeated searches | Each process caches results in memory by default. Set [`TEXTQ_REDIS_URL`](docs/operations.md#search-result-cache) to share results across replicas through Redis or Valkey. Each search checks the current table version and reader permissions first. |
+| Operate and monitor | [List, inspect and drop indexes](docs/api.md#list-inspect-and-drop-indexes), check readiness, collect [Prometheus metrics](docs/operations.md#metrics-and-logs) and [remove old versions](docs/operations.md#removing-old-versions) to free storage. |
 | Encrypt stored data | Redis results are always encrypted. For documents, search indexes and other LanceDB object contents, [enable storage encryption](docs/operations.md#encryption-at-rest) on a new, empty storage location before loading data. |
 
 ## Quickstart
@@ -152,14 +153,14 @@ Keep your application database as the source of truth. Send complete documents w
 - **Data model.** Each index is a Lance table containing its definition, original documents and search data. A definition is fixed at creation. To change it, create another index, reload the data and switch clients.
 - **Access.** TextQ returns whole documents by default. Use [`attributesToRetrieve`](docs/api.md#search) to reduce response size. Anyone authorized to read a document can request all its fields. Remove sensitive fields before ingestion. Use a trusted backend for user-specific keys and TLS for remote access.
 - **Scale.** A search uses one table snapshot. Exact totals require inspecting matching row IDs, so measure broad queries and object storage traffic with representative data. The [benchmark guide](docs/benchmark.md) includes a 32,000-document example and a four-server test.
-- **Upgrades.** Stop older writers before upgrading tables created without document key metadata. Read the [migration procedure](docs/operations.md#upgrading-older-tables) before mixing versions.
+- **Upgrades.** Upgrade every server before creating new indexes, then run `optimize` once on existing ones. Read [the upgrade steps](docs/operations.md#upgrading-from-an-earlier-version). Tables created without document key metadata need the [older migration procedure](docs/operations.md#upgrading-older-tables) first.
 
 ## Documentation
 
 | Guide | What you can do |
 | --- | --- |
-| [HTTP API](docs/api.md) · [OpenAPI 3.1](docs/openapi.yaml) | Create indexes, send versioned writes, filter, sort, paginate, use multi-search and handle errors. |
-| [Operations](docs/operations.md) | Configure keys, run a native binary, choose storage, run multiple instances and recover data. |
+| [HTTP API](docs/api.md) · [OpenAPI 3.1](docs/openapi.yaml) | Create and manage indexes, send versioned writes, filter, sort, paginate, use multi-search and handle errors. |
+| [Operations](docs/operations.md) | Configure keys, run a native binary, choose storage, run multiple instances, monitor servers and recover data. |
 | [Benchmarks](docs/benchmark.md) | Reproduce local timings, test concurrent writes and estimate storage and Cloud Run costs. |
 | [Contributing](CONTRIBUTING.md) | Set up Rust, navigate the source, run tests and propose changes. |
 | [Security](SECURITY.md) | Contact the maintainer privately about a security issue. |

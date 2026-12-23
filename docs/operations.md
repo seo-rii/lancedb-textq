@@ -12,7 +12,7 @@ Each TextQ index is a Lance table containing the index definition, documents, re
 
 ## Configuration
 
-TextQ reads its configuration at startup. Apply changes by restarting the binary or recreating the container with the new environment.
+TextQ reads its configuration at startup. Apply changes by restarting the binary or recreating the container with the new environment. An empty value counts as unset, except for the encryption keys, where it is an error.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
@@ -22,7 +22,7 @@ TextQ reads its configuration at startup. Apply changes by restarting the binary
 | `TEXTQ_SEARCH_PROFILES` | Unset | Path to [per-index natural search rules and embedding settings](natural-search.md), up to 4 MiB of JSON. |
 | `TEXTQ_EMBEDDING_URL` | Unset | Full embeddings endpoint. Required only for profiles with automatic embedding. Use HTTPS or loopback HTTP. |
 | `TEXTQ_EMBEDDING_KEY` | Unset | Optional bearer token supplied only to the configured embedding endpoint. |
-| `TEXTQ_EMBEDDING_TIMEOUT_MS` | `2000` | Timeout per provider request, 1–120000 ms. |
+| `TEXTQ_EMBEDDING_TIMEOUT_MS` | `2000` | Timeout per provider request, 1–120000 ms. Document batches can repeat a failed request twice. |
 | `TEXTQ_URI` | `./data` for the binary, `/data` in the image | Database directory or object store URI. Relative paths use the working directory. |
 | `TEXTQ_ENCRYPTION_KEY` or `TEXTQ_ENCRYPTION_KEY_FILE` | Unset | Enable encryption of LanceDB object contents with a key supplied directly or in a file. |
 | `TEXTQ_REDIS_ENCRYPTION_KEY` or `TEXTQ_REDIS_ENCRYPTION_KEY_FILE` | Unset | Override the key used to derive Redis cache keys. Can be set independently of storage encryption. |
@@ -33,7 +33,8 @@ TextQ reads its configuration at startup. Apply changes by restarting the binary
 | `LANCE_LANGUAGE_MODEL_HOME` | `/opt/textq/models` in the image | Root containing `lindera/ko-dic/config.yml`. Set explicitly for native Korean full-text search. |
 | `PORT` | `8080` | HTTP port on all IPv4 interfaces inside the process's network namespace. |
 | `TEXTQ_PORT` | `8080` | Host port in the supplied Compose file only. |
-| `RUST_LOG` | `lancedb_textq=info` | Rust tracing filter. |
+| `TEXTQ_SHUTDOWN_TIMEOUT_SECONDS` | `25` | Time to finish requests and writes after a termination signal. See [stopping a server](#stopping-a-server). |
+| `RUST_LOG` | `lancedb_textq=info` | Rust tracing filter. See [metrics and logs](#metrics-and-logs). |
 
 ### Keys and document visibility
 
@@ -52,7 +53,7 @@ export TEXTQ_WRITE_KEYS="$(printf '[{"key":"%s","indexes":["problems"]}]' "$WRIT
 
 All keys must be distinct across roles and contain 16–512 visible ASCII characters without spaces. Each reader and writer needs at least one valid index name. With the unmodified [sample documents](../examples/documents.json), a search with an empty query returns two public documents for `READER_KEY`. The `OWNER_KEY` reader has the subject `author` and also sees the private draft, for a total of three.
 
-Give `WRITER_KEY` only to a trusted ingestion service. It can replace and delete any document in `problems`, including private records, and set visibility on new versions. A writer has no search or index management access. Each writer entry accepts only `key` and `indexes`. In Rust, pass a `Vec<WriteKey>` as `writers` to `app_with_write_keys(uri, master_key, readers, writers, cache, encryption)` or `app_with_profiles(uri, master_key, readers, writers, cache, encryption, profiles)`. The other constructors configure zero scoped writers.
+Give `WRITER_KEY` only to a trusted ingestion service. It can replace and delete any document in `problems`, including private records, and set visibility on new versions. A writer has no search or index management access. Each writer entry accepts only `key` and `indexes`. In Rust, pass a `Vec<WriteKey>` to [`AppBuilder::writers`](#embedding-textq-in-a-rust-application).
 
 A key's subject comes from server configuration. Anyone holding that key gets its full access. Keep administrator and user-specific keys in a trusted backend. If you omit `access` from an index definition, every reader authorized for that index can see all live documents. A reader can request the whole document by omitting `attributesToRetrieve`. Omit sensitive fields during ingestion.
 
@@ -95,7 +96,7 @@ Back up the entire directory or prefix, including the marker. For encrypted stor
 
 **Migration and storage key rotation.** TextQ has no automatic migration or in-place key rotation. To change encryption settings, start another TextQ deployment at a new empty URI with the desired key. [Rebuild from the original source](#recovery-and-rebuilding), preserving versions, deletions, access rules and reader scopes. Catch up with writes, compare public and private results, verify deleted records stay hidden and test a restart before switching clients. Existing objects, historical versions and backups retain their original protection.
 
-**Rust applications.** Use `EncryptionConfig::from_env()?` or `EncryptionConfig::new(storage, redis)?` with two `Option<&str>` hex values. Pass the result to `app_with_encryption(uri, master_key, keys, cache, encryption).await?`. The `app` and `app_with_cache` constructors default to plaintext storage.
+**Rust applications.** Use `EncryptionConfig::from_env()?` or `EncryptionConfig::new(storage, redis)?` with two `Option<&str>` hex values. Pass the result to [`AppBuilder::encryption`](#embedding-textq-in-a-rust-application). Storage is plaintext by default.
 
 ### Search result cache
 
@@ -105,7 +106,7 @@ TextQ checks permissions, validates the query and opens the current table snapsh
 
 Each search, including each item in `/multi-search`, checks local memory (L1), then Redis (L2) if configured. A Redis hit fills L1. On a miss or Redis timeout, TextQ searches LanceDB. Successful results up to 256 KiB of JSON are eligible for caching. To disable both caches, set `TEXTQ_CACHE_MEMORY_MIB=0` and leave `TEXTQ_REDIS_URL` unset.
 
-With L1 enabled, simultaneous searches for the same page on one server share a single lookup. The memory budget estimates serialized page sizes plus entry overhead. Allow additional memory for the search engine and in-flight responses. On a Redis error or timeout, TextQ skips Redis for one second before trying again. For `rediss://`, it starts a TLS connection in the background at startup with a two-second deadline. Requests still use `TEXTQ_REDIS_TIMEOUT_MS` while it connects.
+With L1 enabled, simultaneous searches for the same page on one server share a single lookup. The memory budget estimates serialized page sizes plus entry overhead. Allow additional memory for the search engine and in-flight responses. On a Redis error or timeout, TextQ skips Redis for one second before trying again. It connects in the background with a separate five-second limit. A search waits for the connection no longer than `TEXTQ_REDIS_TIMEOUT_MS` and then reads LanceDB, while a slow TLS handshake can still finish for the searches after it. For `rediss://`, the first connection starts together with the server.
 
 Redis values are always encrypted. TextQ derives separate keys for hashing cache identifiers and for authenticated encryption of values. It uses the first configured secret in this order.
 
@@ -161,7 +162,7 @@ On a fresh database, [create the sample index](api.md#create-an-index) and [load
 )
 ```
 
-The supplied configuration publishes HTTP on the host's loopback address and mounts `textq-data` at `/data`. The [image](../Dockerfile) runs as UID and GID `10001`. Grant that identity access if you supply a bind mount. Keep the same Compose project name when restarting. A different project can select a new volume and make existing indexes appear missing.
+The supplied configuration publishes HTTP on the host's loopback address and mounts `textq-data` at `/data`. The [image](../Dockerfile) runs as UID and GID `10001`. Grant that identity access if you supply a bind mount. Its health check runs `lancedb-textq healthcheck`, which requests `/health` inside the container. `docker compose ps` shows the result. Keep the same Compose project name when restarting. A different project can select a new volume and make existing indexes appear missing.
 
 Use `docker compose down` to stop and remove the service while keeping the named volume. **Adding `--volumes` removes the project's data volume.** See [Docker's shutdown options](https://docs.docker.com/reference/cli/docker/compose/down/). Keep `TEXTQ_MASTER_KEY` available when running Compose commands because Compose validates the configuration each time.
 
@@ -178,7 +179,37 @@ cargo run --release --locked
 
 The [installer](../scripts/install-ko-dic.sh) uses Python 3, verifies download checksums and records an absolute dictionary path. Install at the final runtime path. If the installer refuses to overwrite a directory, select a fresh model root and reinstall. Use the same dictionary on each replica. The image already includes it. Substring matching, Hangul initials and `simple` full-text search work without it.
 
-The default build includes GCS and S3 support. For local storage only, use `cargo run --release --locked --no-default-features`. On Unix, Ctrl+C or `SIGTERM` initiates graceful shutdown. Allow time for in-flight requests to finish.
+The default build includes GCS and S3 support. For local storage only, use `cargo run --release --locked --no-default-features`.
+
+### Stopping a server
+
+On Ctrl+C or `SIGTERM`, TextQ stops accepting connections and finishes the requests in progress. It then waits for writes whose clients have already disconnected. After `TEXTQ_SHUTDOWN_TIMEOUT_SECONDS`, 25 by default, it exits even if some work is unfinished and logs a warning.
+
+Give the platform more time than this setting before it kills the process. The Compose file allows 30 seconds, which is also the Kubernetes default. Cloud Run allows only 10 seconds, so set the variable to `8` there. A write that was cut off is safe to repeat with the same versions.
+
+### Embedding TextQ in a Rust application
+
+`AppBuilder` creates the same service as the binary. Every setting except the URI and the administrator key is optional. `AppBuilder::from_env()?` reads the variables above instead.
+
+```rust
+use std::time::Duration;
+use lancedb_textq::{AppBuilder, CacheConfig, EncryptionConfig};
+
+let app = AppBuilder::new("./data", master_key)
+    .readers(readers)
+    .writers(writers)
+    .cache(CacheConfig::default())
+    .encryption(EncryptionConfig::from_env()?)
+    .build()
+    .await?;
+axum::serve(listener, app.router())
+    .with_graceful_shutdown(shutdown)
+    .await?;
+// Writes outlive their connections.
+app.drain(Duration::from_secs(25)).await;
+```
+
+The functions `app`, `app_with_cache`, `app_with_encryption`, `app_with_write_keys` and `app_with_profiles` remain available and return only the router.
 
 ## Object storage and serverless deployments
 
@@ -213,7 +244,7 @@ Validate the merged configuration with `docker compose -f compose.yaml -f compos
 
 The backend must provide consistent reads and listings and atomic creation of an object only if absent. Before a process first writes to GCS or S3, it creates `.textq-write-check-<UUID>` under the configured prefix, checks that a second conditional creation fails and deletes the probe. Reads skip this check. A backend that silently overwrites the probe receives no table writes from that request. This check alone cannot establish correct behavior under concurrency.
 
-For Cloud Run, use the direct `gs://` URI. Files in the container's writable filesystem disappear when the instance stops, as described in the [runtime contract](https://docs.cloud.google.com/run/docs/container-contract). Allow Cloud Run to set `PORT`. For a private service, send the [Cloud Run ID token](https://docs.cloud.google.com/run/docs/authenticating/service-to-service) in `X-Serverless-Authorization` and the TextQ key in `Authorization`, each with the `Bearer ` prefix.
+For Cloud Run, use the direct `gs://` URI. Files in the container's writable filesystem disappear when the instance stops, as described in the [runtime contract](https://docs.cloud.google.com/run/docs/container-contract). Allow Cloud Run to set `PORT`, and set [`TEXTQ_SHUTDOWN_TIMEOUT_SECONDS=8`](#stopping-a-server). For a private service, send the [Cloud Run ID token](https://docs.cloud.google.com/run/docs/authenticating/service-to-service) in `X-Serverless-Authorization` and the TextQ key in `Authorization`, each with the `Bearer ` prefix.
 
 Local validation covered a filesystem, a GCS XML API emulator and S3-compatible RustFS. Test representative data and concurrent writes with your actual provider before switching traffic. The [benchmark guide](benchmark.md) separates local results from Cloud Run and GCS measurement procedures.
 
@@ -221,7 +252,7 @@ Local validation covered a filesystem, a GCS XML API emulator and S3-compatible 
 
 - **Concurrent writers** share an index through Lance commits. A process serializes writes per index. Across processes, TextQ uses the declared document key to detect conflicting merges and retries eligible conflicts. Use the TextQ API for every write. The Lance key declaration alone does not enforce uniqueness.
 - **Retries** must preserve the original document IDs, payloads and `_version` values. Use an increasing positive integer per ID from the source, including for deletions. An equal or older version is ignored. A newer update can restore a deleted document.
-- **Initial indexing** happens after the first data commit. A peer can return HTTP 503 during this interval. If a writer stops after committing, retry the original batch or run `optimize` to finish indexing. A successful replay can report every document as `ignored`.
+- **Initial indexing** happens after the first data commit. A peer can return HTTP 503 during this interval. If a writer stops after committing, retry the original batch or run `optimize` to finish indexing. A successful replay can report every document as `ignored`. A client that disconnects does not interrupt a write.
 - **Maintenance** is explicit. Later writes are searchable before optimization. After a bulk load or when frequent changes slow queries, compact files and update indexes. The request waits for completion. Allow enough time in the client and any proxy.
 
 For the existing `problems` index, the [API](api.md) returns `{"status":"ok"}` on successful optimization.
@@ -231,7 +262,36 @@ printf 'Authorization: Bearer %s\n' "$TEXTQ_MASTER_KEY" |
   curl -fsS -X POST -H @- "$URL/indexes/problems/optimize"
 ```
 
-Deletion records a versioned tombstone. Previous table versions can still contain the document. Optimization does not purge old versions. Include historical data and backups in your retention plan. Deleting individual Lance files by age can break active tables.
+### Removing old versions
+
+Every committed change adds a table version. Older versions keep replaced and deleted documents, and the files they use are never freed on their own. Remove them on a schedule of your own, separately from optimization.
+
+```sh
+printf 'Authorization: Bearer %s\n' "$TEXTQ_MASTER_KEY" |
+  curl -fsS -X POST -H @- "$URL/indexes/problems/prune?olderThanHours=168"
+```
+
+This removes every version that had already been replaced seven days ago and reports the number of versions and bytes. A version that was current at any time since then stays, so a search that started before the last write can finish. Choose an age longer than your slowest search and longer than the time you may want to go back, because a removed version cannot be restored. Removal reads the metadata of every version, so the first run on an index with thousands of them can take a while. It does not hold up writes. Files that belong to no version stay for at least seven days, since another server could still be committing them.
+
+Deletion records a versioned tombstone, which optimization keeps. A deleted document no longer appears in any result, but **its content can remain in storage even after optimization and the removal of old versions**. Lance only marks the row as deleted and rewrites a large data file once a tenth of its rows are gone. To be certain that the content is gone, [rebuild the index](#recovery-and-rebuilding) from the source and drop the old one. Include backups in your retention plan. Deleting individual Lance files yourself can break active tables.
+
+### Index formats
+
+An index keeps the format in which it was created. [`GET /indexes/{index}/stats`](api.md#list-inspect-and-drop-indexes) reports it as `format`.
+
+| Format | Filters and sorting | Full-width letters and digits |
+| --- | --- | --- |
+| 1, all indexes from earlier versions | Integers only | Match only full-width queries |
+| 2, all new indexes | Integers and decimals | Match their usual form, such as `ＡＰＩ` and `API` |
+
+Format 1 indexes remain fully readable and writable, also by servers of the previous version. To move one to format 2, [rebuild it](#recovery-and-rebuilding). **Upgrade every server before you create an index.** Earlier versions do not know format 2 and must not use such an index.
+
+### Upgrading from an earlier version
+
+1. Replace all servers. Old and new servers can share existing indexes during the rollout. They keep separate result caches.
+2. Run `optimize` once on each existing index that has a full-text field. Earlier versions left out words of 40 bytes or more, about 14 Hangul syllables, and this rebuilds those search indexes. Until then `stats` reports them as `outdated`.
+3. Check clients that parse error text. Every error now has a `code`, an oversized body returns HTTP 413 instead of 400, and search bodies are limited to 1 MiB.
+4. Check multi-search requests. Unknown options, which earlier versions ignored, are now rejected.
 
 ### Upgrading older tables
 
@@ -252,7 +312,19 @@ For a storage-level backup, pause all writers and maintenance, then snapshot the
 
 ## Health and troubleshooting
 
-`GET /health` returns `{"status":"ok"}` when the process responds. Check a known document with a scoped search to verify the storage path, index and permissions. Record response status, latency and retry counts in the caller or proxy.
+`GET /health` returns `{"status":"ok"}` when the process responds. Use it for liveness checks. `GET /ready` returns HTTP 503 while storage does not answer. Use it to decide whether an instance should receive traffic, but do not restart servers because of it. Neither needs a key. To verify an index and its permissions, search for a known document with a scoped key.
+
+### Metrics and logs
+
+`GET /metrics` returns the counters of one process in the Prometheus text format. It requires the administrator key. Collect it from every instance.
+
+| Metric | Meaning |
+| --- | --- |
+| `textq_request_duration_seconds` | Histogram by `method`, `route` and `status`. Its `_count` series gives the number of requests. |
+| `textq_result_pages_total` | Result pages by `cache` outcome, `memory`, `redis`, `miss` or `bypass`. |
+| `textq_active_requests` | Requests in progress by `lane`, `reader` or `trusted`. Each lane has [16 slots](api.md#concurrency-and-timeouts). |
+
+Metrics and access logs contain route templates such as `/indexes/{index}/search`. They never contain index names, document IDs, queries or keys. TextQ logs requests that end with a status of 500 or higher as warnings. To log every request, set `RUST_LOG=lancedb_textq=debug`.
 
 | Symptom | Action |
 | --- | --- |
@@ -261,8 +333,10 @@ For a storage-level backup, pause all writers and maintenance, then snapshot the
 | HTTP 404 after restart | Check the URI, working directory and Compose project name before creating anything. |
 | HTTP 409 on creation | Another request may have succeeded. Read the definition and verify it matches the intended schema. |
 | HTTP 501 on writes | Use a backend that honors conditional creation. Check the provider's behavior with concurrent clients. |
-| HTTP 503 | Inspect the message. Restore missing `ko-dic` files, complete initial indexing or reduce concurrency. Honor `Retry-After` and use bounded backoff for transient errors. |
+| HTTP 503 | Inspect the [`code`](api.md#errors-and-retries). For `server_misconfigured`, check the server log for missing `ko-dic` files or a search profile that does not match its index. For other codes, complete initial indexing or reduce concurrency. Honor `Retry-After` and use bounded backoff for transient errors. |
 | HTTP 500 | Inspect server logs, storage permissions and available space. Determine whether data was committed before retrying with the same versions. |
+| Storage keeps growing | Every change keeps the previous version. [Remove old versions](#removing-old-versions). |
+| A decimal is rejected | The index uses [format 1](#index-formats). |
 | Slow queries | Measure broad queries, large offsets and storage round trips. Exact totals require processing matching row IDs even for short pages. |
 
-Each process admits 16 authenticated requests at once. Additional requests receive HTTP 503. A search uses one table snapshot, while later page requests can observe new commits.
+Each process works on 16 reader requests and 16 writer or administrator requests at once. Additional requests receive HTTP 503. A search uses one table snapshot, while later page requests can observe new commits.

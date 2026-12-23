@@ -7,17 +7,20 @@ use std::{
 use anyhow::{anyhow, ensure};
 use reqwest::{
     Client, Url,
-    header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue},
+    header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, RETRY_AFTER},
     redirect::Policy,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::{
     error::{Error, Result},
+    store::jitter,
     vector::normalize,
 };
 
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(250), Duration::from_secs(1)];
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(5);
 
 pub(crate) struct Provider {
     client: Client,
@@ -28,6 +31,51 @@ pub(crate) struct Provider {
 struct Request<'a> {
     model: &'a str,
     input: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dimensions: Option<usize>,
+}
+
+/// The model settings of one index.
+#[derive(Clone, Copy)]
+pub(crate) struct Model<'a> {
+    pub name: &'a str,
+    pub dimensions: usize,
+    /// Ask the provider for this many dimensions. Many reject the parameter.
+    pub send_dimensions: bool,
+}
+
+/// A cause that is safe to log. HTTP and decoding errors can contain provider
+/// URLs, credentials or input text, so those never leave this module.
+#[derive(Debug)]
+struct Failure {
+    reason: String,
+    retry: Option<Duration>,
+}
+
+impl Failure {
+    fn permanent(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            retry: None,
+        }
+    }
+
+    fn transient(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            retry: Some(Duration::ZERO),
+        }
+    }
+
+    fn transport(error: &reqwest::Error) -> Self {
+        Self::transient(if error.is_timeout() {
+            "timeout"
+        } else if error.is_connect() {
+            "connection failed"
+        } else {
+            "transfer failed"
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -95,53 +143,106 @@ impl Provider {
         Ok(Self { client, url })
     }
 
-    pub async fn embed(
-        &self,
-        model: &str,
-        inputs: &[String],
-        dimensions: usize,
-    ) -> Result<Vec<Vec<f32>>> {
-        let body = serde_json::to_vec(&Request {
-            model,
-            input: inputs,
+    /// Send one request. Searches use this and fall back to text matches.
+    pub async fn embed(&self, model: Model<'_>, inputs: &[String]) -> Result<Vec<Vec<f32>>> {
+        self.request(model, inputs).await.map_err(|failure| {
+            tracing::warn!(reason = failure.reason, "embedding request failed");
+            Error::embedding_unavailable()
         })
-        .map_err(|_| unavailable())?;
+    }
+
+    /// Repeat a request after a temporary failure. Writes use this, because one
+    /// failed request rejects the entire batch.
+    pub async fn embed_with_retries(
+        &self,
+        model: Model<'_>,
+        inputs: &[String],
+    ) -> Result<Vec<Vec<f32>>> {
+        let mut delays = RETRY_DELAYS.into_iter();
+        loop {
+            let failure = match self.request(model, inputs).await {
+                Ok(vectors) => return Ok(vectors),
+                Err(failure) => failure,
+            };
+            let next = failure.retry.zip(delays.next());
+            tracing::warn!(
+                reason = failure.reason,
+                retrying = next.is_some(),
+                "embedding request failed"
+            );
+            let Some((requested, delay)) = next else {
+                return Err(Error::embedding_unavailable());
+            };
+            tokio::time::sleep(requested.max(jitter(delay))).await;
+        }
+    }
+
+    async fn request(
+        &self,
+        model: Model<'_>,
+        inputs: &[String],
+    ) -> std::result::Result<Vec<Vec<f32>>, Failure> {
+        let body = serde_json::to_vec(&Request {
+            model: model.name,
+            input: inputs,
+            dimensions: model.send_dimensions.then_some(model.dimensions),
+        })
+        .map_err(|_| Failure::permanent("could not encode the request"))?;
         let mut response = self
             .client
             .post(self.url.clone())
             .body(body)
             .send()
             .await
-            .map_err(|_| unavailable())?;
-        if !response.status().is_success()
-            || response
-                .content_length()
-                .is_some_and(|n| n > MAX_RESPONSE_BYTES as u64)
+            .map_err(|e| Failure::transport(&e))?;
+        let status = response.status();
+        if !status.is_success() {
+            let reason = format!("HTTP {}", status.as_u16());
+            if !matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504) {
+                return Err(Failure::permanent(reason));
+            }
+            let requested = response
+                .headers()
+                .get(RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()?.parse().ok())
+                .map_or(Duration::ZERO, Duration::from_secs);
+            return Err(Failure {
+                reason,
+                retry: Some(requested.min(MAX_RETRY_AFTER)),
+            });
+        }
+        let too_large = || Failure::permanent("response exceeds 4 MiB");
+        if response
+            .content_length()
+            .is_some_and(|n| n > MAX_RESPONSE_BYTES as u64)
         {
-            return Err(unavailable());
+            return Err(too_large());
         }
 
         // A provider can omit Content-Length or stream a chunked response.
         let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| unavailable())? {
+        while let Some(chunk) = response.chunk().await.map_err(|e| Failure::transport(&e))? {
             if chunk.len() > MAX_RESPONSE_BYTES - bytes.len() {
-                return Err(unavailable());
+                return Err(too_large());
             }
             bytes.extend_from_slice(&chunk);
         }
-        decode(&bytes, inputs.len(), dimensions)
+        decode(&bytes, inputs.len(), model.dimensions)
     }
 }
 
-// HTTP and decoding errors can contain provider URLs, credentials or input text.
-fn unavailable() -> Error {
-    Error::unavailable("embedding provider unavailable")
-}
-
-fn decode(body: &[u8], count: usize, dimensions: usize) -> Result<Vec<Vec<f32>>> {
-    let Response { mut data } = serde_json::from_slice(body).map_err(|_| unavailable())?;
+fn decode(
+    body: &[u8],
+    count: usize,
+    dimensions: usize,
+) -> std::result::Result<Vec<Vec<f32>>, Failure> {
+    let Response { mut data } = serde_json::from_slice(body)
+        .map_err(|_| Failure::permanent("response is not a list of embeddings"))?;
     if data.len() != count {
-        return Err(unavailable());
+        return Err(Failure::permanent(format!(
+            "expected {count} embeddings, received {}",
+            data.len()
+        )));
     }
     // Require a permutation of the input positions before associating vectors
     // with documents. Never trust response order or accept duplicate indices.
@@ -150,17 +251,22 @@ fn decode(body: &[u8], count: usize, dimensions: usize) -> Result<Vec<Vec<f32>>>
         .enumerate()
         .map(|(index, item)| {
             if index != item.index {
-                return Err(unavailable());
+                return Err(Failure::permanent("response indices do not match inputs"));
             }
-            normalize(item.embedding, dimensions).map_err(|_| unavailable())
+            if item.embedding.len() != dimensions {
+                return Err(Failure::permanent(format!(
+                    "index expects {dimensions} dimensions, model returned {}",
+                    item.embedding.len()
+                )));
+            }
+            normalize(item.embedding, dimensions)
+                .map_err(|_| Failure::permanent("embedding is zero or not finite"))
         })
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use axum::{http::StatusCode, response::IntoResponse};
-
     use super::*;
 
     #[test]
@@ -229,10 +335,9 @@ mod tests {
         ] {
             let error = decode(body.as_bytes(), count, 2).unwrap_err();
             assert!(!format!("{error:?}").contains("SECRET"));
-            assert_eq!(
-                error.into_response().status(),
-                StatusCode::SERVICE_UNAVAILABLE
-            );
+            assert!(error.retry.is_none());
         }
+        let error = decode(br#"{"data":[{"index":0,"embedding":[1,0,0]}]}"#, 1, 2).unwrap_err();
+        assert_eq!(error.reason, "index expects 2 dimensions, model returned 3");
     }
 }

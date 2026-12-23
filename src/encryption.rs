@@ -295,6 +295,10 @@ impl Storage {
         Ok(())
     }
 
+    pub async fn ping(&self) -> anyhow::Result<()> {
+        self.marker().await.map(|_| ())
+    }
+
     pub async fn writable(&self) -> Result<()> {
         self.checked
             .get_or_try_init(|| async {
@@ -327,6 +331,7 @@ impl Storage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::profiles::SearchProfiles;
 
     #[test]
     fn validate_keys_and_apply_cache_precedence_without_logging_secrets() {
@@ -413,7 +418,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().to_str().unwrap();
         let config = EncryptionConfig::new(Some(&"c0".repeat(32)), None).unwrap();
-        let store = Store::connect(uri, &config).await.unwrap();
+        let store = Store::connect(uri, &config, SearchProfiles::default())
+            .await
+            .unwrap();
         store
             .create(
                 serde_json::from_value(json!({

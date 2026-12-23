@@ -5,7 +5,7 @@ use std::{cmp::Ordering, collections::HashMap};
 use lancedb::{Table, query::Query};
 use serde::{Deserialize, Serialize};
 
-use super::{Collector, Evidence, Plan, Rank, Source, Window};
+use super::{Collector, Evidence, Plan, Rank, Source, Window, window::check_candidate_limit};
 use crate::{
     cache::SearchCache,
     error::{Error, Result},
@@ -81,7 +81,10 @@ impl Natural {
         gate: &mut String,
     ) -> Result<Analyzed<'a>> {
         let config = &collection.config;
-        let Analysis { groups, filters } = collection.profile.rules.analyze(q, config)?;
+        let Analysis {
+            mut groups,
+            filters,
+        } = collection.profile.rules.analyze(q, config)?;
         for condition in filters {
             *gate = format!("({gate}) AND ({condition})");
         }
@@ -91,6 +94,19 @@ impl Natural {
                 "minimumMatch must be 1 to the number of search concepts",
             ));
         }
+        // ko-dic drops particles such as 에서. No document could match that concept.
+        let ignorable = |group: &Group| {
+            group.synonyms.is_empty()
+                && group.related.is_empty()
+                && group
+                    .originals
+                    .iter()
+                    .all(|word| fields.ignore(config, word))
+        };
+        if !groups.iter().all(ignorable) {
+            groups.retain(|group| !ignorable(group));
+        }
+        let minimum = minimum.min(groups.len());
 
         if let Some(hybrid) = &mut self.hybrid {
             if groups.is_empty() {
@@ -225,7 +241,7 @@ impl Analyzed<'_> {
                 let plan = Plan::new(term, &collection.config, self.fields);
                 let whole = term == self.q;
                 Collector::Concept(&mut |row, rank, score| {
-                    super::check_candidate_limit(&rows, row)?;
+                    check_candidate_limit(&rows, row)?;
                     let result = rows.entry(row).or_default();
                     if whole && matches!(rank, Rank::Number | Rank::Exact) {
                         result.pin = Some(rank);
@@ -249,8 +265,7 @@ impl Analyzed<'_> {
         if !rows.is_empty() && (self.groups.len() != 1 || self.groups[0].originals[0] != self.q) {
             // A title can match the original request exactly even after a
             // stop phrase, a filter or a particle left only one concept.
-            let mut plan = Plan::new(self.q, &collection.config, self.fields);
-            plan.fulltext_fields.clear();
+            let plan = Plan::new(self.q, &collection.config, self.fields).substrings_only();
             Collector::Concept(&mut |row, _, _| {
                 if let Some(item) = rows.get_mut(&row) {
                     item.pin = Some(Rank::Exact);
@@ -361,7 +376,7 @@ fn fuse(
         );
     }
     for (id, rank) in ranks {
-        super::check_candidate_limit(&rows, id)?;
+        check_candidate_limit(&rows, id)?;
         rows.insert(
             id,
             Evidence {

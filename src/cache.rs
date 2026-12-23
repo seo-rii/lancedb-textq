@@ -1,21 +1,22 @@
 //! Cache final search pages. Authorization and snapshot selection precede every lookup.
 use std::{
-    env,
     sync::Arc,
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, ensure};
+use anyhow::ensure;
 use blake3::Hash;
 use lancedb::Table;
 use moka::future::Cache;
-use redis::{Client, Cmd, FromRedisValue, aio::MultiplexedConnection};
+use redis::{AsyncConnectionConfig, Client, Cmd, FromRedisValue, aio::MultiplexedConnection};
 use serde_json::value::{RawValue, to_raw_value};
-use tokio::{sync::Mutex, time::timeout};
+use tokio::{sync::watch, time::timeout};
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::{
     encryption::{Cipher, OVERHEAD},
+    env,
     error::{Error, Result},
     model::{Config, Results, Search},
     profiles::Encoder,
@@ -24,7 +25,7 @@ use crate::{
 
 const MAX_PAGE: usize = 256 * 1024;
 const RETRY_AFTER: Duration = Duration::from_secs(1);
-const TLS_WARMUP: Duration = Duration::from_secs(2);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// L1 uses a per-process weight budget. Set memory_mib to zero to disable it.
 /// Redis is optional and the URL may contain credentials. Never log this struct.
@@ -48,24 +49,14 @@ impl Default for CacheConfig {
 
 impl CacheConfig {
     pub fn from_env() -> anyhow::Result<Self> {
-        fn read(name: &str) -> anyhow::Result<Option<String>> {
-            match env::var(name) {
-                Ok(s) if !s.is_empty() => Ok(Some(s)),
-                Ok(_) | Err(env::VarError::NotPresent) => Ok(None),
-                Err(_) => anyhow::bail!("invalid {name}"),
-            }
-        }
-        let mut config = Self::default();
-        if let Some(s) = read("TEXTQ_CACHE_MEMORY_MIB")? {
-            config.memory_mib = s.parse().context("invalid TEXTQ_CACHE_MEMORY_MIB")?;
-        }
-        if let Some(s) = read("TEXTQ_CACHE_TTL_SECONDS")? {
-            config.ttl_seconds = s.parse().context("invalid TEXTQ_CACHE_TTL_SECONDS")?;
-        }
-        if let Some(s) = read("TEXTQ_REDIS_TIMEOUT_MS")? {
-            config.redis_timeout_ms = s.parse().context("invalid TEXTQ_REDIS_TIMEOUT_MS")?;
-        }
-        config.redis_url = read("TEXTQ_REDIS_URL")?;
+        let default = Self::default();
+        let config = Self {
+            memory_mib: env::parsed("TEXTQ_CACHE_MEMORY_MIB")?.unwrap_or(default.memory_mib),
+            ttl_seconds: env::parsed("TEXTQ_CACHE_TTL_SECONDS")?.unwrap_or(default.ttl_seconds),
+            redis_timeout_ms: env::parsed("TEXTQ_REDIS_TIMEOUT_MS")?
+                .unwrap_or(default.redis_timeout_ms),
+            redis_url: env::optional("TEXTQ_REDIS_URL")?,
+        };
         Ok(config)
     }
 }
@@ -118,7 +109,7 @@ impl SearchCache {
             memory,
             redis,
             hash_key: Zeroizing::new(blake3::derive_key(
-                "lancedb-textq result cache keys v2",
+                "lancedb-textq result cache keys v3",
                 secret,
             )),
         })
@@ -150,7 +141,7 @@ impl SearchCache {
                 manifest.version,
                 manifest.timestamp_nanos,
                 &manifest.transaction_file,
-                index,
+                (index, index.format.number()),
                 (q, &request.query, &request.restrict_searchable_attributes),
                 request.natural.as_ref().map(|n| (n, profile_revision)),
                 gate,
@@ -213,10 +204,7 @@ impl SearchCache {
         .await;
         let page = self
             .cached(key, async {
-                let values = encoder
-                    .provider
-                    .embed(&encoder.vector.model, &[input], encoder.vector.dimensions)
-                    .await?;
+                let values = encoder.provider.embed(encoder.model(), &[input]).await?;
                 let body = to_raw_value(&values[0]).map_err(Error::internal)?;
                 Ok((Arc::from(body), true))
             })
@@ -278,15 +266,26 @@ impl SearchCache {
 
 struct SharedCache {
     client: Client,
-    connection: Arc<Mutex<Connection>>,
+    link: Arc<watch::Sender<Link>>,
     cipher: Cipher,
     timeout: Duration,
     ttl: u64,
 }
 
-enum Connection {
+#[derive(Clone)]
+enum Link {
     Idle,
-    Ready(MultiplexedConnection),
+    /// Connecting never counts against a search. A TLS handshake to a distant
+    /// server can take longer than the whole request budget.
+    Connecting {
+        /// The first searches wait within their budget. During an outage, later
+        /// ones skip Redis at once.
+        wait: bool,
+    },
+    Ready {
+        connection: MultiplexedConnection,
+        id: u64,
+    },
     Backoff(Instant),
 }
 
@@ -297,65 +296,96 @@ impl SharedCache {
             "invalid TEXTQ_REDIS_URL, expected redis:// or rediss:// without a fragment"
         );
         let client = Client::open(url).map_err(|_| anyhow::anyhow!("invalid TEXTQ_REDIS_URL"))?;
-        let connection = Arc::new(Mutex::new(Connection::Idle));
+        let cache = Self {
+            client,
+            link: Arc::new(watch::Sender::new(Link::Idle)),
+            cipher: Cipher::derive("lancedb-textq result cache values v1", secret)?,
+            timeout: Duration::from_millis(config.redis_timeout_ms),
+            ttl: config.ttl_seconds,
+        };
         if url.starts_with("rediss://") {
             // Both ring and AWS-LC are present via LanceDB. Respect an embedding
             // application's provider if it already selected one.
             let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-            // Loading the system trust store and the first handshake can exceed
-            // the request budget. Warm one connection without delaying startup.
-            let state = connection.clone();
-            let client = client.clone();
-            tokio::spawn(async move {
-                let mut slot = state.lock().await;
-                if matches!(*slot, Connection::Idle)
-                    && let Ok(Ok(conn)) =
-                        timeout(TLS_WARMUP, client.get_multiplexed_async_connection()).await
-                {
-                    *slot = Connection::Ready(conn);
-                }
-            });
+            // Load the system trust store and connect before the first search.
+            cache.connect();
         }
-        let cipher = Cipher::derive("lancedb-textq result cache values v1", secret)?;
-        Ok(Self {
-            client,
-            connection,
-            cipher,
-            timeout: Duration::from_millis(config.redis_timeout_ms),
-            ttl: config.ttl_seconds,
-        })
+        Ok(cache)
     }
 
-    // The lock protects connection establishment only. Clone the multiplexed
-    // connection before issuing a command so unrelated queries can overlap.
-    async fn query<T: FromRedisValue>(&self, command: &mut Cmd) -> Option<T> {
-        let operation = async {
-            let mut state = self.connection.lock().await;
-            if matches!(*state, Connection::Backoff(until) if until > Instant::now()) {
-                return Ok(None);
-            }
-            let mut conn = match &*state {
-                Connection::Ready(conn) => conn.clone(),
-                _ => {
-                    let conn = self.client.get_multiplexed_async_connection().await?;
-                    *state = Connection::Ready(conn.clone());
-                    conn
-                }
+    /// Start one background connection if there is none and no recent failure.
+    fn connect(&self) {
+        let started = self.link.send_if_modified(|link| {
+            let wait = match link {
+                Link::Idle => true,
+                Link::Backoff(until) if *until <= Instant::now() => false,
+                _ => return false,
             };
-            drop(state);
-            command.query_async::<T>(&mut conn).await.map(Some)
-        };
-        let reason = match timeout(self.timeout, operation).await {
-            Ok(Ok(value)) => return value,
+            *link = Link::Connecting { wait };
+            true
+        });
+        if !started {
+            return;
+        }
+        let client = self.client.clone();
+        let link = self.link.clone();
+        tokio::spawn(async move {
+            // The client's own limits, 1 s to connect and 500 ms to respond, would
+            // override a longer TEXTQ_REDIS_TIMEOUT_MS.
+            let config = AsyncConnectionConfig::new()
+                .set_connection_timeout(None)
+                .set_response_timeout(None);
+            let connecting = client.get_multiplexed_async_connection_with_config(&config);
+            let attempt = timeout(CONNECT_TIMEOUT, connecting).await;
+            let reason = match attempt {
+                Ok(Ok(connection)) => {
+                    let id = Uuid::new_v4().as_u64_pair().0;
+                    link.send_replace(Link::Ready { connection, id });
+                    return;
+                }
+                Ok(Err(error)) => format!("{:?}", error.kind()),
+                Err(_) => "connection timeout".to_owned(),
+            };
+            link.send_replace(Link::Backoff(Instant::now() + RETRY_AFTER));
+            warn_unavailable(&reason);
+        });
+    }
+
+    async fn connection(&self) -> Option<(MultiplexedConnection, u64)> {
+        self.connect();
+        let mut link = self.link.subscribe();
+        loop {
+            match &*link.borrow_and_update() {
+                Link::Ready { connection, id } => return Some((connection.clone(), *id)),
+                Link::Connecting { wait: true } => (),
+                _ => return None,
+            }
+            link.changed().await.ok()?;
+        }
+    }
+
+    async fn query<T: FromRedisValue>(&self, command: &mut Cmd) -> Option<T> {
+        let deadline = tokio::time::Instant::now() + self.timeout;
+        let (mut connection, id) = tokio::time::timeout_at(deadline, self.connection())
+            .await
+            .ok()??;
+        let operation = command.query_async::<T>(&mut connection);
+        let reason = match tokio::time::timeout_at(deadline, operation).await {
+            Ok(Ok(value)) => return Some(value),
             Ok(Err(error)) => format!("{:?}", error.kind()),
-            Err(_) => "timeout".to_string(),
+            Err(_) => "timeout".to_owned(),
         };
-        if let Ok(mut state) = self.connection.try_lock()
-            && !matches!(*state, Connection::Backoff(until) if until > Instant::now())
-        {
-            *state = Connection::Backoff(Instant::now() + RETRY_AFTER);
-            // Redis errors and URLs may contain credentials or data.
-            tracing::warn!(reason, "Redis cache unavailable, falling back to LanceDB");
+        // Overlapping commands can fail together. Only the first one closes the
+        // connection, and none of them can close its replacement.
+        let closed = self.link.send_if_modified(|link| {
+            let current = matches!(link, Link::Ready { id: ready, .. } if *ready == id);
+            if current {
+                *link = Link::Backoff(Instant::now() + RETRY_AFTER);
+            }
+            current
+        });
+        if closed {
+            warn_unavailable(&reason);
         }
         None
     }
@@ -407,6 +437,11 @@ impl SharedCache {
     }
 }
 
+// Redis errors and URLs may contain credentials or data. Log only the kind.
+fn warn_unavailable(reason: &str) {
+    tracing::warn!(reason, "Redis cache unavailable, falling back to LanceDB");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -414,7 +449,7 @@ mod tests {
 
     fn sample() -> Results {
         Results {
-            hits: vec![serde_json::json!({"id":"secret-한글"})],
+            hits: vec![to_raw_value(&serde_json::json!({"id":"secret-한글"})).unwrap()],
             facets: None,
             total: 1,
             offset: 0,
@@ -551,7 +586,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires TEXTQ_TEST_REDIS_URL for an explicitly selected writable Redis or Valkey"]
     async fn redis_entries_expire_without_a_flush() {
-        let url = env::var("TEXTQ_TEST_REDIS_URL").expect("set TEXTQ_TEST_REDIS_URL");
+        let url = std::env::var("TEXTQ_TEST_REDIS_URL").expect("set TEXTQ_TEST_REDIS_URL");
         let config = CacheConfig {
             ttl_seconds: 3,
             redis_timeout_ms: 2000,

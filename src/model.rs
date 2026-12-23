@@ -1,19 +1,21 @@
 use std::collections::HashSet;
 
-use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
+use serde_json::{Map, Value, value::RawValue};
 
 use crate::{
+    document::RawDocument,
     error::{Error, Result},
     facets::FacetResults,
     filter::Filter,
     query::{Query, provided},
+    schema::Format,
     search::hybrid::{Natural, Semantic},
     text,
     vector::VectorConfig,
 };
 
-pub type Document = Map<String, Value>;
+const MAX_BATCH: usize = 1000;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -34,6 +36,9 @@ pub struct Config {
         skip_serializing_if = "Option::is_none"
     )]
     pub vector: Option<VectorConfig>,
+    /// Stored beside this configuration. A client can neither set nor see it.
+    #[serde(skip)]
+    pub(crate) format: Format,
 }
 
 fn default_key() -> String {
@@ -127,6 +132,13 @@ pub fn identifier(value: &Value) -> Result<String> {
     Ok(id)
 }
 
+// Accept the same identifiers everywhere: 7 and "7" name one document.
+fn deserialize_id<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<String, D::Error> {
+    identifier(&Value::deserialize(deserializer)?).map_err(|e| D::Error::custom(e.message()))
+}
+
 pub fn check_id(id: &str) -> Result<()> {
     if id.trim().is_empty() || id.len() > 256 || id.chars().any(char::is_control) {
         return Err(Error::bad("invalid identifier (expected 1 to 256 bytes)"));
@@ -188,7 +200,7 @@ impl Config {
         }) {
             text::verify_ko_dic().map_err(|e| {
                 tracing::error!(error = %e, "ko-dic missing or invalid");
-                Error::unavailable(
+                Error::misconfigured(
                     "install ko-dic and set LANCE_LANGUAGE_MODEL_HOME before using this index",
                 )
             })?;
@@ -205,13 +217,23 @@ impl Config {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Documents<T = Document> {
+pub struct Documents<T = RawDocument> {
     pub documents: Vec<T>,
+}
+
+impl<T> Documents<T> {
+    pub fn into_batch(self) -> Result<Vec<T>> {
+        if !(1..=MAX_BATCH).contains(&self.documents.len()) {
+            return Err(Error::bad("expected 1 to 1000 documents"));
+        }
+        Ok(self.documents)
+    }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Tombstone {
+    #[serde(deserialize_with = "deserialize_id")]
     pub id: String,
     pub version: i64,
 }
@@ -260,10 +282,9 @@ pub struct Search {
 
 // An omitted projection returns the original document. An invalid projection must
 // never silently expand to every field, including when sent through multi-search.
-fn result_fields<'de, D: serde::Deserializer<'de>>(
+fn result_fields<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Option<Vec<String>>, D::Error> {
-    use serde::de::Error as _;
     let mut fields = Vec::<String>::deserialize(deserializer)?;
     if !(1..=32).contains(&fields.len()) {
         return Err(D::Error::custom("expected 1 to 32 result fields"));
@@ -288,11 +309,24 @@ fn default_facet_limit() -> usize {
     10
 }
 
-#[derive(Deserialize)]
 pub struct IndexedSearch {
     pub index: String,
-    #[serde(flatten)]
     pub request: Search,
+}
+
+// serde(flatten) silently disables deny_unknown_fields. A misspelled filter would
+// return every document, so separate the index name and parse the rest strictly.
+impl<'de> Deserialize<'de> for IndexedSearch {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let mut request = Map::<String, Value>::deserialize(deserializer)?;
+        let index = match request.remove("index") {
+            Some(Value::String(index)) => index,
+            Some(_) => return Err(D::Error::custom("index must be a string")),
+            None => return Err(D::Error::missing_field("index")),
+        };
+        let request = serde_json::from_value(Value::Object(request)).map_err(D::Error::custom)?;
+        Ok(Self { index, request })
+    }
 }
 
 #[derive(Deserialize)]
@@ -303,7 +337,7 @@ pub struct MultiSearch {
 
 #[derive(Serialize)]
 pub struct Results {
-    pub hits: Vec<Value>,
+    pub hits: Vec<Box<RawValue>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub facets: Option<FacetResults>,
     pub total: usize,
@@ -323,6 +357,20 @@ pub struct WriteStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grouped_searches_reject_unknown_options() {
+        let parse = |text: &str| serde_json::from_str::<IndexedSearch>(text);
+        assert_eq!(parse(r#"{"index":"a","q":"x"}"#).unwrap().index, "a");
+        for bad in [
+            r#"{"index":"a","filterr":{}}"#,
+            r#"{"index":"a","limit":"1"}"#,
+            r#"{"index":1}"#,
+            r#"{"q":"x"}"#,
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn identifiers_and_config_names() {

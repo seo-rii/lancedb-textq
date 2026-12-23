@@ -1,11 +1,18 @@
 //! Fill only missing vectors, after schema and batch validation. The source
 //! digest lets newer versions reuse an embedding even after a process restart.
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    future::ready,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use arrow_array::{
     BooleanArray, FixedSizeListArray, Float32Array, Int64Array, RecordBatch, StringArray,
 };
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt, stream};
 use lancedb::{
     Table,
     expr::{col, is_in, lit},
@@ -13,14 +20,15 @@ use lancedb::{
 };
 
 use crate::{
+    columns::{self, DOC_KEY, EMBEDDING, EMBEDDING_SOURCE, HAS_EMBEDDING, REVISION},
     error::{Error, Result},
     model::{Attribute, Config},
     profiles::Encoder,
     search::column,
-    vector::{EMBEDDING, PRESENT, SOURCE},
 };
 
 const BATCH_SIZE: usize = 16;
+const PARALLEL_REQUESTS: usize = 4;
 
 impl Encoder<'_> {
     pub async fn complete(
@@ -29,9 +37,9 @@ impl Encoder<'_> {
         config: &Config,
         batch: &mut RecordBatch,
     ) -> Result<()> {
-        let present = column::<BooleanArray>(batch, PRESENT)?;
-        let ids = column::<StringArray>(batch, "doc_key")?;
-        let versions = column::<Int64Array>(batch, "revision")?;
+        let present = column::<BooleanArray>(batch, HAS_EMBEDDING)?;
+        let ids = column::<StringArray>(batch, DOC_KEY)?;
+        let versions = column::<Int64Array>(batch, REVISION)?;
         let fields = self
             .vector
             .fields
@@ -43,11 +51,11 @@ impl Encoder<'_> {
                     .enumerate()
                     .find(|(_, a)| a.field() == name)
                     .ok_or_else(|| Error::internal("unknown vector field"))?;
-                let prefix = match attribute {
-                    Attribute::Substring { .. } => "text",
-                    Attribute::Fulltext { .. } => "body",
+                let name = match attribute {
+                    Attribute::Substring { .. } => columns::text(i),
+                    Attribute::Fulltext { .. } => columns::body(i),
                 };
-                column::<StringArray>(batch, &format!("{prefix}{i}"))
+                column::<StringArray>(batch, &name)
             })
             .collect::<Result<Vec<_>>>()?;
 
@@ -73,20 +81,25 @@ impl Encoder<'_> {
 
         // A scoped writer cannot read an existing payload. Only reuse vectors
         // for the same index, encoder and exact input, never for a changed body.
-        let mut ready = HashMap::new();
+        let mut embedded = HashMap::<String, Arc<[f32]>>::new();
         let keys = pending.keys().map(|k| lit((*k).to_owned())).collect();
         let mut prior = table
             .checkout_current()
             .await?
             .query()
-            .only_if_expr(is_in(col("doc_key"), keys))
-            .select(Select::columns(&["doc_key", "revision", SOURCE, EMBEDDING]))
+            .only_if_expr(is_in(col(DOC_KEY), keys))
+            .select(Select::columns(&[
+                DOC_KEY,
+                REVISION,
+                EMBEDDING_SOURCE,
+                EMBEDDING,
+            ]))
             .execute()
             .await?;
         while let Some(rows) = prior.try_next().await? {
-            let keys = column::<StringArray>(&rows, "doc_key")?;
-            let revisions = column::<Int64Array>(&rows, "revision")?;
-            let old_sources = column::<StringArray>(&rows, SOURCE)?;
+            let keys = column::<StringArray>(&rows, DOC_KEY)?;
+            let revisions = column::<Int64Array>(&rows, REVISION)?;
+            let old_sources = column::<StringArray>(&rows, EMBEDDING_SOURCE)?;
             let old = column::<FixedSizeListArray>(&rows, EMBEDDING)?;
             for j in 0..rows.num_rows() {
                 let Some(&i) = pending.get(keys.value(j)) else {
@@ -102,31 +115,59 @@ impl Encoder<'_> {
                         .as_any()
                         .downcast_ref::<Float32Array>()
                         .ok_or_else(|| Error::internal("unexpected stored embedding type"))?;
-                    ready.insert(sources[i].clone(), floats.values().to_vec());
+                    embedded.insert(sources[i].clone(), Arc::from(&floats.values()[..]));
                 }
             }
         }
         let mut missing = Vec::new();
         for source in &sources {
-            if !source.is_empty()
-                && !ready.contains_key(source)
-                && let Some(input) = inputs.remove(source)
+            if source.is_empty() || embedded.contains_key(source) {
+                continue;
+            }
+            if let Some(vector) = self.recent.get(source).await
+                && vector.len() == self.vector.dimensions
             {
-                missing.push((source, input));
+                embedded.insert(source.clone(), vector);
+            } else if let Some(input) = inputs.remove(source) {
+                missing.push((source.clone(), input));
             }
         }
-        for chunk in missing.chunks_mut(BATCH_SIZE) {
-            let inputs: Vec<_> = chunk
-                .iter_mut()
-                .map(|(_, input)| std::mem::take(input))
-                .collect();
-            let vectors = self
-                .provider
-                .embed(&self.vector.model, &inputs, self.vector.dimensions)
-                .await?;
-            for ((source, _), vector) in chunk.iter().zip(vectors) {
-                ready.insert((*source).clone(), vector);
+        let chunks: Vec<(Vec<_>, Vec<_>)> = missing
+            .chunks(BATCH_SIZE)
+            .map(|chunk| chunk.iter().cloned().unzip())
+            .collect();
+        // After a failure let requests in progress finish, but start no others. The
+        // caller sends the batch again and can reuse everything that succeeded.
+        let failed = AtomicBool::new(false);
+        let mut requests = stream::iter(chunks)
+            .take_while(|_| ready(!failed.load(Ordering::Relaxed)))
+            .map(|(sources, inputs)| async move {
+                let vectors = self
+                    .provider
+                    .embed_with_retries(self.model(), &inputs)
+                    .await?;
+                Ok::<_, Error>(sources.into_iter().zip(vectors))
+            })
+            .buffer_unordered(PARALLEL_REQUESTS);
+        let mut failure = None;
+        while let Some(result) = requests.next().await {
+            match result {
+                Ok(vectors) => {
+                    for (source, vector) in vectors {
+                        let vector: Arc<[f32]> = vector.into();
+                        self.recent.insert(source.clone(), vector.clone()).await;
+                        embedded.insert(source, vector);
+                    }
+                }
+                Err(e) => {
+                    failed.store(true, Ordering::Relaxed);
+                    failure.get_or_insert(e);
+                }
             }
+        }
+        drop(requests);
+        if let Some(e) = failure {
+            return Err(e);
         }
 
         let existing = column::<FixedSizeListArray>(batch, EMBEDDING)?;
@@ -144,7 +185,7 @@ impl Encoder<'_> {
         {
             if !source.is_empty() {
                 vector.copy_from_slice(
-                    ready
+                    embedded
                         .get(source)
                         .ok_or_else(|| Error::internal("missing embedding"))?,
                 );
@@ -154,8 +195,8 @@ impl Encoder<'_> {
         let schema = batch.schema();
         let mut columns = batch.columns().to_vec();
         let index = |name| schema.index_of(name).map_err(Error::internal);
-        columns[index(PRESENT)?] = Arc::new(BooleanArray::from(flags));
-        columns[index(SOURCE)?] = Arc::new(StringArray::from(sources));
+        columns[index(HAS_EMBEDDING)?] = Arc::new(BooleanArray::from(flags));
+        columns[index(EMBEDDING_SOURCE)?] = Arc::new(StringArray::from(sources));
         columns[index(EMBEDDING)?] = Arc::new(FixedSizeListArray::new(
             Arc::new(arrow_schema::Field::new_list_field(
                 arrow_schema::DataType::Float32,

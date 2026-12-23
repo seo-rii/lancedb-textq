@@ -1,56 +1,93 @@
-use std::{env, net::Ipv4Addr};
+use std::{
+    env,
+    io::{Read, Write},
+    net::{Ipv4Addr, TcpStream},
+    sync::Arc,
+    time::Duration,
+};
 
-use anyhow::Context;
-use lancedb_textq::{CacheConfig, EncryptionConfig, SearchProfiles, app_with_profiles};
-use serde::de::DeserializeOwned;
-use tokio::{net::TcpListener, signal};
+use anyhow::{Context, bail, ensure};
+use lancedb_textq::AppBuilder;
+use tokio::{
+    net::TcpListener,
+    signal,
+    sync::Notify,
+    time::{Instant, timeout_at},
+};
 use tracing_subscriber::EnvFilter;
 
-fn scoped_keys<T: DeserializeOwned>(name: &str) -> anyhow::Result<Vec<T>> {
-    let raw = match env::var(name) {
-        Ok(raw) => raw,
-        Err(env::VarError::NotPresent) => return Ok(Vec::new()),
-        Err(env::VarError::NotUnicode(_)) => anyhow::bail!("{name} must be UTF-8"),
-    };
-    // Serde type errors can include the value that failed to parse.
-    serde_json::from_str(&raw).map_err(|e| {
-        anyhow::anyhow!(
-            "invalid {name} JSON at line {}, column {}",
-            e.line(),
-            e.column()
-        )
-    })
+fn number<T: std::str::FromStr>(name: &str, default: T) -> anyhow::Result<T> {
+    match env::var(name) {
+        Ok(value) if !value.is_empty() => match value.parse() {
+            Ok(value) => Ok(value),
+            Err(_) => bail!("invalid {name}"),
+        },
+        Ok(_) | Err(env::VarError::NotPresent) => Ok(default),
+        Err(_) => bail!("invalid {name}"),
+    }
+}
+
+fn main() -> anyhow::Result<()> {
+    let mut args = env::args().skip(1);
+    match (args.next().as_deref(), args.next()) {
+        (None, _) => serve(),
+        (Some("healthcheck"), None) => healthcheck(),
+        _ => bail!("usage: lancedb-textq [healthcheck]"),
+    }
+}
+
+/// The runtime image has no shell or HTTP client, so the server checks itself.
+fn healthcheck() -> anyhow::Result<()> {
+    let limit = Duration::from_secs(3);
+    let address = (Ipv4Addr::LOCALHOST, number("PORT", 8080)?).into();
+    let mut stream = TcpStream::connect_timeout(&address, limit).context("server unreachable")?;
+    stream.set_read_timeout(Some(limit))?;
+    stream.set_write_timeout(Some(limit))?;
+    stream.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+    let mut status = [0; 12];
+    stream.read_exact(&mut status).context("no response")?;
+    ensure!(&status == b"HTTP/1.1 200", "server is unhealthy");
+    Ok(())
 }
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn serve() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| "lancedb_textq=info".into()),
         )
         .init();
-    let uri = env::var("TEXTQ_URI").unwrap_or_else(|_| "./data".into());
-    let master =
-        env::var("TEXTQ_MASTER_KEY").context("set TEXTQ_MASTER_KEY to a strong random value")?;
-    let port: u16 = env::var("PORT")
-        .unwrap_or_else(|_| "8080".into())
-        .parse()
-        .context("invalid PORT")?;
-    let api = app_with_profiles(
-        &uri,
-        &master,
-        scoped_keys("TEXTQ_SEARCH_KEYS")?,
-        scoped_keys("TEXTQ_WRITE_KEYS")?,
-        CacheConfig::from_env()?,
-        EncryptionConfig::from_env()?,
-        SearchProfiles::from_env()?,
-    )
-    .await?;
+    let port: u16 = number("PORT", 8080)?;
+    let grace = Duration::from_secs(number("TEXTQ_SHUTDOWN_TIMEOUT_SECONDS", 25)?);
+    let app = AppBuilder::from_env()?.build().await?;
     let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).await?;
     tracing::info!(address = %listener.local_addr()?, "TextQ listening");
-    axum::serve(listener, api)
-        .with_graceful_shutdown(shutdown())
-        .await?;
+
+    let stopping = Arc::new(Notify::new());
+    let stop = {
+        let stopping = stopping.clone();
+        async move {
+            shutdown().await;
+            stopping.notify_one();
+        }
+    };
+    let server = axum::serve(listener, app.router()).with_graceful_shutdown(stop);
+    let mut server = std::pin::pin!(server.into_future());
+    tokio::select! {
+        result = &mut server => return Ok(result?),
+        () = stopping.notified() => (),
+    }
+    // One stalled client must not hold the process until the platform kills it.
+    tracing::info!("shutting down");
+    let deadline = Instant::now() + grace;
+    match timeout_at(deadline, server).await {
+        Ok(result) => result?,
+        Err(_) => tracing::warn!("closing connections that did not finish in time"),
+    }
+    // Writes outlive their connections.
+    if !app.drain(deadline - Instant::now()).await {
+        tracing::warn!("stopping with unfinished writes");
+    }
     Ok(())
 }
 

@@ -1,18 +1,23 @@
 //! Compile field-scoped Boolean search into a short list of scans and a membership test.
 //! Every scan uses the same authorized snapshot. A NOT can only complement that set.
-use serde::{Deserialize, Serialize};
+use std::fmt;
+
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{self, MapAccess, Visitor},
+};
 
 use crate::{
     error::{Error, Result},
     filter::{self, Filter},
-    model::Config,
-    text,
+    model::{Attribute, Config},
+    text::{self, MAX_QUERY_BYTES, MAX_QUERY_TERMS, Term},
 };
 
 const MAX_NODES: usize = 64;
 const MAX_DEPTH: usize = 8;
-const MAX_TERMS: usize = 16;
-const MAX_BYTES: usize = 1024;
+/// One bit per scan in the membership mask of a row.
+const MAX_SCANS: usize = 16;
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -25,8 +30,8 @@ pub(crate) enum Mode {
     Exact,
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(untagged, deny_unknown_fields)]
+#[derive(Serialize)]
+#[serde(untagged)]
 pub(crate) enum Query {
     And {
         and: Vec<Query>,
@@ -42,11 +47,89 @@ pub(crate) enum Query {
     },
     Text {
         q: String,
-        #[serde(default, deserialize_with = "provided")]
         fields: Option<Vec<String>>,
-        #[serde(default)]
         mode: Mode,
     },
+}
+
+// As with filters, choose the variant from its keys. An untagged enum would copy
+// the remaining input at every nesting level.
+impl<'de> Deserialize<'de> for Query {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "lowercase")]
+        enum Key {
+            And,
+            Or,
+            Not,
+            Filter,
+            Q,
+            Fields,
+            Mode,
+        }
+
+        struct QueryVisitor;
+
+        impl<'de> Visitor<'de> for QueryVisitor {
+            type Value = Query;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a query object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Query, A::Error> {
+                let mut group = None;
+                let (mut q, mut fields, mut mode) = (None, None, None);
+                while let Some(key) = map.next_key()? {
+                    let repeated = match key {
+                        Key::And => group
+                            .replace(Query::And {
+                                and: map.next_value()?,
+                            })
+                            .is_some(),
+                        Key::Or => group
+                            .replace(Query::Or {
+                                or: map.next_value()?,
+                            })
+                            .is_some(),
+                        Key::Not => group
+                            .replace(Query::Not {
+                                not: map.next_value()?,
+                            })
+                            .is_some(),
+                        Key::Filter => group
+                            .replace(Query::Filter {
+                                filter: map.next_value()?,
+                            })
+                            .is_some(),
+                        Key::Q => q.replace(map.next_value()?).is_some(),
+                        // Null must not select every field.
+                        Key::Fields => fields.replace(map.next_value::<Vec<_>>()?).is_some(),
+                        Key::Mode => mode.replace(map.next_value()?).is_some(),
+                    };
+                    if repeated {
+                        return Err(de::Error::custom("a query object allows one operation"));
+                    }
+                }
+                match (group, q, fields, mode) {
+                    (Some(group), None, None, None) => Ok(group),
+                    (None, Some(q), fields, mode) => Ok(Query::Text {
+                        q,
+                        fields,
+                        mode: mode.unwrap_or_default(),
+                    }),
+                    _ => Err(de::Error::custom(
+                        "expected one of and, or, not, filter, or q with optional fields and mode",
+                    )),
+                }
+            }
+        }
+
+        deserializer.deserialize_map(QueryVisitor)
+    }
 }
 
 // Null must never widen a query to include every field, or turn a missing expression
@@ -68,6 +151,39 @@ pub(crate) struct Fields {
 impl Fields {
     pub fn includes(self, index: usize) -> bool {
         self.mask & (1 << index) != 0
+    }
+
+    /// The same selection without its full-text fields, if a substring field is left.
+    fn substrings(mut self, config: &Config) -> Option<Self> {
+        let mut found = false;
+        for (i, attribute) in config.searchable_attributes.iter().enumerate() {
+            match attribute {
+                Attribute::Fulltext { .. } => self.mask &= !(1 << i),
+                Attribute::Substring { .. } => found |= self.includes(i),
+            }
+        }
+        found.then_some(self)
+    }
+
+    /// Whether the selected full-text fields all skip this term.
+    pub fn ignore(self, config: &Config, term: &str) -> bool {
+        let term = text::classify(term);
+        let mut fulltext = false;
+        for (i, attribute) in config.searchable_attributes.iter().enumerate() {
+            let Attribute::Fulltext { tokenizer, .. } = attribute else {
+                continue;
+            };
+            if !self.includes(i) {
+                continue;
+            }
+            fulltext = true;
+            match term {
+                Term::Punctuation => {}
+                Term::Word(word) if !text::has_tokens(*tokenizer, word) => {}
+                _ => return false,
+            }
+        }
+        fulltext
     }
 
     pub fn select(config: &Config, names: Option<&mut [String]>) -> Result<Self> {
@@ -117,15 +233,17 @@ enum Condition {
     Any(Vec<Condition>),
     Not(Box<Condition>),
     Leaf(u16),
+    Fulltext(u16),
 }
 
 impl Condition {
-    fn matches(&self, mask: u16) -> bool {
+    fn matches(&self, mask: u16, fulltext: u16) -> bool {
         match self {
-            Self::All(nodes) => nodes.iter().all(|n| n.matches(mask)),
-            Self::Any(nodes) => nodes.iter().any(|n| n.matches(mask)),
-            Self::Not(node) => !node.matches(mask),
+            Self::All(nodes) => nodes.iter().all(|n| n.matches(mask, fulltext)),
+            Self::Any(nodes) => nodes.iter().any(|n| n.matches(mask, fulltext)),
+            Self::Not(node) => !node.matches(mask, fulltext),
             Self::Leaf(bit) => mask & bit != 0,
+            Self::Fulltext(bits) => fulltext & bits != 0,
         }
     }
 }
@@ -137,8 +255,9 @@ pub(crate) struct Program {
 }
 
 impl Program {
-    pub fn matches(&self, mask: u16) -> bool {
-        self.condition.matches(mask)
+    /// `fulltext` holds the clauses that matched in a full-text field.
+    pub fn matches(&self, mask: u16, fulltext: u16) -> bool {
+        self.condition.matches(mask, fulltext)
     }
 }
 
@@ -153,7 +272,7 @@ struct Compiler {
 
 impl Compiler {
     fn scan(&mut self, scan: Scan, score: bool) -> Result<Condition> {
-        if self.scans.len() >= MAX_TERMS {
+        if self.scans.len() >= MAX_SCANS {
             return Err(Error::bad("query exceeds 16 text or filter scans"));
         }
         let bit = 1_u16 << self.scans.len();
@@ -162,6 +281,37 @@ impl Compiler {
         }
         self.scans.push(scan);
         Ok(Condition::Leaf(bit))
+    }
+
+    fn term(&mut self, term: &str, fields: Fields, score: bool) -> Result<Condition> {
+        self.scan(Scan::Term(term.to_owned(), fields), score)
+    }
+
+    // Plain search skips a word inside each full-text field that has no tokens for it.
+    // Here such a word needs another field that contains it, or a full-text field that
+    // matches one of the other words and would have skipped this one.
+    fn all(&mut self, config: &Config, q: &str, fields: Fields, score: bool) -> Result<Condition> {
+        let (skipped, words): (Vec<_>, Vec<_>) = q
+            .split_whitespace()
+            .partition(|word| fields.ignore(config, word));
+        if words.is_empty() {
+            let terms = skipped.iter().map(|word| self.term(word, fields, score));
+            return Ok(Condition::All(terms.collect::<Result<_>>()?));
+        }
+        let first = self.scans.len();
+        let mut terms = words
+            .iter()
+            .map(|word| self.term(word, fields, score))
+            .collect::<Result<Vec<_>>>()?;
+        let matched = (first..self.scans.len()).fold(0, |bits, i| bits | 1 << i);
+        for word in skipped {
+            let mut found = vec![Condition::Fulltext(matched)];
+            if let Some(fields) = fields.substrings(config) {
+                found.push(self.term(word, fields, score)?);
+            }
+            terms.push(Condition::Any(found));
+        }
+        Ok(Condition::All(terms))
     }
 
     fn visit(
@@ -197,34 +347,29 @@ impl Compiler {
                 !positive,
             )?))),
             Query::Filter { filter } => {
-                let sql =
-                    filter::predicate(filter, &config.filterable_attributes).map_err(Error::bad)?;
+                let sql = filter::predicate(filter, &config.filterable_attributes, config.format)
+                    .map_err(Error::bad)?;
                 self.scan(Scan::Filter(sql), false)
             }
             Query::Text { q, fields, mode } => {
                 self.bytes += q.len();
-                if self.bytes > MAX_BYTES || q.contains('\0') {
+                if self.bytes > MAX_QUERY_BYTES || q.contains('\0') {
                     return Err(Error::bad("query text exceeds 1024 bytes or contains NUL"));
                 }
-                *q = text::normalize(q);
+                *q = config.format.normalize(q);
                 self.terms += q.split_whitespace().count();
-                if q.is_empty() || self.terms > MAX_TERMS {
+                if q.is_empty() || self.terms > MAX_QUERY_TERMS {
                     return Err(Error::bad(
                         "text leaves must be nonempty with up to 16 terms in total",
                     ));
                 }
                 let fields = Fields::select(config, fields.as_deref_mut())?;
                 match mode {
-                    Mode::All | Mode::Any => {
-                        let terms = q
-                            .split_whitespace()
-                            .map(|term| self.scan(Scan::Term(term.to_owned(), fields), positive))
-                            .collect::<Result<_>>()?;
-                        Ok(if matches!(mode, Mode::All) {
-                            Condition::All(terms)
-                        } else {
-                            Condition::Any(terms)
-                        })
+                    Mode::All => self.all(config, q, fields, positive),
+                    Mode::Any => {
+                        let terms = q.split_whitespace();
+                        let terms = terms.map(|term| self.term(term, fields, positive));
+                        Ok(Condition::Any(terms.collect::<Result<_>>()?))
                     }
                     _ => self.scan(Scan::Literal(q.clone(), fields, *mode), positive),
                 }
@@ -270,8 +415,28 @@ mod tests {
         assert_eq!(plan.positive_text, 0b0101);
         for mask in 0..16 {
             let expected = mask & 3 == 1 || mask & 12 == 12;
-            assert_eq!(plan.matches(mask), expected, "mask {mask:04b}");
+            assert_eq!(plan.matches(mask, 0), expected, "mask {mask:04b}");
         }
+    }
+
+    #[test]
+    fn expressions_name_exactly_one_operation() {
+        for bad in [
+            json!({}),
+            json!([]),
+            json!({"and":[],"or":[]}),
+            json!({"q":"x","not":{"q":"y"}}),
+            json!({"q":"x","fields":null}),
+            json!({"q":"x","mode":null}),
+            json!({"fields":["name"]}),
+            json!({"q":"x","unknown":1}),
+        ] {
+            assert!(serde_json::from_value::<Query>(bad).is_err());
+        }
+        assert!(serde_json::from_str::<Query>(r#"{"q":"x","q":"y"}"#).is_err());
+        let query = json!({"and":[{"q":"x","fields":["name"],"mode":"any"}]});
+        let parsed: Query = serde_json::from_value(query.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), query);
     }
 
     #[test]
@@ -279,8 +444,8 @@ mod tests {
         let text = json!({"q":"x ".repeat(16)});
         let exact = compile(text).unwrap();
         assert_eq!(exact.positive_text, u16::MAX);
-        assert!(exact.matches(u16::MAX));
-        assert!(!exact.matches(u16::MAX >> 1));
+        assert!(exact.matches(u16::MAX, 0));
+        assert!(!exact.matches(u16::MAX >> 1, 0));
 
         let mut group = json!({"q":"x"});
         for _ in 0..3 {

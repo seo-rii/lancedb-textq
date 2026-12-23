@@ -21,7 +21,11 @@ use super::{Cipher, OVERHEAD};
 // Even an empty object has one authenticated final frame.
 const WIRE: u64 = 64 * 1024;
 const BLOCK: u64 = WIRE - OVERHEAD as u64;
-const PART_FRAMES: usize = 5 * 1024 * 1024 / WIRE as usize;
+
+// R2 rejects an upload unless every part before the last has the same size, and the
+// final size is unknown at the start. S3 and GCS allow 10,000 parts, so 10 MiB parts
+// reach 97 GiB. Lance starts a new data file at 90 GiB.
+const PART_FRAMES: usize = 10 * 1024 * 1024 / WIRE as usize;
 
 fn invalid() -> Error {
     Error::Generic {
@@ -503,6 +507,46 @@ mod tests {
             store.get(&staging).await.unwrap().bytes().await.unwrap(),
             "second"
         );
+    }
+
+    #[derive(Debug, Default)]
+    struct Recorder(Arc<std::sync::Mutex<Vec<usize>>>);
+
+    #[async_trait::async_trait]
+    impl MultipartUpload for Recorder {
+        fn put_part(&mut self, data: PutPayload) -> UploadPart {
+            self.0.lock().unwrap().push(data.content_length());
+            Box::pin(async { Ok(()) })
+        }
+
+        async fn complete(&mut self) -> Result<PutResult> {
+            Err(invalid())
+        }
+
+        async fn abort(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn every_part_before_the_last_has_the_same_size() {
+        let sizes = Arc::default();
+        let wrapper = Wrapper::new("db".into(), Cipher::new(&[27; 32]).unwrap());
+        let mut upload = Upload {
+            inner: Box::new(Recorder(Arc::clone(&sizes))),
+            encoder: Encoder::new(wrapper.file(&Path::from("db/data")).unwrap()),
+            queued: Vec::new(),
+        };
+        // Lance itself sends larger parts as an object grows.
+        for mib in [5, 5, 5, 10, 15, 3] {
+            let part = Bytes::from(vec![0; mib << 20]);
+            upload.put_part(part.into()).await.unwrap();
+        }
+        assert!(upload.complete().await.is_err());
+        let sizes = sizes.lock().unwrap();
+        let (last, parts) = sizes.split_last().unwrap();
+        assert!(parts.len() == 4 && parts.iter().all(|size| *size == 10 << 20));
+        assert!(*last <= 10 << 20);
     }
 
     #[tokio::test]

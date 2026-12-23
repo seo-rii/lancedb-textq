@@ -50,21 +50,28 @@ This starts a development process with only an admin key. The native server list
 
 | Area | Entry points |
 | --- | --- |
-| Process, HTTP and authentication | [main.rs](src/main.rs), [api.rs](src/api.rs), [error.rs](src/error.rs) |
+| Process, settings and routes | [main.rs](src/main.rs), [server.rs](src/server.rs), [env.rs](src/env.rs) |
+| Authentication, body limits and request slots | [auth.rs](src/auth.rs), [request.rs](src/request.rs) |
+| Handlers, errors and metrics | [api.rs](src/api.rs), [error.rs](src/error.rs), [metrics.rs](src/metrics.rs) |
 | Index and request types | [model.rs](src/model.rs), [OpenAPI](docs/openapi.yaml) |
-| Text normalization, Korean initials and dictionary checks | [text.rs](src/text.rs), [installer](scripts/install-ko-dic.sh) |
+| Text normalization, query terms, Korean initials and dictionary checks | [text.rs](src/text.rs), [installer](scripts/install-ko-dic.sh) |
 | Boolean queries, field selection and typed filters | [query.rs](src/query.rs), [filter.rs](src/filter.rs) |
-| Visibility, ranking, facet counts and pagination | [search.rs](src/search.rs), [facets.rs](src/facets.rs) |
+| Visibility, matching, ranking and pagination | [search.rs](src/search.rs), [plan.rs](src/search/plan.rs), [scan.rs](src/search/scan.rs), [window.rs](src/search/window.rs) |
+| Facet counts | [facets.rs](src/facets.rs) |
+| Natural search, vectors and embeddings | [natural.rs](src/natural.rs), [hybrid.rs](src/search/hybrid.rs), [ingest.rs](src/ingest.rs), [embedding.rs](src/embedding.rs) |
 | Snapshot identity, in-memory caching and Redis | [cache.rs](src/cache.rs), [cache settings](docs/operations.md#search-result-cache) |
 | Key loading, storage mode and encrypted object I/O | [encryption.rs](src/encryption.rs), [objects.rs](src/encryption/objects.rs), [encryption settings](docs/operations.md#encryption-at-rest) |
-| Table schema, version checks, indexes and concurrent commits | [store.rs](src/store.rs), [create.rs](src/create.rs) |
+| Document parsing, stored columns and index formats | [document.rs](src/document.rs), [columns.rs](src/columns.rs), [schema.rs](src/schema.rs) |
+| Version checks, indexes and concurrent commits | [store.rs](src/store.rs), [create.rs](src/create.rs) |
 | Benchmarks and cloud usage | [benchmark.py](scripts/benchmark.py), [cloud_usage.py](scripts/cloud_usage.py) |
 
-One HTTP request authenticates once. Search applies access constraints and filters before counting or ranking. A page's payloads come from the same snapshot as its matched rows. A write can commit before initial indexing finishes. Keep these behaviors in mind when changing ranking, authorization, retries or storage.
+One HTTP request authenticates once, before its body is read. Handlers run only after the whole body has arrived and a work slot is free. Search applies access constraints and filters before counting or ranking. A page's payloads come from the same snapshot as its matched rows. A write can commit before initial indexing finishes. Keep these behaviors in mind when changing ranking, authorization, retries or storage.
+
+When a change alters how existing columns are encoded, add an [index format](docs/operations.md#index-formats) in `schema.rs` instead of changing the current one. Tables that are already stored must keep their meaning.
 
 ## Testing a change
 
-Run the checks that cover your change and report which ones you ran. The standard checks use temporary local databases and offline Python fixtures. Cargo may fetch dependencies on first use.
+[GitHub Actions](.github/workflows/ci.yml) runs the standard checks and the opt-in Korean, encryption and Redis tests for every pull request. Run the checks that cover your change and report which ones you ran. The standard checks use temporary local databases and offline Python fixtures. Cargo may fetch dependencies on first use.
 
 ```sh
 cargo fmt --all --check
@@ -76,16 +83,17 @@ python3 -B -m unittest discover -s tests -p 'test_*.py'
 
 | Change | Focused checks |
 | --- | --- |
-| Search, filters or authorization | Add a case to the [HTTP tests](tests/http.rs), [query tests](tests/http/query.rs) or [filter and facet tests](tests/http/general.rs). Run `cargo test --locked --test http` and check visible hits, ordering, totals and facet counts. |
+| Search, filters or authorization | Add a case to the [HTTP tests](tests/http.rs), [query tests](tests/http/query.rs), [text tests](tests/http/text.rs), [document tests](tests/http/documents.rs) or [filter and facet tests](tests/http/general.rs). Run `cargo test --locked --test http` and check visible hits, ordering, totals and facet counts. |
+| Request limits, errors, index management or metrics | Add a case to the [operations tests](tests/http/operations.rs). |
 | Merge logic or table creation | Run `cargo test --locked --test multi_writer`. Include competing updates, stale events, deletions and restarts. The process test uses loopback sockets. |
-| Korean tokenization or large queries | Run the two opt-in tests below. The first needs the dictionary. The second generates 32,000 documents. |
+| Korean tokenization or large queries | Run the opt-in tests below. The first command needs the dictionary. The second generates 32,000 documents. |
 | Storage backends | Run the [four-server emulator test](docs/benchmark.md#four-local-servers). Use disposable resources for any additional provider tests. |
 | API or guides | Run the examples on a clean index, check response JSON and verify links in both languages. Keep [OpenAPI](docs/openapi.yaml) aligned with handlers and the wire format. |
 
 ```sh
 export LANCE_LANGUAGE_MODEL_HOME="$PWD/.models"
 ./scripts/install-ko-dic.sh
-cargo test --locked --test http korean_morphology -- --ignored
+cargo test --locked --test http korean -- --ignored
 cargo test --locked --test http large_index_smoke -- --ignored --nocapture
 ```
 
@@ -103,7 +111,7 @@ cargo test --locked --test http encrypted_large_batch_round_trips_across_multipa
 
 ### Optional Redis tests
 
-Point `TEXTQ_TEST_REDIS_URL` at a disposable, writable standalone Redis or Valkey. The three opt-in tests write small encrypted pages with a 3- or 15-second expiration. The library test checks expiration using Redis `PTTL`. The `shared_redis` filter runs two HTTP tests covering cross-instance updates, promotion to memory and reuse of the dedicated cache key across HTTP administrator key rotation. The tests never scan or flush the database. The example assumes a local test server listening on loopback.
+Point `TEXTQ_TEST_REDIS_URL` at a disposable, writable standalone Redis or Valkey. The four opt-in tests write small encrypted entries that expire within a minute. The library test checks expiration using Redis `PTTL`. The `shared_redis` filter runs three HTTP tests covering cross-instance updates, promotion to memory, shared query embeddings and reuse of the dedicated cache key across HTTP administrator key rotation. The tests never scan or flush the database. The example assumes a local test server listening on loopback.
 
 ```sh
 export TEXTQ_TEST_REDIS_URL=redis://127.0.0.1:6379/0
