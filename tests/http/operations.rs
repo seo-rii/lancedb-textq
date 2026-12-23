@@ -259,6 +259,41 @@ async fn other_instances_notice_a_dropped_and_recreated_index() {
 }
 
 #[tokio::test]
+async fn other_instances_reject_a_request_only_by_the_current_definition() {
+    let dir = TempDir::new().unwrap();
+    let app = open(&dir).await;
+    let mut changed = config();
+    changed["primaryKey"] = json!("slug");
+    changed["sortableAttributes"] = json!(["level"]);
+    let sorted = json!({"q":"", "sort":["level:asc"]});
+    let mut row = doc("a", 1, "graph", "");
+    row["slug"] = row["id"].take();
+    let queries = json!({"queries":[{"index":"problems", "sort":["level:asc"]}]});
+    for (method, path, body) in [
+        ("GET", "/indexes/problems", Value::Null),
+        ("POST", SEARCH, sorted),
+        ("POST", "/multi-search", queries),
+        ("POST", DOCUMENTS, json!({"documents":[row]})),
+    ] {
+        request(&app, "POST", "/indexes", ADMIN, config(), 201).await;
+        let peer = open(&dir).await;
+        let status = if method == "GET" { 200 } else { 400 };
+        request(&peer, method, path, ADMIN, body.clone(), status).await;
+
+        request(&app, "DELETE", "/indexes/problems", ADMIN, Value::Null, 200).await;
+        request(&app, "POST", "/indexes", ADMIN, changed.clone(), 201).await;
+        let error = request(&peer, method, path, ADMIN, body.clone(), 503).await;
+        assert_eq!(error["code"], "index_replaced", "{path}");
+        let answer = request(&peer, method, path, ADMIN, body.clone(), 200).await;
+        if method == "GET" {
+            assert_eq!(answer["primaryKey"], "slug");
+        }
+        request(&app, "DELETE", "/indexes/problems", ADMIN, Value::Null, 200).await;
+        request(&peer, method, path, ADMIN, body, 404).await;
+    }
+}
+
+#[tokio::test]
 async fn pruning_keeps_recent_versions() {
     let dir = TempDir::new().unwrap();
     let app = setup(&dir).await;

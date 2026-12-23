@@ -306,6 +306,24 @@ impl Collection {
         Ok(snapshot)
     }
 
+    /// The definition, unless another process has replaced the index.
+    pub async fn definition(&self) -> Result<&Config> {
+        self.current().await?;
+        Ok(&self.config)
+    }
+
+    /// Another process can recreate this index with a different definition. Do not reject
+    /// a request until it is certain that the definition checked here still applies.
+    pub async fn confirm<T>(&self, result: Result<T>) -> Result<T> {
+        if result.as_ref().is_err_and(Error::is_rejection)
+            && let Err(e) = self.current().await
+            && self.stale.load(Ordering::Acquire)
+        {
+            return Err(e);
+        }
+        result
+    }
+
     pub async fn snapshot(&self) -> Result<Table> {
         // Row IDs are only valid on the revision where we ranked them.
         let snapshot = self.current().await?;

@@ -171,6 +171,11 @@ impl Error {
         self
     }
 
+    /// Whether the request itself is at fault.
+    pub fn is_rejection(&self) -> bool {
+        self.status.is_client_error()
+    }
+
     pub fn message(&self) -> &str {
         &self.message
     }
