@@ -50,21 +50,28 @@ cargo run --locked
 
 | 영역 | 먼저 볼 파일 |
 | --- | --- |
-| 프로세스, HTTP, 인증 | [main.rs](src/main.rs), [api.rs](src/api.rs), [error.rs](src/error.rs) |
+| 프로세스, 설정, 라우팅 | [main.rs](src/main.rs), [server.rs](src/server.rs), [env.rs](src/env.rs) |
+| 인증, 본문 제한, 요청 슬롯 | [auth.rs](src/auth.rs), [request.rs](src/request.rs) |
+| 요청 처리 함수, 오류, 지표 | [api.rs](src/api.rs), [error.rs](src/error.rs), [metrics.rs](src/metrics.rs) |
 | 인덱스와 요청 타입 | [model.rs](src/model.rs), [OpenAPI](docs/openapi.yaml) |
-| 텍스트 정규화, 한국어 초성, 사전 검사 | [text.rs](src/text.rs), [설치 스크립트](scripts/install-ko-dic.sh) |
+| 텍스트 정규화, 검색어 분류, 한국어 초성, 사전 검사 | [text.rs](src/text.rs), [설치 스크립트](scripts/install-ko-dic.sh) |
 | 복합 검색, 필드 선택, 자료형별 필터 | [query.rs](src/query.rs), [filter.rs](src/filter.rs) |
-| 공개 범위, 결과 순서, 필드별 집계, 페이지 처리 | [search.rs](src/search.rs), [facets.rs](src/facets.rs) |
+| 공개 범위, 일치 조건, 결과 순서, 페이지 처리 | [search.rs](src/search.rs), [plan.rs](src/search/plan.rs), [scan.rs](src/search/scan.rs), [window.rs](src/search/window.rs) |
+| 필드별 집계 | [facets.rs](src/facets.rs) |
+| 자연어 검색, 벡터, 임베딩 | [natural.rs](src/natural.rs), [hybrid.rs](src/search/hybrid.rs), [ingest.rs](src/ingest.rs), [embedding.rs](src/embedding.rs) |
 | 스냅샷 식별, 메모리 캐시와 Redis | [cache.rs](src/cache.rs), [캐시 설정](docs/operations.ko.md#검색-결과-캐시) |
 | 키 불러오기, 저장 방식과 암호화한 객체 읽기·쓰기 | [encryption.rs](src/encryption.rs), [objects.rs](src/encryption/objects.rs), [암호화 설정](docs/operations.ko.md#저장-데이터-암호화) |
-| 테이블 스키마, 버전 검사, 색인, 동시 커밋 | [store.rs](src/store.rs), [create.rs](src/create.rs) |
+| 문서 해석, 저장하는 열, 인덱스 형식 | [document.rs](src/document.rs), [columns.rs](src/columns.rs), [schema.rs](src/schema.rs) |
+| 버전 검사, 색인, 동시 커밋 | [store.rs](src/store.rs), [create.rs](src/create.rs) |
 | 부하 측정과 클라우드 사용량 | [benchmark.py](scripts/benchmark.py), [cloud_usage.py](scripts/cloud_usage.py) |
 
-HTTP 요청마다 한 번 인증합니다. 검색은 결과 건수를 세거나 순위를 정하기 전에 접근 권한과 필터를 적용합니다. 페이지에 포함될 문서의 원문은 일치하는 행을 찾은 스냅샷에서 읽습니다. 최초 색인이 끝나기 전에 문서가 먼저 저장될 수 있습니다. 순위, 권한, 재시도, 저장소를 변경할 때 이 동작을 확인하세요.
+HTTP 요청마다 본문을 읽기 전에 한 번 인증합니다. 본문이 모두 도착하고 처리 슬롯을 확보한 뒤에 요청 처리 함수를 실행합니다. 검색은 결과 건수를 세거나 순위를 정하기 전에 접근 권한과 필터를 적용합니다. 페이지에 포함될 문서의 원문은 일치하는 행을 찾은 스냅샷에서 읽습니다. 최초 색인이 끝나기 전에 문서가 먼저 저장될 수 있습니다. 순위, 권한, 재시도, 저장소를 변경할 때 이 동작을 확인하세요.
+
+기존 열의 저장 방식을 바꿔야 한다면 현재 형식을 수정하지 말고 `schema.rs`에 새 [인덱스 형식](docs/operations.ko.md#인덱스-형식)을 추가하세요. 이미 저장된 테이블의 의미는 그대로 유지되어야 합니다.
 
 ## 변경 사항 테스트하기
 
-변경 영역을 검증하는 테스트를 실행하고 실행한 항목을 알려 주세요. 기본 테스트는 임시 로컬 데이터베이스와 오프라인 Python 테스트 데이터를 사용합니다. 처음 실행할 때 Cargo가 의존성을 내려받을 수 있습니다.
+모든 풀 리퀘스트에서 [GitHub Actions](.github/workflows/ci.yml)가 기본 검사와 한국어, 암호화, Redis 선택 테스트를 실행합니다. 변경 영역을 검증하는 테스트를 직접 실행하고 실행한 항목을 알려 주세요. 기본 테스트는 임시 로컬 데이터베이스와 오프라인 Python 테스트 데이터를 사용합니다. 처음 실행할 때 Cargo가 의존성을 내려받을 수 있습니다.
 
 ```sh
 cargo fmt --all --check
@@ -76,16 +83,17 @@ python3 -B -m unittest discover -s tests -p 'test_*.py'
 
 | 변경 영역 | 권장 확인 항목 |
 | --- | --- |
-| 검색, 필터, 권한 | [HTTP 테스트](tests/http.rs), [복합 검색 테스트](tests/http/query.rs), [필터와 집계 테스트](tests/http/general.rs)에 사례를 추가하세요. `cargo test --locked --test http`로 조회 가능한 문서, 순서, 전체 건수와 집계를 확인합니다. |
+| 검색, 필터, 권한 | [HTTP 테스트](tests/http.rs), [복합 검색 테스트](tests/http/query.rs), [텍스트 테스트](tests/http/text.rs), [문서 테스트](tests/http/documents.rs), [필터와 집계 테스트](tests/http/general.rs)에 사례를 추가하세요. `cargo test --locked --test http`로 조회 가능한 문서, 순서, 전체 건수와 집계를 확인합니다. |
+| 요청 제한, 오류, 인덱스 관리, 지표 | [운영 테스트](tests/http/operations.rs)에 사례를 추가하세요. |
 | 병합 로직, 테이블 생성 | `cargo test --locked --test multi_writer`를 실행합니다. 동시 수정, 오래된 이벤트, 삭제와 재시작을 포함하세요. 프로세스 테스트는 루프백 소켓을 사용합니다. |
-| 한국어 형태소 분석, 대량 검색 | 아래 선택 테스트 두 개를 실행합니다. 첫 테스트는 사전이 필요하고, 두 번째는 문서 32,000건을 생성합니다. |
+| 한국어 형태소 분석, 대량 검색 | 아래 선택 테스트를 실행합니다. 첫 명령에는 사전이 필요하고, 두 번째 명령은 문서 32,000건을 생성합니다. |
 | 저장소 연동 | [로컬 서버 4개를 사용하는 에뮬레이터 테스트](docs/benchmark.ko.md#로컬-서버-4대)를 실행합니다. 외부 서비스 검증에는 별도의 임시 리소스를 사용하세요. |
 | API 또는 가이드 | 비어 있는 인덱스에서 예제를 실행해 응답 JSON과 두 언어의 링크를 확인합니다. [OpenAPI](docs/openapi.yaml)는 실제 처리 로직과 요청·응답 형식에 맞춰 수정하세요. |
 
 ```sh
 export LANCE_LANGUAGE_MODEL_HOME="$PWD/.models"
 ./scripts/install-ko-dic.sh
-cargo test --locked --test http korean_morphology -- --ignored
+cargo test --locked --test http korean -- --ignored
 cargo test --locked --test http large_index_smoke -- --ignored --nocapture
 ```
 
@@ -103,7 +111,7 @@ cargo test --locked --test http encrypted_large_batch_round_trips_across_multipa
 
 ### 선택적 Redis 테스트
 
-`TEXTQ_TEST_REDIS_URL`에 쓰기 가능한 테스트 전용 단일 Redis 또는 Valkey 주소를 설정하세요. 아래 선택 테스트 세 개는 암호화된 작은 응답을 3초 또는 15초 동안 저장합니다. 라이브러리 테스트는 Redis `PTTL` 명령으로 만료를 확인합니다. `shared_redis` 필터로 실행하는 HTTP 테스트 두 개는 서버 간 변경 반영, Redis 결과의 메모리 캐시 저장, HTTP 관리자 키 교체 후에도 전용 캐시 키로 기존 결과를 읽을 수 있는지를 검증합니다. 전체 키를 조회하거나 데이터베이스를 비우지 않습니다. 예제에서는 루프백 주소에서 실행 중인 로컬 테스트 서버를 사용합니다.
+`TEXTQ_TEST_REDIS_URL`에 쓰기 가능한 테스트 전용 단일 Redis 또는 Valkey 주소를 설정하세요. 아래 선택 테스트 네 개는 1분 안에 만료되는 작은 암호화 항목을 저장합니다. 라이브러리 테스트는 Redis `PTTL` 명령으로 만료를 확인합니다. `shared_redis` 필터로 실행하는 HTTP 테스트 세 개는 서버 간 변경 반영, Redis 결과의 메모리 캐시 저장, 검색어 벡터 공유, HTTP 관리자 키 교체 후에도 전용 캐시 키로 기존 결과를 읽을 수 있는지를 검증합니다. 전체 키를 조회하거나 데이터베이스를 비우지 않습니다. 예제에서는 루프백 주소에서 실행 중인 로컬 테스트 서버를 사용합니다.
 
 ```sh
 export TEXTQ_TEST_REDIS_URL=redis://127.0.0.1:6379/0

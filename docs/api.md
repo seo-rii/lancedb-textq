@@ -8,10 +8,15 @@ Run the examples from the repository root against an empty test instance. Use th
 
 | Method | Path | Key | Success |
 | --- | --- | --- | --- |
-| GET | [`/health`](#health) | None | 200 |
+| GET | [`/health`](#health), [`/ready`](#health) | None | 200 |
+| GET | [`/metrics`](operations.md#metrics-and-logs) | Admin | 200 |
 | POST | [`/indexes`](#create-an-index) | Admin | 201 |
+| GET | [`/indexes`](#list-inspect-and-drop-indexes) | Admin | 200 |
 | GET | [`/indexes/{index}`](#read-the-index-definition) | Admin | 200 |
+| DELETE | [`/indexes/{index}`](#list-inspect-and-drop-indexes) | Admin | 200 |
+| GET | [`/indexes/{index}/stats`](#list-inspect-and-drop-indexes) | Admin | 200 |
 | POST | [`/indexes/{index}/documents`](#insert-or-replace-documents) | Writer or admin | 200 |
+| GET | [`/indexes/{index}/documents/{id}`](#read-a-document) | Reader or admin | 200 |
 | POST | [`/indexes/{index}/search`](#search) | Reader or admin | 200 |
 | POST | [`/multi-search`](#multi-search) | Reader or admin | 200 |
 | DELETE | [`/indexes/{index}/documents/{id}?version={version}`](#delete-a-document) | Writer or admin | 200 |
@@ -22,10 +27,10 @@ See also [matching and ranking](#matching-and-ranking), [filters and sorting](#f
 
 ## Request format and access
 
-Send UTF-8 JSON with `Content-Type: application/json` for requests with bodies. The body limit is 8 MiB. All byte limits below use UTF-8. Send `Authorization: Bearer <key>` on every route except `/health`. Use HTTPS outside a local test environment.
+Send UTF-8 JSON with `Content-Type: application/json` for requests with bodies. Search and multi-search bodies can use up to 1 MiB, all other bodies up to 8 MiB. All byte limits below use UTF-8. Send `Authorization: Bearer <key>` on every route except `/health` and `/ready`. Use HTTPS outside a local test environment.
 
 - The **admin key** (`TEXTQ_MASTER_KEY`) can manage every index and search all active documents, including private ones. Keep it on a trusted server.
-- Each **writer key** in `TEXTQ_WRITE_KEYS` can insert, replace and delete documents in its listed indexes. It cannot search, read definitions, create indexes or run optimization.
+- Each **writer key** in `TEXTQ_WRITE_KEYS` can insert, replace and delete documents in its listed indexes. It cannot search, read documents or definitions, create or drop indexes or run optimization.
 - Each **reader key** in `TEXTQ_SEARCH_KEYS` has a fixed list of allowed index names and an optional `subject`. The server assigns these at startup. Clients cannot select a subject through a search request.
 - Without an `access` rule, a reader authorized for the index can see every active document in it. With a rule, a reader can see a document when its public field is `true` or its owner matches the reader's subject. Missing or null public fields count as private.
 - Access applies to the **entire document**. A reader can omit `attributesToRetrieve` to receive all original fields, including those absent from the index definition. Remove sensitive fields before ingestion or use a separate index with its own keys. See [keys and document visibility](operations.md#keys-and-document-visibility) for configuration.
@@ -37,6 +42,8 @@ curl -fsS "$URL/health"
 ```
 
 A live HTTP process returns `{"status":"ok"}`. This check does not test storage, dictionaries or index readiness.
+
+`GET /ready` also checks that storage answers. It returns `{"status":"ready"}`, or HTTP 503 with the code `storage_unavailable`. The server repeats the storage check at most every five seconds, so probes add little traffic. It does not open any index.
 
 ## Create an index
 
@@ -56,7 +63,7 @@ The [example definition](../examples/index.json) creates `problems` and returns 
 | `numberField` | `null` | An exact identifier match gets priority for queries made of ASCII digits. |
 | `searchableAttributes` | Required | 1–8 entries. A field may use both search types. Each field and type pair must be unique. |
 | `filterableAttributes` | `[]` | Up to 32 distinct field names. |
-| `sortableAttributes` | `[]` | Up to 32 distinct field names. Avoid `:` in sort field names because it separates the direction. |
+| `sortableAttributes` | `[]` | Up to 32 distinct field names. A name can contain `:`. The direction follows the last one. |
 | `access` | `null` | An object with required `publicField` and optional `ownerField`. They must name different fields. |
 | `vector` | Omitted | Immutable `{model, dimensions, fields}` for [hybrid search](natural-search.md). Only needed to store embeddings. |
 
@@ -80,6 +87,34 @@ printf 'Authorization: Bearer %s\n' "$TEXTQ_MASTER_KEY" |
 
 The response is the definition itself, including defaults. For the sample it matches [`examples/index.json`](../examples/index.json). After an ambiguous create response, compare the stored definition with the intended one before writing data.
 
+## List, inspect and drop indexes
+
+`GET /indexes` returns every index name in alphabetical order, such as `{"indexes":[{"name":"problems"}]}`.
+
+```sh
+printf 'Authorization: Bearer %s\n' "$TEXTQ_MASTER_KEY" |
+  curl -fsS -H @- "$URL/indexes/problems/stats"
+```
+
+The statistics describe the current table version.
+
+| Property | Meaning |
+| --- | --- |
+| `documents`, `tombstones` | Live documents and [recorded deletions](#delete-a-document). |
+| `version` | Table version. Every committed change advances it. |
+| `format` | The [index format](operations.md#index-formats), 1 or 2. |
+| `ready` | Whether every search index exists. An empty index is ready. |
+| `indexes` | One entry per stored search index with its `column`, `type`, `indexedRows`, `unindexedRows` and, where known, `sizeBytes`. Searches still cover unindexed rows, but more slowly. An `outdated` full-text index misses words of 40 bytes or more until you run [`optimize`](#optimize-an-index). |
+
+**`DELETE /indexes/{index}` permanently removes an index** with its documents, deletion records and history. There is no confirmation and no undo.
+
+```sh
+printf 'Authorization: Bearer %s\n' "$TEXTQ_MASTER_KEY" |
+  curl -fsS -H @- -X DELETE "$URL/indexes/problems-old"
+```
+
+A successful request returns `{"status":"ok"}`. Repeating it returns HTTP 404. If you create an index with the same name afterwards, another server that still had the old one open answers one request with HTTP 503 and the code `index_replaced`. Retry that request. Stop writers before dropping an index, because a delayed event could otherwise reach its replacement.
+
 ## Insert or replace documents
 
 ```sh
@@ -100,15 +135,26 @@ The [request body](../examples/documents.json) is an object with a `documents` a
 | Number and owner fields | Optional string or integer identifiers. Missing or null values produce no match. |
 | Public field | Boolean. Missing or null values count as `false` when access control is enabled. |
 | Filter and sort fields | See [filters and sorting](#filters-and-sorting). |
-| Other fields | Preserved in the returned document. |
+| Other fields | Any valid JSON. |
 
-Identifiers, including a reader's string subject, must contain a non-whitespace character, take 1–256 bytes in string form and contain no control characters. ID comparison uses the string as supplied. Integer identifiers must fit a signed or unsigned 64-bit integer. Send IDs as strings if your client could round large integers. A batch containing a malformed document or duplicate IDs is rejected before the merge.
+TextQ returns each document as you sent it, apart from whitespace between values and escape sequences in key names. Key order and the exact text of numbers such as `1.10` or `123456789012345678901234567890` stay intact. If a key appears twice, the last value counts.
+
+Identifiers, including a reader's string subject, must contain a non-whitespace character, take 1–256 bytes in string form and contain no control characters. ID comparison uses the string as supplied. Integer identifiers must fit a signed or unsigned 64-bit integer. Send IDs as strings if your client could round large integers. A batch containing a malformed document or duplicate IDs is rejected before the merge. The error names the first problem by position, for example `documents[3]: missing primary key`.
 
 ### Version rules
 
 Assign increasing versions **per ID** at the source. A higher version replaces the entire document, so include every field you want to keep. Equal or older versions are ignored. If two writers use the same version for one ID, the first committed value wins. Multiple instances can write concurrently when they share a supported storage backend.
 
 A document merge can commit before the initial search indexes finish building. On a timeout or transient failure, resend the same documents **with their original versions**. Already committed rows count as `ignored` and the retry can finish initialization.
+
+## Read a document
+
+```sh
+printf 'Authorization: Bearer %s\n' "$READER_KEY" |
+  curl -fsS -H @- "$URL/indexes/problems/documents/p1"
+```
+
+The response is the document itself. Encode the ID as a URL path segment, so `draft/1` becomes `draft%2F1`. A reader sees the same documents as in a search. A missing, deleted or private document returns HTTP 404 with the code `document_not_found` in each case. Writer keys cannot read documents.
 
 ## Search
 
@@ -176,7 +222,7 @@ Successful admin searches include an `X-TextQ-Cache` response header. Reader res
 
 With `natural.hybrid`, `semantic` reports `used`, `skipped` or `unavailable`. Totals and facets cover the union of all lexical matches and at most `k` filtered neighbors. See [natural and hybrid ranking](natural-search.md) for this opt-in mode. Plain queries follow the rules below.
 
-TextQ normalizes searchable text and queries using Unicode NFC, lowercasing, then NFC again. It trims and collapses whitespace to single spaces. Stored response fields retain their original values.
+TextQ normalizes searchable text and queries using Unicode NFC, lowercasing, then NFC again. It trims and collapses whitespace to single spaces. [Format 2 indexes](operations.md#index-formats) also treat full-width letters, digits and symbols such as `ＡＰＩ` like their usual form `API`. Stored response fields retain their original values.
 
 For a simple `q`, explicit sort terms take precedence. Ties use the following order, which is also the default ranking.
 
@@ -184,13 +230,24 @@ For a simple `q`, explicit sort terms take precedence. Ties use the following or
 2. An entire `substring` field equal to the normalized query.
 3. A `substring` field containing every whitespace-separated term in any order. The terms must occur in the same field.
 4. A match using Korean spacing or initials, when enabled.
-5. A `fulltext` match. A tokenized query uses AND and descending BM25 score. For queries with symbols such as `C++` or `A+B`, or only Korean initials, TextQ searches for the entire normalized query as a literal substring in full-text fields.
+5. A `fulltext` match in descending BM25 score. One field must match every term.
 
 Remaining ties use the string form of the primary key in ascending order. An empty query also uses this order unless you supply a sort.
 
 - `ignoreSpaces` adds a compact match when the query consists of at least four Hangul syllables plus optional whitespace. `최단경로` matches `최단 경로`. The shorter `트리` avoids crossing the space in `테스트 리포트`.
 - `koreanInitials` accepts only Korean leading consonants and optional whitespace for this extra match. Both `ㄱㄹㅍ` and `ᄀᄅᄑ` match `그래프`. Word boundaries remain in the initials representation.
-- Fuzzy fallback searches indexed terms with edit distance one. It accepts one word of 4–32 characters, either ASCII letters or Hangul syllables. It includes full-text fields and the words from substring fields. For example, `다익스티라` can match `다익스트라`. The same reader scope and filters apply.
+- Some keyboards join two consonants typed in a row. A query for `ㄳ` also finds the initials `ㄱㅅ`.
+- Fuzzy fallback searches indexed terms with edit distance one. It accepts one word of 4–32 characters, either ASCII letters or Hangul syllables. It includes full-text fields and the words from substring fields. For example, `다익스티라` can match `다익스트라`. The same reader scope and filters apply. It considers at most 10,000 indexed terms per query, which only matters for very large vocabularies.
+
+Full-text fields treat each query term in one of these ways.
+
+- **Words** go through the field's tokenizer.
+- **Terms with symbols inside**, such as `C++`, `A+B` or `node.js`, must appear unchanged in the field. `C++ search` requires both the literal `c++` and the word `search`. A query without any plain word has no BM25 score.
+- **Quotes, surrounding brackets and sentence punctuation** at the ends of a term are ignored, so `"graph" search?` finds `graph search`. A term made only of punctuation is skipped unless the whole query is punctuation.
+- **Words without tokens** are skipped. `ko-dic` removes particles such as `에서` when they stand alone.
+- **A query of Korean initials** is matched as literal text.
+
+Substring fields always compare the term as typed, including its punctuation.
 
 ### Boolean queries
 
@@ -218,7 +275,7 @@ Each node has one form. Use a nonempty `and` or `or` array, a single child under
 
 | Mode | Meaning after text normalization |
 | --- | --- |
-| `all` (default) | Every whitespace-separated term must match. Each term can match a different selected field using its configured search type. |
+| `all` (default) | Every whitespace-separated term must match. Each term can match a different selected field using its configured search type. A term that every selected full-text field would [skip](#matching-and-ranking) is not required. |
 | `any` | At least one such term must match. |
 | `phrase` | One field contains the whole text as a contiguous substring, including spaces and punctuation. |
 | `prefix` | One field starts with the whole text. This tests the beginning of the field. |
@@ -257,15 +314,15 @@ Use a single `{"field":"tags","op":"eq","value":"graph"}` test or nest tests und
 | --- | --- | --- |
 | `eq`, `ne` | One scalar or `null` | Equality or its complement. Equality tests array membership for a scalar. `eq` with `null` means no indexed value. |
 | `exists` | Boolean | `true` requires at least one indexed value. `false` matches a missing field, `null` or an empty array. |
-| `between` | `[low, high]` | A single integer in the inclusive range. Both bounds must be signed 64-bit integers with `low <= high`. |
+| `between` | `[low, high]` | A single number in the inclusive range, with `low <= high`. |
 | `nin` | A nonempty array | None of the listed scalars, including when the field has no values. |
 | `in` | A nonempty array | At least one of the supplied values. |
 | `all` | A nonempty array | Every supplied value. |
-| `gt`, `gte`, `lt`, `lte` | A signed 64-bit integer | A single integer field satisfying the comparison. Arrays do not participate in range comparisons. |
+| `gt`, `gte`, `lt`, `lte` | A number | A single number satisfying the comparison. Arrays do not participate in range comparisons. |
 
-Scalars are booleans, signed 64-bit integers and strings up to 1,024 bytes. Equality preserves type and case, so `7`, `"7"` and `"Seven"` are distinct. Filter fields accept one scalar or an array of at most 256 scalars per document. Missing or null fields have no filter values.
+Scalars are booleans, numbers and strings up to 1,024 bytes. Integers must fit a signed 64-bit integer. Decimals are compared as 64-bit floating point values, and `3.0` equals `3`. An integer keeps its full precision when compared with a decimal. [Format 1 indexes](operations.md#index-formats) accept only integers. Equality preserves type and case, so `7`, `"7"` and `"Seven"` are distinct. Filter fields accept one scalar or an array of at most 256 scalars per document. Missing or null fields have no filter values.
 
-Sort fields accept single scalars. Use `field:asc` or `field:desc`. Ascending order places booleans before integers, then strings in lexicographic order. Missing and null values come last in either direction.
+Sort fields accept single scalars. Use `field:asc` or `field:desc`. Ascending order places booleans before numbers, then strings in lexicographic order. Missing and null values come last in either direction.
 
 ## Multi-search
 
@@ -279,7 +336,7 @@ printf 'Authorization: Bearer %s\n' "$READER_KEY" |
     ]}'
 ```
 
-Submit 1–10 searches. Each entry adds `index` to a regular search request. TextQ authorizes all indexes before running the searches sequentially. The response contains one result per query in input order. The second example skips its only match. If any query fails, the request returns an error without partial results. Separate searches can see different snapshots.
+Submit 1–10 searches. Each entry adds `index` to a regular search request. TextQ authorizes all indexes before running the searches sequentially. The response contains one result per query in input order. The second example skips its only match. If any query fails, the request returns an error without partial results. Input errors start with the position of the query, for example `queries[1]: `. A misspelled option is an error, as in a single search. Separate searches can see different snapshots.
 
 For admin requests, `X-TextQ-Cache` lists each query's status in input order, for example `redis,memory`.
 
@@ -314,7 +371,7 @@ A delete records a versioned tombstone even when the document has never arrived.
 
 ## Delete a batch
 
-Use this endpoint for several deletions or for IDs that a URL parser could change, such as `..` and `a/b`. Send the literal string form of each primary key in `id`, even for numeric keys. Use `version` for the deletion revision.
+Use this endpoint for several deletions or for IDs that a URL parser could change, such as `..` and `a/b`. Send each primary key in `id` without URL encoding. A string and an integer such as `"7"` and `7` name the same document. Use `version` for the deletion revision.
 
 ```sh
 printf 'Authorization: Bearer %s\n' "$TEXTQ_MASTER_KEY" |
@@ -332,21 +389,44 @@ printf 'Authorization: Bearer %s\n' "$TEXTQ_MASTER_KEY" |
   curl -fsS -H @- -X POST "$URL/indexes/problems/optimize"
 ```
 
-Send an empty body. A successful call returns `{"status":"ok"}`. This operation compacts files and updates search indexes. Changes are searchable before optimization. Run it after bulk loads or when accumulated updates affect performance. Optimization preserves older table versions.
+Send an empty body. A successful call returns `{"status":"ok"}`. This operation compacts files, updates search indexes and rebuilds any that [`stats`](#list-inspect-and-drop-indexes) reports as `outdated`. Changes are searchable before optimization. Run it after bulk loads or when accumulated updates affect performance.
+
+Every change leaves an older table version behind, and its files keep using storage. Optimization preserves them by default. Add `?olderThanHours=N` to remove versions older than `N` hours, at least 1.
+
+```sh
+printf 'Authorization: Bearer %s\n' "$TEXTQ_MASTER_KEY" |
+  curl -fsS -H @- -X POST "$URL/indexes/problems/optimize?olderThanHours=168"
+```
+
+The response adds what was removed, for example `{"status":"ok","pruned":{"versions":12,"bytes":48213}}`. See [removing old versions](operations.md#removing-old-versions) before choosing an age.
 
 ## Errors and retries
 
-TextQ application errors use a JSON object such as `{"error":"index already exists"}`. Inspect the HTTP status first. The router or a proxy may send plain text for malformed URLs, invalid query parameters or unsupported methods. To inspect a failure with `curl`, replace `-fsS` with `-sS -i`.
+Every TextQ error is a JSON object such as `{"error":"index already exists","code":"index_exists"}`. Use the HTTP status and `code` in programs. The `error` text is for people and can change. A proxy in front of TextQ may send its own format. To inspect a failure with `curl`, replace `-fsS` with `-sS -i`.
 
-| Status | Likely cause | Next step |
-| --- | --- | --- |
-| 400 | Invalid JSON, media type, body size, schema, query or version. | Check the payload and limits above. |
-| 401 | Missing or unrecognized bearer key. | Check the header and configured key. |
-| 403 | The key lacks permission for this operation or index. | Check the key's role and every requested index. |
-| 404 | Index or route missing. | Verify the route and index name. |
-| 409 | Existing index, incompatible primary key or duplicate legacy IDs. | Inspect the definition. For legacy conflicts, follow the [upgrade guidance](operations.md#upgrading-older-tables). |
-| 500 | Internal search or storage failure. | Check server logs. Verify the state before replaying writes. |
-| 501 | The storage backend failed the conditional creation check. | Use storage with atomic conditional object creation. |
-| 503 | Busy process, write contention, initial indexing or unavailable dictionary. | Honor `Retry-After: 1`. For persistent failures, check the dictionary or finish index initialization. |
+| Status | Code | Cause | Next step |
+| --- | --- | --- | --- |
+| 400 | `invalid_request` | Invalid JSON, media type, schema, query or version. | Check the payload and limits above. |
+| 401 | `unauthorized` | Missing or unrecognized bearer key. | Check the header and configured key. |
+| 403 | `forbidden` | The key lacks permission for this operation or index. | Check the key's role and every requested index. |
+| 404 | `index_not_found`, `document_not_found`, `route_not_found` | The index, document or route is missing. | Verify the names. A reader also gets `document_not_found` for a document it may not see. |
+| 405 | `method_not_allowed` | The route exists but not with this method. | Check the method. |
+| 408 | `body_timeout` | The body did not arrive in time. | Send smaller batches or use a faster connection. |
+| 409 | `index_exists` | The name is taken. | Inspect the definition. |
+| 409 | `conflict` | Incompatible primary key or duplicate legacy IDs. | Follow the [upgrade guidance](operations.md#upgrading-older-tables). |
+| 413 | `body_too_large` | The body exceeds 1 MiB for searches or 8 MiB otherwise. | Split the batch. |
+| 500 | `internal` | Internal search or storage failure. | Check server logs. Verify the state before replaying writes. |
+| 501 | `unsafe_storage` | The storage backend failed the conditional creation check. | Use storage with atomic conditional object creation. |
+| 503 | `busy` | The process has no free request slot. | Retry with backoff or add instances. |
+| 503 | `write_contention`, `index_initializing`, `index_replaced` | Another write or the first index build is in progress, or a peer recreated the index. | Retry with the same document versions. |
+| 503 | `embedding_unavailable` | The embedding endpoint failed while encoding documents. Nothing was written. | Retry with the same document versions. |
+| 503 | `storage_unavailable` | The readiness check could not reach storage. | Check storage and credentials. |
+| 503 | `server_misconfigured` | The dictionary is missing, or a search profile does not match the index. Retries do not help. | Ask the operator to check the server log. |
 
-Each process admits up to 16 concurrent authenticated requests. Use bounded retries with backoff for transient errors. Keep versions unchanged when replaying batches or deletes. For repeated initialization errors, an administrator can retry the first batch or call `optimize`.
+Every 503 includes `Retry-After: 1`. Use bounded retries with backoff. Keep versions unchanged when replaying batches or deletes. If `index_initializing` persists, an administrator can retry the first batch or call `optimize`.
+
+### Concurrency and timeouts
+
+Each process works on up to 16 reader requests and, separately, up to 16 writer and administrator requests. Heavy search traffic therefore cannot block ingestion or management. Receiving a body does not take one of these slots. A process receives up to 128 reader bodies for up to 10 seconds each, and 32 writer and administrator bodies for up to 60 seconds each. Above these limits it answers `busy` at once.
+
+A write, a deletion or an optimization continues after the client disconnects. If you did not receive the response, retry with the same versions.

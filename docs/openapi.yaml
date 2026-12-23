@@ -8,8 +8,9 @@ info:
   description: >-
     Search JSON documents in LanceDB. Use the admin key for management.
     Use separate reader and writer keys scoped to the requested indexes.
-    JSON bodies are limited to 8 MiB. The server also checks UTF-8 byte
-    limits, field names, and the index-specific document shape.
+    Search bodies are limited to 1 MiB and other JSON bodies to 8 MiB. The
+    server also checks UTF-8 byte limits, field names, and the index-specific
+    document shape.
 externalDocs:
   description: HTTP examples and ranking rules
   url: https://github.com/seo-rii/lancedb-textq/blob/main/docs/api.md
@@ -20,6 +21,7 @@ security:
   - bearer: []
 tags:
   - name: Health
+    description: Probes and process metrics
   - name: Indexes
   - name: Documents
   - name: Search
@@ -34,7 +36,81 @@ paths:
       responses:
         '200':
           $ref: '#/components/responses/Ok'
+  /ready:
+    get:
+      tags: [Health]
+      operationId: ready
+      summary: Check that storage answers
+      description: >-
+        The server repeats the storage check at most every five seconds. It opens
+        no index.
+      security: []
+      responses:
+        '200':
+          description: Storage answers
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: {type: string, const: ready}
+              example: {status: ready}
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /metrics:
+    get:
+      tags: [Health]
+      operationId: metrics
+      summary: Read the counters of this process
+      description: Requires the admin key. Labels never contain index names, IDs, queries or keys.
+      responses:
+        '200':
+          description: Prometheus text format
+          content:
+            text/plain:
+              schema: {type: string}
+              example: |
+                # TYPE textq_active_requests gauge
+                textq_active_requests{lane="reader"} 0
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /indexes:
+    get:
+      tags: [Indexes]
+      operationId: listIndexes
+      summary: List all indexes in alphabetical order
+      description: Requires the admin key.
+      responses:
+        '200':
+          description: Index names
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [indexes]
+                properties:
+                  indexes:
+                    type: array
+                    items:
+                      type: object
+                      required: [name]
+                      properties:
+                        name:
+                          $ref: '#/components/schemas/IndexName'
+              example: {indexes: [{name: problems}]}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+        '500':
+          $ref: '#/components/responses/Internal'
     post:
       tags: [Indexes]
       operationId: createIndex
@@ -74,8 +150,12 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '408':
+          $ref: '#/components/responses/BodyTimeout'
         '409':
           $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/BodyTooLarge'
         '501':
           $ref: '#/components/responses/UnsupportedStorage'
         '503':
@@ -97,6 +177,59 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Index'
+        '400':
+          $ref: '#/components/responses/Invalid'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+        '500':
+          $ref: '#/components/responses/Internal'
+    delete:
+      tags: [Indexes]
+      operationId: dropIndex
+      summary: Permanently remove an index
+      description: >-
+        Requires the admin key. Removes documents, deletion records and history
+        without confirmation. It cannot be undone.
+      parameters:
+        - $ref: '#/components/parameters/Index'
+      responses:
+        '200':
+          $ref: '#/components/responses/Ok'
+        '400':
+          $ref: '#/components/responses/Invalid'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '501':
+          $ref: '#/components/responses/UnsupportedStorage'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /indexes/{index}/stats:
+    get:
+      tags: [Indexes]
+      operationId: indexStats
+      summary: Count documents and describe the stored search indexes
+      description: Requires the admin key.
+      parameters:
+        - $ref: '#/components/parameters/Index'
+      responses:
+        '200':
+          description: Statistics of the current table version
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Stats'
         '400':
           $ref: '#/components/responses/Invalid'
         '401':
@@ -166,8 +299,12 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '408':
+          $ref: '#/components/responses/BodyTimeout'
         '409':
           $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/BodyTooLarge'
         '501':
           $ref: '#/components/responses/UnsupportedStorage'
         '503':
@@ -204,13 +341,16 @@ paths:
                     additionalProperties: false
                     properties:
                       id:
-                        type: string
-                        minLength: 1
-                        maxLength: 256
-                        pattern: '\S'
                         description: >-
-                          Literal string form of the primary key, up to 256 UTF-8
-                          bytes with no control characters. No URL encoding.
+                          Primary key without URL encoding. An integer and its
+                          string form name the same document. Strings use up to
+                          256 UTF-8 bytes with no control characters.
+                        anyOf:
+                          - type: string
+                            minLength: 1
+                            maxLength: 256
+                            pattern: '\S'
+                          - type: integer
                       version:
                         $ref: '#/components/schemas/Version'
             example:
@@ -233,8 +373,12 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '408':
+          $ref: '#/components/responses/BodyTimeout'
         '409':
           $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/BodyTooLarge'
         '501':
           $ref: '#/components/responses/UnsupportedStorage'
         '503':
@@ -242,6 +386,35 @@ paths:
         '500':
           $ref: '#/components/responses/Internal'
   /indexes/{index}/documents/{id}:
+    get:
+      tags: [Documents]
+      operationId: getDocument
+      summary: Read one document
+      description: >-
+        Requires a reader key for this index or the admin key. A missing, deleted or
+        inaccessible document returns the same 404 response.
+      parameters:
+        - $ref: '#/components/parameters/Index'
+        - $ref: '#/components/parameters/DocumentId'
+      responses:
+        '200':
+          description: The stored document, without an internal _vector
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Document'
+        '400':
+          $ref: '#/components/responses/Invalid'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+        '500':
+          $ref: '#/components/responses/Internal'
     delete:
       tags: [Documents]
       operationId: deleteDocument
@@ -252,12 +425,7 @@ paths:
         to restore it. For IDs that are hard to encode, use the batch deletion endpoint.
       parameters:
         - $ref: '#/components/parameters/Index'
-        - name: id
-          in: path
-          required: true
-          description: URL-encode the string form of the primary key as one path segment.
-          schema: {type: string, minLength: 1, maxLength: 256}
-          example: p1
+        - $ref: '#/components/parameters/DocumentId'
         - name: version
           in: query
           required: true
@@ -293,12 +461,37 @@ paths:
       tags: [Indexes]
       operationId: optimizeIndex
       summary: Compact data files and refresh search indexes
-      description: Requires the admin key. Previous table versions are retained.
+      description: >-
+        Requires the admin key. Also rebuilds full-text indexes from earlier releases
+        that omit long words. Previous table versions are retained unless
+        olderThanHours is set.
       parameters:
         - $ref: '#/components/parameters/Index'
+        - name: olderThanHours
+          in: query
+          description: >-
+            Also remove table versions older than this many hours. The current version
+            always stays. Removed versions cannot be restored.
+          schema: {type: integer, minimum: 1, maximum: 4294967295}
+          example: 168
       responses:
         '200':
-          $ref: '#/components/responses/Ok'
+          description: Optimization finished
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: {type: string, const: ok}
+                  pruned:
+                    type: object
+                    description: Only present with olderThanHours.
+                    required: [versions, bytes]
+                    properties:
+                      versions: {type: integer, minimum: 0}
+                      bytes: {type: integer, minimum: 0}
+              example: {status: ok, pruned: {versions: 12, bytes: 48213}}
         '400':
           $ref: '#/components/responses/Invalid'
         '401':
@@ -394,6 +587,10 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '408':
+          $ref: '#/components/responses/BodyTimeout'
+        '413':
+          $ref: '#/components/responses/BodyTooLarge'
         '503':
           $ref: '#/components/responses/Unavailable'
         '500':
@@ -453,6 +650,10 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '408':
+          $ref: '#/components/responses/BodyTimeout'
+        '413':
+          $ref: '#/components/responses/BodyTooLarge'
         '503':
           $ref: '#/components/responses/Unavailable'
         '500':
@@ -471,6 +672,13 @@ components:
       schema:
         $ref: '#/components/schemas/IndexName'
       example: problems
+    DocumentId:
+      name: id
+      in: path
+      required: true
+      description: URL-encode the string form of the primary key as one path segment.
+      schema: {type: string, minLength: 1, maxLength: 256}
+      example: p1
   schemas:
     IndexName:
       type: string
@@ -592,11 +800,13 @@ components:
           enum: [simple, ko-dic]
           default: simple
           description: ko-dic requires the Korean dictionary on every server.
-    Int64:
-      type: integer
-      format: int64
+    Number:
+      type: number
       minimum: -9223372036854775808
       maximum: 9223372036854775807
+      description: >-
+        Integers must fit 64 bits. Decimals are compared as 64-bit floating point
+        values. Indexes in format 1 accept only integers.
     Version:
       type: integer
       format: int64
@@ -608,6 +818,7 @@ components:
       required: [_version]
       minProperties: 2
       description: >-
+        TextQ returns the exact number text and key order that it received.
         Include the configured primary key (id by default) as an integer or a
         nonblank string of up to 256 UTF-8 bytes. Its string form identifies the
         document. Searchable fields are strings. By default, hits include the
@@ -625,13 +836,52 @@ components:
       properties:
         applied: {type: integer, minimum: 0}
         ignored: {type: integer, minimum: 0}
+    Stats:
+      type: object
+      required: [documents, tombstones, version, format, ready, indexes]
+      properties:
+        documents: {type: integer, minimum: 0, description: Live documents.}
+        tombstones: {type: integer, minimum: 0, description: Recorded deletions.}
+        version: {type: integer, minimum: 1, description: Current table version.}
+        format:
+          type: integer
+          enum: [1, 2]
+          description: Format 2 adds decimal filters and full-width matching.
+        ready:
+          type: boolean
+          description: Whether every search index exists. An empty index is ready.
+        indexes:
+          type: array
+          items:
+            type: object
+            required: [column, type, indexedRows, unindexedRows, outdated]
+            properties:
+              column: {type: string, description: Internal column name.}
+              type: {type: string, examples: [FTS]}
+              indexedRows: {type: [integer, 'null'], minimum: 0}
+              unindexedRows:
+                type: [integer, 'null']
+                minimum: 0
+                description: Rows that searches scan until the next optimization.
+              sizeBytes: {type: integer, minimum: 0, description: Omitted if unknown.}
+              outdated:
+                type: boolean
+                description: True if a full-text index omits long words until optimization.
+      example:
+        documents: 3
+        tombstones: 0
+        version: 9
+        format: 2
+        ready: true
+        indexes:
+          - {column: body1, type: FTS, indexedRows: 3, unindexedRows: 0, outdated: false}
     Scalar:
       description: Strings are limited to 1024 UTF-8 bytes. Equality preserves type and case.
       oneOf:
         - type: string
           maxLength: 1024
         - type: boolean
-        - $ref: '#/components/schemas/Int64'
+        - $ref: '#/components/schemas/Number'
     Filter:
       description: >-
         Only declared filterable fields are allowed. The complete expression
@@ -686,11 +936,11 @@ components:
             op: {type: string, const: between}
             value:
               type: array
-              description: Inclusive integer bounds in ascending order. Only single integers match.
+              description: Inclusive bounds in ascending order. Only single numbers match.
               minItems: 2
               maxItems: 2
               items:
-                $ref: '#/components/schemas/Int64'
+                $ref: '#/components/schemas/Number'
         - type: object
           required: [field, op, value]
           additionalProperties: false
@@ -712,7 +962,7 @@ components:
               $ref: '#/components/schemas/Field'
             op: {type: string, enum: [gt, gte, lt, lte]}
             value:
-              $ref: '#/components/schemas/Int64'
+              $ref: '#/components/schemas/Number'
     Clauses:
       type: array
       minItems: 1
@@ -870,7 +1120,7 @@ components:
           description: Distinct sortable fields in priority order. Missing values always come last.
           items:
             type: string
-            pattern: '^[^:]+:(asc|desc)$'
+            pattern: '^.+:(asc|desc)$'
         attributesToRetrieve:
           type: array
           minItems: 1
@@ -950,9 +1200,13 @@ components:
           description: Only present for hybrid requests. Unavailable means lexical results after an embedding failure.
     Error:
       type: object
-      required: [error]
+      required: [error, code]
       properties:
-        error: {type: string}
+        error: {type: string, description: Text for people. It can change.}
+        code:
+          type: string
+          description: Stable identifier. New codes can appear.
+          examples: [invalid_request, index_not_found, busy]
   responses:
     Ok:
       description: Success
@@ -970,10 +1224,24 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/Error'
-        text/plain:
-          schema: {type: string}
+          example: {error: 'documents[3]: missing primary key', code: invalid_request}
+    BodyTimeout:
+      description: The body did not arrive in time, with code body_timeout
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    BodyTooLarge:
+      description: The body exceeds the limit of this route, with code body_too_large
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
     Unauthorized:
       description: Missing or invalid bearer key
+      headers:
+        WWW-Authenticate:
+          schema: {type: string, const: Bearer}
       content:
         application/json:
           schema:
@@ -985,13 +1253,17 @@ components:
           schema:
             $ref: '#/components/schemas/Error'
     NotFound:
-      description: The requested index does not exist
+      description: >-
+        The index does not exist, with code index_not_found, or the document is
+        missing or inaccessible, with code document_not_found
       content:
         application/json:
           schema:
             $ref: '#/components/schemas/Error'
     Conflict:
-      description: An index already exists or legacy data needs migration
+      description: >-
+        An index already exists, with code index_exists, or legacy data needs
+        migration, with code conflict
       content:
         application/json:
           schema:
@@ -1003,7 +1275,10 @@ components:
           schema:
             $ref: '#/components/schemas/Error'
     Unavailable:
-      description: Busy process, write conflict, index initialization or missing dictionary
+      description: >-
+        Temporary failure, with code busy, write_contention, index_initializing,
+        index_replaced, embedding_unavailable or storage_unavailable. Only
+        server_misconfigured needs the operator, and retries do not help.
       headers:
         Retry-After:
           description: Suggested delay in seconds
