@@ -10,8 +10,9 @@ use std::{
 
 use arrow_array::{RecordBatchIterator, StringArray};
 use futures::TryStreamExt;
+use lance_core::cache::CacheBackend;
 use lancedb::{
-    Connection, Table,
+    Connection, Session, Table,
     index::{Index, IndexConfig, IndexType},
     query::{ExecutableQuery, QueryBase, Select},
     table::{CompactionOptions, OptimizeAction},
@@ -24,6 +25,7 @@ use crate::{
     document::{self, RawDocument, Row},
     encryption::{EncryptionConfig, Storage},
     error::{self, Error, Result},
+    index_cache::{IndexCache, IndexCaches},
     maintenance::Schedule,
     model::{self, Config, Tombstone, WriteStats},
     profiles::{Profile, SearchProfiles},
@@ -31,6 +33,14 @@ use crate::{
 };
 
 const TABLE_PREFIX: &str = "textq_";
+
+async fn connect(uri: &str, session: Arc<Session>) -> lancedb::Result<Connection> {
+    lancedb::connect(uri)
+        .session(session)
+        .read_consistency_interval(Duration::ZERO)
+        .execute()
+        .await
+}
 
 // Lance retries row conflicts itself. A concurrent schema/index change can
 // instead require planning the entire operation again on a fresh snapshot.
@@ -93,6 +103,7 @@ pub struct Store {
     db: Connection,
     profiles: SearchProfiles,
     open: RwLock<HashMap<String, Arc<Collection>>>,
+    caches: IndexCaches,
     storage: Storage,
 }
 
@@ -101,6 +112,7 @@ pub struct Collection {
     pub profile: Arc<Profile>,
     layout: Layout,
     table: Table,
+    cache: Arc<IndexCache>,
     writer: Mutex<()>,
     maintenance: Mutex<()>,
     pub schedule: Schedule,
@@ -156,12 +168,10 @@ impl Store {
         encryption: &EncryptionConfig,
         profiles: SearchProfiles,
     ) -> anyhow::Result<Self> {
-        let db = lancedb::connect(uri)
-            .read_consistency_interval(Duration::ZERO)
-            .execute()
-            .await?;
+        let caches = IndexCaches::new();
         Ok(Self {
-            db,
+            db: connect(uri, caches.open().1).await?,
+            caches,
             profiles,
             open: RwLock::new(HashMap::new()),
             storage: Storage::open(uri, encryption).await?,
@@ -254,6 +264,8 @@ impl Store {
         if open.get(name).is_some_and(|c| Arc::ptr_eq(c, stale)) {
             open.remove(name);
         }
+        drop(open);
+        stale.cache.clear().await;
     }
 
     /// Whether storage answers. This reads one small object and creates nothing.
@@ -276,8 +288,10 @@ impl Store {
             }
             self.forget(name, &index).await;
         }
-        let table = self
-            .db
+        // LanceDB takes the session from the connection, never from the read parameters.
+        let (cache, session) = self.caches.open();
+        let table = connect(self.db.uri(), session)
+            .await?
             .open_table(format!("{TABLE_PREFIX}{name}"))
             .lance_read_params(lancedb::table::ReadParams {
                 store_options: self.storage.params(),
@@ -303,7 +317,7 @@ impl Store {
                 "embedding profile unusable"
             );
         }
-        let collection = Arc::new(Collection::new(config, table, profile, identity)?);
+        let collection = Arc::new(Collection::new(config, table, cache, profile, identity)?);
         let mut open = self.open.write().await;
         Ok(open.entry(name.to_owned()).or_insert(collection).clone())
     }
@@ -313,6 +327,7 @@ impl Collection {
     fn new(
         config: Config,
         table: Table,
+        cache: Arc<IndexCache>,
         profile: Arc<Profile>,
         identity: HashMap<String, String>,
     ) -> Result<Self> {
@@ -321,6 +336,7 @@ impl Collection {
             config,
             profile,
             table,
+            cache,
             writer: Mutex::new(()),
             maintenance: Mutex::new(()),
             schedule: Schedule::default(),
@@ -350,6 +366,11 @@ impl Collection {
         if snapshot.schema().await?.metadata() != &self.identity {
             self.stale.store(true, Ordering::Release);
             return Err(Error::replaced());
+        }
+        if let Some(dataset) = snapshot.dataset() {
+            let dataset = dataset.get().await?;
+            let followed = self.cache.follow(&dataset).await;
+            followed.map_err(lancedb::Error::from)?;
         }
         Ok(snapshot)
     }
@@ -620,6 +641,8 @@ impl Collection {
                 .optimize(OptimizeAction::Index(Default::default()))
         })
         .await?;
+        // Release the replaced indexes now, even if no search follows on this server.
+        self.current().await?;
         compacted
     }
 
@@ -700,6 +723,7 @@ mod tests {
     use arrow_array::RecordBatch;
     use arrow_schema::{DataType, Field, Schema};
     use axum::{http::StatusCode, response::IntoResponse};
+    use lance_index::scalar::FullTextSearchQuery;
     use serde_json::json;
     use tempfile::TempDir;
 
@@ -788,6 +812,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn replaced_indexes_leave_the_cache() {
+        let dir = TempDir::new().unwrap();
+        let config = |name: &str| {
+            serde_json::from_value(json!({
+                "name":name, "searchableAttributes":[{"field":"body","type":"fulltext"}]
+            }))
+            .unwrap()
+        };
+        let store = connect(&dir).await;
+        store.create(config("items")).await.unwrap();
+        store.create(config("other")).await.unwrap();
+        let write = async |index: &Collection, version: i64| {
+            let doc = json!({"id":"a","_version":version,"body":"graph"}).to_string();
+            let docs = vec![serde_json::from_str(&doc).unwrap()];
+            index.upsert(docs).await.unwrap();
+        };
+        let search = async |table: &Table| {
+            let query = FullTextSearchQuery::new("graph".to_owned());
+            let query = query.with_column(columns::body(0)).unwrap();
+            let rows = table.query().full_text_search(query).execute().await;
+            let batches: Vec<_> = rows.unwrap().try_collect().await.unwrap();
+            assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+        };
+        let writer = store.get("items").await.unwrap();
+        let other = store.get("other").await.unwrap();
+        write(&writer, 1).await;
+        write(&other, 1).await;
+        search(&other.snapshot().await.unwrap()).await;
+        let untouched = other.cache.num_entries().await;
+        assert_ne!(untouched, 0);
+        // A server that only searches follows the changes of another one.
+        let reader = connect(&dir).await.get("items").await.unwrap();
+        let mut sizes = Vec::new();
+        for version in 2..6 {
+            let old = reader.snapshot().await.unwrap();
+            write(&writer, version).await;
+            store.optimize(&writer, None).await.unwrap();
+            search(&writer.snapshot().await.unwrap()).await;
+            search(&reader.snapshot().await.unwrap()).await;
+            sizes.push((
+                writer.cache.num_entries().await,
+                reader.cache.num_entries().await,
+            ));
+            // A search that already runs can still finish on its own version.
+            search(&old).await;
+        }
+        assert_eq!(sizes[1], sizes[3], "{sizes:?}");
+        assert_eq!(other.cache.num_entries().await, untouched);
+        store.drop_index("other").await.unwrap();
+        assert_eq!(other.cache.num_entries().await, 0);
+    }
+
+    #[tokio::test]
     async fn optimize_replaces_indexes_that_drop_long_words() {
         let dir = TempDir::new().unwrap();
         let collection = legacy_table(&dir, 1).await;
@@ -809,7 +886,6 @@ mod tests {
             indexes.into_iter().find(|i| i["type"] == "FTS").unwrap()
         };
         let find = async || {
-            use lance_index::scalar::FullTextSearchQuery;
             let snapshot = collection.snapshot().await.unwrap();
             let query = FullTextSearchQuery::new(word.clone())
                 .with_column(body.clone())

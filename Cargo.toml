@@ -27,6 +27,7 @@ chrono = { version = "0.4", default-features = false, features = ["std"] }
 futures = "0.3"
 hex = "0.4"
 indexmap = { version = "2", features = ["serde"] }
+lance = { version = "=15.0.0", default-features = false }
 lance-core = "=15.0.0"
 lance-index = "=15.0.0"
 lance-io = { version = "=15.0.0", default-features = false }

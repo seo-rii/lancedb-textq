@@ -12,6 +12,7 @@ mod env;
 mod error;
 mod facets;
 mod filter;
+mod index_cache;
 mod ingest;
 mod lease;
 mod maintenance;
