@@ -6,7 +6,7 @@ use std::{env, fs::File, io::Read, sync::Arc};
 use anyhow::{Context, ensure};
 use aws_lc_rs::aead::{AES_256_GCM_SIV, Aad, NONCE_LEN, Nonce, RandomizedNonceKey};
 use bytes::Bytes;
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use lance_io::object_store::{
     ChainedWrappingObjectStore, ObjectStore, ObjectStoreParams, WrappingObjectStore,
 };
@@ -347,6 +347,12 @@ impl Storage {
             })
             .await
             .copied()
+    }
+
+    pub async fn has_versions(&self, table: &str) -> Result<bool> {
+        let versions = self.base.clone().join(table).join("_versions");
+        let first = self.raw.inner.list(Some(&versions)).next().await;
+        Ok(first.transpose().map_err(Error::internal)?.is_some())
     }
 
     /// Claim the maintenance of an index. The object is not encrypted and holds no data.

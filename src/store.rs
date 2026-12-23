@@ -10,8 +10,9 @@ use std::{
 
 use arrow_array::{RecordBatch, RecordBatchIterator, StringArray};
 use futures::{
-    TryStreamExt,
+    StreamExt, TryStreamExt,
     future::{Either, ready, select},
+    stream,
 };
 use lance::Dataset;
 use lance_core::cache::CacheBackend;
@@ -22,10 +23,11 @@ use lancedb::{
     table::{CompactionOptions, OptimizeAction},
 };
 use serde::Serialize;
-use tokio::sync::{Mutex, OnceCell, RwLock};
+use tokio::sync::{Mutex, MutexGuard, OnceCell, RwLock};
 
 use crate::{
     columns::{self, DOC_KEY},
+    commit::{self, SameTable},
     document::{self, RawDocument, Row},
     encryption::{EncryptionConfig, Storage},
     error::{self, Error, Result},
@@ -39,6 +41,8 @@ use crate::{
 };
 
 const TABLE_PREFIX: &str = "textq_";
+/// Lance has no type of its own for this error.
+const INDEX_EXISTS: &str = "already exists, please specify a different name";
 
 async fn connect(uri: &str, session: Arc<Session>) -> lancedb::Result<Connection> {
     lancedb::connect(uri).session(session).execute().await
@@ -105,10 +109,13 @@ pub struct Collection {
     writer: Mutex<()>,
     waiting: Queue,
     maintenance: Mutex<()>,
+    /// Held by the one request that waits for the maintenance lock.
+    next: Mutex<()>,
     pub schedule: Schedule,
     keyed: OnceCell<()>,
     ready: OnceCell<()>,
     identity: HashMap<String, String>,
+    same: Arc<SameTable>,
     stale: AtomicBool,
     /// Asking storage for the latest revision takes about as long as a search.
     remote: bool,
@@ -196,13 +203,29 @@ impl Store {
                 format!("{TABLE_PREFIX}{}", config.name),
                 Layout::new(&config)?.unique(),
             )
-            .write_options(crate::create::options(self.db.uri(), self.storage.params()).await?)
+            .write_options(commit::options(self.db.uri(), self.storage.params()).await?)
             .execute()
             .await?;
         Ok(())
     }
 
     pub async fn list(&self) -> Result<Vec<String>> {
+        // A write that was still running during a drop can leave files behind. Without a
+        // version they are no index.
+        let exists = async |name: String| {
+            let table = format!("{TABLE_PREFIX}{name}.lance");
+            let exists = self.storage.has_versions(&table).await?;
+            Ok::<_, Error>(exists.then_some(name))
+        };
+        stream::iter(self.names().await?)
+            .map(exists)
+            .buffered(16)
+            .try_filter_map(|name| ready(Ok(name)))
+            .try_collect()
+            .await
+    }
+
+    async fn names(&self) -> Result<Vec<String>> {
         let names = self.db.table_names().execute().await?;
         Ok(names
             .iter()
@@ -218,19 +241,18 @@ impl Store {
         self.storage.writable().await?;
         // Object stores accept the deletion of a missing prefix. Do not open the
         // index either, so that a damaged one can still be removed.
-        if !self.list().await?.iter().any(|existing| existing == name) {
+        if !self.names().await?.iter().any(|existing| existing == name) {
             return Err(Error::index_not_found());
         }
         // Wait for changes in this process. A peer notices on its next request.
         let open = self.open.read().await.get(name).cloned();
         let _guard = match &open {
-            Some(collection) => Some((
-                collection.maintenance.lock().await,
-                collection.writer.lock().await,
-            )),
+            Some(collection) => {
+                Some((collection.maintain().await?, collection.writer.lock().await))
+            }
             None => None,
         };
-        // An optimization elsewhere would commit the old data into a new index.
+        // An optimization elsewhere would only notice at its next commit.
         let Some(lease) = self.storage.lease(name).await? else {
             return Err(Error::optimizing());
         };
@@ -245,8 +267,13 @@ impl Store {
     /// Compact files and bring every index up to date. With a minimum, do so only if
     /// that many rows are missing from a search index and nobody else is at it.
     pub async fn optimize(&self, index: &Collection, minimum: Option<u64>) -> Result<Optimized> {
+        let outcome = self.run_optimize(index, minimum).await;
+        index.confirm(outcome).await
+    }
+
+    async fn run_optimize(&self, index: &Collection, minimum: Option<u64>) -> Result<Optimized> {
         let _guard = match minimum {
-            None => index.maintenance.lock().await,
+            None => index.maintain().await?,
             Some(minimum) => {
                 let Ok(guard) = index.maintenance.try_lock() else {
                     return Ok(Optimized::Busy);
@@ -298,11 +325,13 @@ impl Store {
         }
         // LanceDB takes the session from the connection, never from the read parameters.
         let (cache, session) = self.caches.open();
+        let same = SameTable::new(self.db.uri()).await?;
         let table = connect(self.db.uri(), session)
             .await?
             .open_table(format!("{TABLE_PREFIX}{name}"))
             .lance_read_params(lancedb::table::ReadParams {
                 store_options: self.storage.params(),
+                commit_handler: Some(same.clone()),
                 ..Default::default()
             })
             .execute()
@@ -331,6 +360,7 @@ impl Store {
             cache,
             profile,
             identity,
+            same,
             self.remote,
         )?);
         let mut open = self.open.write().await;
@@ -345,6 +375,7 @@ impl Collection {
         cache: Arc<IndexCache>,
         profile: Arc<Profile>,
         identity: HashMap<String, String>,
+        same: Arc<SameTable>,
         remote: bool,
     ) -> Result<Self> {
         Ok(Self {
@@ -356,10 +387,12 @@ impl Collection {
             writer: Mutex::new(()),
             waiting: Queue::default(),
             maintenance: Mutex::new(()),
+            next: Mutex::new(()),
             schedule: Schedule::default(),
             keyed: OnceCell::new(),
             ready: OnceCell::new(),
             identity,
+            same,
             stale: AtomicBool::new(false),
             remote,
             steady: AtomicBool::new(false),
@@ -368,6 +401,15 @@ impl Collection {
 
     pub fn is_stale(&self) -> bool {
         self.stale.load(Ordering::Acquire)
+    }
+
+    /// Wait for maintenance in this process to end. The first request that waits also covers
+    /// the others, and they would only take slots from writers.
+    async fn maintain(&self) -> Result<MutexGuard<'_, ()>> {
+        let Ok(_next) = self.next.try_lock() else {
+            return Err(Error::optimizing());
+        };
+        Ok(self.maintenance.lock().await)
     }
 
     /// Move the handle to the latest revision. Another process can drop this index and
@@ -391,6 +433,7 @@ impl Collection {
             self.stale.store(true, Ordering::Release);
             return Err(Error::replaced());
         }
+        self.same.confirm(dataset.manifest_location());
         let followed = self.cache.follow(&dataset).await;
         followed.map_err(lancedb::Error::from)?;
         let steady = dataset.manifest().version == known;
@@ -471,10 +514,11 @@ impl Collection {
         Ok(&self.config)
     }
 
-    /// Another process can recreate this index with a different definition. Do not reject
-    /// a request until it is certain that the definition checked here still applies.
+    /// Another process can drop this index during a request and recreate it with a different
+    /// definition. Its files then go missing. Do not report such a symptom, or reject a
+    /// request, until it is certain that this is still the same index.
     pub async fn confirm<T>(&self, result: Result<T>) -> Result<T> {
-        if result.as_ref().is_err_and(Error::is_rejection)
+        if result.as_ref().is_err_and(Error::is_doubtful)
             && let Err(e) = self.current().await
             && self.stale.load(Ordering::Acquire)
         {
@@ -647,7 +691,7 @@ impl Collection {
             // The counts of several requests need exact versions.
             _ => group::stored(&latest, group).await?,
         };
-        let applied = self.merge_group(group, stored).await?;
+        let applied = self.merge_group(group, &stored, &latest).await?;
         self.ensure_indexes().await?;
         let stats = group
             .iter()
@@ -659,61 +703,71 @@ impl Collection {
         Ok(stats.collect())
     }
 
-    /// Count the changed documents per request. Another server can write newer versions
-    /// than the `stored` ones before this merge commits.
+    /// Count the changed documents per request. `stored` has the versions in `latest`.
     async fn merge_group(
         &self,
         group: &[RecordBatch],
-        mut stored: HashMap<String, i64>,
+        stored: &HashMap<String, i64>,
+        latest: &Table,
     ) -> Result<Vec<u64>> {
-        let plan = Plan::new(group, &stored)?;
+        let plan = Plan::new(group, stored)?;
         let rows = plan.rows(group)?;
-        let mut applied = plan.applied;
-        if let Some(first) = rows.first() {
-            let schema = first.schema();
-            let stats = self
-                .retry_conflicts(|| {
-                    let rows = rows.clone().into_iter().map(Ok);
-                    let mut merge = self.table.merge_insert(&[DOC_KEY]);
-                    merge
-                        .when_matched_update_all(Some("source.revision > target.revision".into()))
-                        .when_not_matched_insert_all();
-                    merge.execute(Box::new(RecordBatchIterator::new(rows, schema.clone())))
-                })
-                .await?;
-            let written = stats.num_inserted_rows + stats.num_updated_rows;
-            if group.len() == 1 {
-                applied = vec![written];
-            } else if written < plan.versions.len() as u64 {
-                // Another server wrote newer versions first. Count again with those.
-                let table = self.table.checkout_current().await?;
-                let newer = group::stored(&table, group).await?.into_iter();
-                stored
-                    .extend(newer.filter(|(key, version)| plan.versions.get(key) < Some(version)));
-                applied = Plan::new(group, &stored)?.applied;
-            }
+        let Some(first) = rows.first() else {
+            return Ok(plan.applied);
+        };
+        let schema = first.schema();
+        let stats = self
+            .retry_conflicts(|| {
+                let rows = rows.clone().into_iter().map(Ok);
+                let mut merge = self.table.merge_insert(&[DOC_KEY]);
+                merge
+                    .when_matched_update_all(Some("source.revision > target.revision".into()))
+                    .when_not_matched_insert_all();
+                merge.execute(Box::new(RecordBatchIterator::new(rows, schema.clone())))
+            })
+            .await?;
+        if group.len() == 1 {
+            return Ok(vec![stats.num_inserted_rows + stats.num_updated_rows]);
         }
-        Ok(applied)
+        let before = stats.version.saturating_sub(1);
+        if before <= latest.version().await? {
+            return Ok(plan.applied);
+        }
+        // Another server committed first, perhaps some of the same documents. Count
+        // again with the versions that this merge really met.
+        let table = self.table.checkout_current().await?;
+        table.checkout(before).await?;
+        Ok(Plan::new(group, &group::stored(&table, group).await?)?.applied)
     }
 
     async fn build_index(&self, column: &str, index: &Index, replace: bool) -> Result<()> {
-        let result = self
-            .change(|| {
-                self.table
-                    .create_index(&[column], index.clone())
-                    .replace(replace)
-                    .execute()
-            })
-            .await;
-        if let Err(e) = result {
+        let mut attempts = 3;
+        loop {
+            let result = self
+                .change(|| {
+                    self.table
+                        .create_index(&[column], index.clone())
+                        .replace(replace)
+                        .execute()
+                })
+                .await;
+            let Err(e) = result else {
+                return Ok(());
+            };
             // A peer can finish any of the remaining indexes while this process
             // builds one. Confirm the type before reuse.
             let current = self.latest().await?.list_indices().await?;
-            if find(&current, column, index).is_none_or(|found| replace && outdated(found, index)) {
+            if find(&current, column, index)
+                .is_some_and(|found| !(replace && outdated(found, index)))
+            {
+                return Ok(());
+            }
+            // A peer that optimizes can also have dropped it again to rebuild it.
+            attempts -= 1;
+            if attempts == 0 || !e.detail().contains(INDEX_EXISTS) {
                 return Err(e);
             }
         }
-        Ok(())
     }
 
     // Build once on the first nonempty write. Retries can finish a partial build.
@@ -1538,13 +1592,115 @@ mod tests {
             batch(docs(&[("a", 9), ("b", 9)], "graph")),
             batch(docs(&[("a", 10), ("c", 1)], "graph")),
         ];
-        let stored = group::stored(&collection.table, &group).await.unwrap();
+        let known = collection.current().await.unwrap();
+        let stored = group::stored(&known, &group).await.unwrap();
         let before = [("a", 8), ("b", 8)].map(|(key, version)| (key.to_owned(), version));
         assert_eq!(stored, HashMap::from(before));
         peer.upsert(docs(&[("a", 11)], "graph")).await.unwrap();
         collection.latest().await.unwrap();
-        let applied = collection.merge_group(&group, stored).await.unwrap();
-        assert_eq!(applied, [1, 1]);
+        let applied = collection.merge_group(&group, &stored, &known).await;
+        assert_eq!(applied.unwrap(), [1, 1]);
+
+        // Every row of this merge applies, but the peer already has the first version.
+        let group = [
+            batch(docs(&[("a", 12), ("d", 1)], "graph")),
+            batch(docs(&[("a", 13), ("e", 1)], "graph")),
+        ];
+        let known = collection.current().await.unwrap();
+        let stored = group::stored(&known, &group).await.unwrap();
+        peer.upsert(docs(&[("a", 12)], "graph")).await.unwrap();
+        let applied = collection.merge_group(&group, &stored, &known).await;
+        assert_eq!(applied.unwrap(), [1, 2]);
+    }
+
+    #[tokio::test]
+    async fn a_late_commit_never_reaches_the_next_index_of_that_name() {
+        let dir = TempDir::new().unwrap();
+        let store = connect(&dir).await;
+        let peer = connect(&dir).await;
+        for recreate in [true, false] {
+            let old = items(&store).await;
+            for version in 1..5 {
+                old.upsert(docs(&[("a", version)], "graph")).await.unwrap();
+            }
+            peer.drop_index("items").await.unwrap();
+            if recreate {
+                let new = items(&peer).await;
+                new.upsert(docs(&[("b", 1)], "tree")).await.unwrap();
+            }
+            // This server lost its CPU after it had looked for the latest revision.
+            let rows = document::parse_batch(docs(&[("c", 1)], "graph"), &old.config).unwrap();
+            let rows = old.layout.batch(&old.config, &rows).unwrap();
+            let late = old
+                .retry_conflicts(|| old.table.add(rows.clone()).execute())
+                .await;
+            let error = old.confirm(late).await.unwrap_err();
+            let code = |error: Error| error.into_response().status();
+            if recreate {
+                assert_eq!(code(error), StatusCode::SERVICE_UNAVAILABLE);
+                let new = connect(&dir).await.get("items").await.unwrap();
+                let snapshot = new.snapshot().await.unwrap();
+                assert_eq!(snapshot.count_rows(None).await.unwrap(), 1);
+                peer.drop_index("items").await.unwrap();
+            } else {
+                assert_eq!(code(error), StatusCode::NOT_FOUND);
+            }
+            assert!(peer.list().await.unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_files_of_a_dropped_index_are_no_internal_error() {
+        let dir = TempDir::new().unwrap();
+        let index = items(&connect(&dir).await).await;
+        index.upsert(docs(&[("a", 1)], "graph")).await.unwrap();
+        let missing = || Err::<(), _>(Error::internal("a data file is missing"));
+        let error = index.confirm(missing()).await.unwrap_err();
+        assert_eq!(error.detail(), "a data file is missing");
+        connect(&dir).await.drop_index("items").await.unwrap();
+        let error = index.confirm(missing()).await.unwrap_err();
+        assert_eq!(error.message(), Error::index_not_found().message());
+    }
+
+    #[tokio::test]
+    async fn only_one_request_waits_for_an_optimization() {
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(connect(&dir).await);
+        let index = items(&store).await;
+        index.upsert(docs(&[("a", 1)], "graph")).await.unwrap();
+        let running = index.maintenance.lock().await;
+        let waiting = {
+            let (store, index) = (store.clone(), index.clone());
+            tokio::spawn(async move { store.optimize(&index, None).await })
+        };
+        while index.next.try_lock().is_ok() {
+            tokio::task::yield_now().await;
+        }
+        let busy = Error::optimizing();
+        for error in [
+            store.optimize(&index, None).await.unwrap_err(),
+            store.drop_index("items").await.unwrap_err(),
+        ] {
+            assert_eq!(error.message(), busy.message());
+        }
+        drop(running);
+        assert_eq!(waiting.await.unwrap().unwrap(), Optimized::Done);
+        store.drop_index("items").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_name_conflict_between_two_index_builds_is_recognized() {
+        let dir = TempDir::new().unwrap();
+        let index = items(&connect(&dir).await).await;
+        index.upsert(docs(&[("a", 1)], "graph")).await.unwrap();
+        let (column, kind) = index.layout.indexes(&index.config).remove(0);
+        let again = index.change(|| {
+            let build = index.table.create_index(&[&column], kind.clone());
+            build.replace(false).execute()
+        });
+        let error = again.await.unwrap_err();
+        assert!(error.detail().contains(INDEX_EXISTS), "{}", error.detail());
+        index.build_index(&column, &kind, false).await.unwrap();
     }
 
     #[tokio::test]

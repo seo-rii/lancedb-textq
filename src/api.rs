@@ -193,7 +193,9 @@ pub(crate) async fn stats(
     Route(index): Route<String>,
 ) -> Result<Json<Stats>> {
     who.admin()?;
-    Ok(Json(app.store.get(&index).await?.stats().await?))
+    let collection = app.store.get(&index).await?;
+    let stats = collection.stats().await;
+    Ok(Json(collection.confirm(stats).await?))
 }
 
 pub(crate) async fn upsert(
@@ -237,7 +239,8 @@ pub(crate) async fn document(
 ) -> Result<Json<Box<RawValue>>> {
     who.read(&index)?;
     let collection = app.store.get(&index).await?;
-    Ok(Json(collection.document(&who, &id).await?))
+    let document = collection.document(&who, &id).await;
+    Ok(Json(collection.confirm(document).await?))
 }
 
 pub(crate) async fn remove(
@@ -248,7 +251,8 @@ pub(crate) async fn remove(
 ) -> Result<Json<WriteStats>> {
     who.write(&index)?;
     let collection = app.store.writable(&index).await?;
-    let stats = collection.delete(id, delete.version).await?;
+    let stats = collection.delete(id, delete.version).await;
+    let stats = collection.confirm(stats).await?;
     app.written(&collection).await;
     Ok(Json(stats))
 }
@@ -262,7 +266,8 @@ pub(crate) async fn remove_batch(
     who.write(&index)?;
     let documents = batch.into_batch()?;
     let collection = app.store.writable(&index).await?;
-    let stats = collection.delete_many(documents).await?;
+    let stats = collection.delete_many(documents).await;
+    let stats = collection.confirm(stats).await?;
     app.written(&collection).await;
     Ok(Json(stats))
 }
@@ -312,7 +317,8 @@ pub(crate) async fn prune(
     let age = Duration::from_secs(3600 * u64::from(options.older_than_hours));
     let since = SystemTime::now().checked_sub(age).unwrap_or(UNIX_EPOCH);
     let collection = app.store.writable(&index).await?;
-    Ok(Json(collection.prune(since).await?))
+    let pruned = collection.prune(since).await;
+    Ok(Json(collection.confirm(pruned).await?))
 }
 
 pub(crate) async fn search(

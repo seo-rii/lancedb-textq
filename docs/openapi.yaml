@@ -197,7 +197,7 @@ paths:
       description: >-
         Requires the admin key. Removes documents, deletion records and history
         without confirmation. It cannot be undone. Fails with code busy while
-        another server is optimizing the index.
+        another server is optimizing the index or another request already waits.
       parameters:
         - $ref: '#/components/parameters/Index'
       responses:
