@@ -244,7 +244,8 @@ impl Drop for Server {
     }
 }
 
-fn start(dir: &TempDir) -> (Server, TcpStream) {
+/// A server that listens, its address and the rest of its log.
+fn launch(dir: &TempDir) -> (Server, SocketAddr, mpsc::Receiver<String>) {
     let mut server = Server(
         Command::new(env!("CARGO_BIN_EXE_lancedb-textq"))
             .env("TEXTQ_URI", dir.path())
@@ -261,24 +262,23 @@ fn start(dir: &TempDir) -> (Server, TcpStream) {
             .unwrap(),
     );
     let stdout = server.0.stdout.take().unwrap();
-    let (tx, rx) = mpsc::channel();
+    let (tx, log) = mpsc::channel();
     thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if let Some((_, tail)) = line.split_once("0.0.0.0:") {
-                let _ = tx.send(
-                    tail.split(|c: char| !c.is_ascii_digit())
-                        .next()
-                        .unwrap()
-                        .parse::<u16>()
-                        .unwrap(),
-                );
-            }
-        }
+        let lines = BufReader::new(stdout).lines().map_while(Result::ok);
+        lines.for_each(|line| drop(tx.send(line)));
     });
-    let port = rx
-        .recv_timeout(Duration::from_secs(30))
-        .expect("server listener address");
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let port = loop {
+        let line = log.recv_timeout(Duration::from_secs(30));
+        let line = line.expect("server listener address");
+        if let Some((_, port)) = line.split_once("0.0.0.0:") {
+            break port.trim().parse().unwrap();
+        }
+    };
+    (server, (Ipv4Addr::LOCALHOST, port).into(), log)
+}
+
+fn start(dir: &TempDir) -> (Server, TcpStream) {
+    let (server, addr, _) = launch(dir);
     let timeout = Duration::from_secs(30);
     let socket = TcpStream::connect_timeout(&addr, timeout).unwrap();
     socket.set_read_timeout(Some(timeout)).unwrap();
@@ -316,4 +316,23 @@ async fn independent_processes_cannot_overwrite_disjoint_rows() {
             doc("shared", 2, "second")
         ]
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_server_without_connections_also_shuts_down_in_order() {
+    let dir = TempDir::new().unwrap();
+    // A wrong order can depend on chance, so stop several of them.
+    let servers: Vec<_> = (0..8).map(|_| launch(&dir)).collect();
+    for (mut server, _, log) in servers {
+        let id = server.0.id().to_string();
+        let sent = Command::new("kill").args(["-TERM", &id]).status().unwrap();
+        assert!(sent.success());
+        assert!(server.0.wait().unwrap().success());
+        let log: Vec<_> = log.iter().collect();
+        assert!(
+            log.iter().any(|line| line.contains("shutting down")),
+            "{log:?}"
+        );
+    }
 }

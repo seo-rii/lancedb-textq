@@ -104,19 +104,18 @@ async fn serve() -> anyhow::Result<()> {
         limit: STALL_LIMIT,
     };
 
+    // The server ends by itself as soon as it may and has no connections. Let it do so only
+    // after the signal has arrived here, because more has to happen before the exit.
     let stopping = Arc::new(Notify::new());
     let stop = {
         let stopping = stopping.clone();
-        async move {
-            shutdown().await;
-            stopping.notify_one();
-        }
+        async move { stopping.notified().await }
     };
     let server = axum::serve(listener, app.router()).with_graceful_shutdown(stop);
     let mut server = std::pin::pin!(server.into_future());
     tokio::select! {
         result = &mut server => return Ok(result?),
-        () = stopping.notified() => (),
+        () = shutdown() => stopping.notify_one(),
     }
     // One stalled client must not hold the process until the platform kills it.
     tracing::info!("shutting down");
