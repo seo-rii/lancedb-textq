@@ -266,7 +266,7 @@ The backend must provide consistent reads and listings and atomic creation of an
 
 For Cloud Run, use the direct `gs://` URI. Files in the container's writable filesystem disappear when the instance stops, as described in the [runtime contract](https://docs.cloud.google.com/run/docs/container-contract). Allow Cloud Run to set `PORT`, and set [`TEXTQ_SHUTDOWN_TIMEOUT_SECONDS=8`](#stopping-a-server). For a private service, send the [Cloud Run ID token](https://docs.cloud.google.com/run/docs/authenticating/service-to-service) in `X-Serverless-Authorization` and the TextQ key in `Authorization`, each with the `Bearer ` prefix.
 
-Set the [concurrency](https://docs.cloud.google.com/run/docs/about-concurrency) of the service with `--concurrency`. By default, Cloud Run sends an instance at least 80 requests at once, but an instance works on only [16 reader requests](api.md#concurrency-and-timeouts) at a time and answers the others with `busy`. Start with `--concurrency=16` for a service that mostly searches, so that Cloud Run adds instances instead.
+Set the [concurrency](https://docs.cloud.google.com/run/docs/about-concurrency) of the service with `--concurrency`. By default, Cloud Run sends an instance at least 80 requests at once, but an instance works on only [16 reader requests](api.md#concurrency-and-timeouts) at a time. The others wait for half a second and then get `busy`. Start with `--concurrency=16` for a service that mostly searches, so that Cloud Run adds instances instead.
 
 Local validation covered a filesystem, a GCS XML API emulator and S3-compatible RustFS. Test representative data and concurrent writes with your actual provider before switching traffic. The [benchmark guide](benchmark.md) separates local results from Cloud Run and GCS measurement procedures.
 
@@ -405,4 +405,4 @@ Metrics and access logs contain route templates such as `/indexes/{index}/search
 | A decimal is rejected | The index uses [format 1](#index-formats). |
 | Slow queries | Measure broad queries, large offsets and storage round trips. Exact totals require processing matching row IDs even for short pages. |
 
-Each process works on 16 reader requests and 16 writer or administrator requests at once. Additional requests receive HTTP 503. A search uses one table snapshot, while later page requests can observe new commits.
+Each process works on 16 reader requests and 16 writer or administrator requests at once. Additional requests wait for half a second and then receive HTTP 503. A search uses one table snapshot, while later page requests can observe new commits.

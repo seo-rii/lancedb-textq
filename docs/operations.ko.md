@@ -266,7 +266,7 @@ services:
 
 Cloud Run에서는 `gs://` URI를 직접 사용하세요. [실행 환경 문서](https://docs.cloud.google.com/run/docs/container-contract)에 설명된 대로 컨테이너의 쓰기 가능한 파일 시스템에 저장한 데이터는 인스턴스 종료 시 사라집니다. `PORT`는 Cloud Run이 지정하게 두고 [`TEXTQ_SHUTDOWN_TIMEOUT_SECONDS=8`](#서버-종료)을 설정합니다. 비공개 서비스라면 [Cloud Run ID 토큰](https://docs.cloud.google.com/run/docs/authenticating/service-to-service)은 `X-Serverless-Authorization` 헤더로, TextQ 키는 `Authorization` 헤더로 보냅니다. 두 헤더 모두 값 앞에 `Bearer `를 붙입니다.
 
-서비스의 [동시 요청 수](https://docs.cloud.google.com/run/docs/about-concurrency)는 `--concurrency`로 지정하세요. Cloud Run의 기본 한도는 인스턴스 하나에 요청 80개 이상이지만, 인스턴스는 [검색 키 요청을 한 번에 16개](api.ko.md#동시-처리와-시간-제한)만 처리하고 나머지에는 `busy`를 반환합니다. 주로 검색하는 서비스라면 `--concurrency=16`부터 시작하세요. 그러면 Cloud Run이 대신 인스턴스를 늘립니다.
+서비스의 [동시 요청 수](https://docs.cloud.google.com/run/docs/about-concurrency)는 `--concurrency`로 지정하세요. Cloud Run의 기본 한도는 인스턴스 하나에 요청 80개 이상이지만, 인스턴스는 [검색 키 요청을 한 번에 16개](api.ko.md#동시-처리와-시간-제한)만 처리합니다. 나머지는 0.5초를 기다린 뒤 `busy`를 받습니다. 주로 검색하는 서비스라면 `--concurrency=16`부터 시작하세요. 그러면 Cloud Run이 대신 인스턴스를 늘립니다.
 
 로컬에서는 파일 시스템, GCS XML API 에뮬레이터와 S3 호환 RustFS를 검증했습니다. 실제 서비스로 전환하기 전에 사용하려는 저장소에서 대표 데이터와 동시 쓰기를 테스트하세요. [벤치마크 가이드](benchmark.ko.md)에서 로컬 결과와 Cloud Run 및 GCS 실측 방법을 따로 확인할 수 있습니다.
 
@@ -405,4 +405,4 @@ printf 'Authorization: Bearer %s\n' "$TEXTQ_MASTER_KEY" |
 | 소수 값이 거부됨 | [형식 1](#인덱스-형식) 인덱스입니다. |
 | 검색 지연 | 일치하는 문서가 많은 검색어와 큰 오프셋, 저장소 왕복 시간을 측정합니다. 한 페이지에 적은 수의 문서만 반환해도 정확한 총건수를 계산하려면 일치하는 행의 ID를 처리해야 합니다. |
 
-각 프로세스는 검색 키 요청 16개와 쓰기 키 및 관리자 키 요청 16개를 동시에 처리합니다. 이를 초과하면 HTTP 503을 반환합니다. 한 번의 검색은 하나의 테이블 스냅샷을 사용하며 다음 페이지를 요청할 때는 새 커밋이 반영될 수 있습니다.
+각 프로세스는 검색 키 요청 16개와 쓰기 키 및 관리자 키 요청 16개를 동시에 처리합니다. 이를 초과한 요청은 0.5초를 기다린 뒤 HTTP 503을 받습니다. 한 번의 검색은 하나의 테이블 스냅샷을 사용하며 다음 페이지를 요청할 때는 새 커밋이 반영될 수 있습니다.

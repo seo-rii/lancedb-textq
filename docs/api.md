@@ -435,7 +435,9 @@ Every 503 includes `Retry-After: 1`. Use bounded retries with backoff. Keep vers
 
 ### Concurrency and timeouts
 
-Each process works on up to 16 reader requests and, separately, up to 16 writer and administrator requests. Heavy search traffic therefore cannot block ingestion or management. The optimization key has 4 slots of its own. Receiving a body does not take one of these slots. A process receives up to 128 reader bodies for up to 10 seconds each, 32 writer and administrator bodies for up to 60 seconds each, and 32 bodies with the optimization key for up to 10 seconds each. Above these limits it answers `busy` at once.
+Each process works on up to 16 reader requests and, separately, up to 16 writer and administrator requests. Heavy search traffic therefore cannot block ingestion or management. The optimization key has 4 slots of its own. A request that finds no free slot waits for up to half a second and then gets `busy`.
+
+Receiving a body does not take one of these slots. A process receives up to 128 reader bodies for up to 10 seconds each, 32 writer and administrator bodies for up to 60 seconds each, and 32 bodies with the optimization key for up to 10 seconds each. Requests that wait for a slot count towards these numbers. Above them the process answers `busy` at once.
 
 Read responses without long pauses. A process keeps up to 128 MiB of unread responses for reader keys, and as much for each of the other two groups. Responses up to 64 KiB do not count. Above this limit it answers `busy`. The server closes a connection that accepts no data for 20 seconds.
 
