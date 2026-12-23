@@ -20,6 +20,11 @@ use tracing_subscriber::EnvFilter;
 
 use self::listener::Impatient;
 
+/// Searches allocate from many threads at once, which slows down the allocator of glibc.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[global_allocator]
+static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 /// How long a client may accept no data of its response. Shorter than the default grace
 /// period, so that such a client does not delay a shutdown until its end.
 const STALL_LIMIT: Duration = Duration::from_secs(20);

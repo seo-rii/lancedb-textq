@@ -227,7 +227,7 @@ app.drain(Duration::from_secs(25)).await;
 
 Pass a `MaintenanceConfig` to `AppBuilder::maintenance` to change when and how indexes are [optimized](#optimizing-indexes).
 
-Two safeguards belong to the server program, not to the router. It runs its threads with 8 MiB stacks, because long queries need deep recursion, and it closes connections that accept no data for 20 seconds. Set `thread_stack_size` on your Tokio runtime and limit stalled connections in your own server.
+Three things belong to the server program, not to the router. It runs its threads with 8 MiB stacks, because long queries need deep recursion, and it closes connections that accept no data for 20 seconds. Set `thread_stack_size` on your Tokio runtime and limit stalled connections in your own server. On Linux with glibc, it also allocates memory with [jemalloc](https://crates.io/crates/tikv-jemallocator), which raised the number of searches per second by half in a local test with four CPUs.
 
 The functions `app`, `app_with_cache`, `app_with_encryption`, `app_with_write_keys` and `app_with_profiles` remain available and return only the router.
 

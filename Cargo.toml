@@ -50,6 +50,10 @@ unicode-normalization = "0.1"
 uuid = { version = "1", features = ["v4"] }
 zeroize = "1"
 
+# Used by the server program only.
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+tikv-jemallocator = { version = "0.8", features = ["background_threads"] }
+
 [dev-dependencies]
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
@@ -59,4 +63,6 @@ debug = 0
 incremental = false
 
 [profile.release]
+codegen-units = 1
+lto = "thin"
 strip = "debuginfo"

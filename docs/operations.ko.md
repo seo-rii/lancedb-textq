@@ -227,7 +227,7 @@ app.drain(Duration::from_secs(25)).await;
 
 인덱스를 [최적화](#인덱스-최적화)하는 시점과 방법을 바꾸려면 `AppBuilder::maintenance`에 `MaintenanceConfig`를 전달하세요.
 
-안전장치 두 가지는 라우터가 아니라 서버 프로그램에 있습니다. 긴 검색어는 재귀가 깊어질 수 있어 스레드마다 8 MiB 스택을 쓰고, 20초 동안 데이터를 전혀 받지 않는 연결은 닫습니다. Tokio 런타임에 `thread_stack_size`를 지정하고, 멈춘 연결은 애플리케이션의 서버에서 제한하세요.
+세 가지는 라우터가 아니라 서버 프로그램에 있습니다. 긴 검색어는 재귀가 깊어질 수 있어 스레드마다 8 MiB 스택을 쓰고, 20초 동안 데이터를 전혀 받지 않는 연결은 닫습니다. Tokio 런타임에 `thread_stack_size`를 지정하고, 멈춘 연결은 애플리케이션의 서버에서 제한하세요. glibc를 쓰는 Linux에서는 메모리 할당에 [jemalloc](https://crates.io/crates/tikv-jemallocator)도 사용합니다. CPU 네 개를 쓴 로컬 테스트에서 초당 검색 수가 1.5배로 늘었습니다.
 
 기존 함수 `app`, `app_with_cache`, `app_with_encryption`, `app_with_write_keys`, `app_with_profiles`도 계속 사용할 수 있으며 라우터만 반환합니다.
 
