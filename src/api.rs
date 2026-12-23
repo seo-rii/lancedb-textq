@@ -169,7 +169,8 @@ pub(crate) async fn settings(
     Route(index): Route<String>,
 ) -> Result<Json<Config>> {
     who.admin()?;
-    Ok(Json(app.store.get(&index).await?.config.clone()))
+    let collection = app.store.get(&index).await?;
+    Ok(Json(collection.definition().await?.clone()))
 }
 
 pub(crate) async fn drop_index(
@@ -200,7 +201,8 @@ pub(crate) async fn upsert(
     who.write(&index)?;
     let documents = batch.into_batch()?;
     let collection = app.store.writable(&index).await?;
-    let stats = collection.upsert(documents).await?;
+    let stats = collection.upsert(documents).await;
+    let stats = collection.confirm(stats).await?;
     app.written(&collection).await;
     let mut response = Json(stats).into_response();
     if matches!(who, Principal::Admin) {
@@ -316,12 +318,9 @@ pub(crate) async fn search(
     Body(request): Body<Search>,
 ) -> Result<Response> {
     who.read(&index)?;
-    let page = app
-        .store
-        .get(&index)
-        .await?
-        .search(&who, request, &app.cache)
-        .await?;
+    let collection = app.store.get(&index).await?;
+    let page = collection.search(&who, request, &app.cache).await;
+    let page = collection.confirm(page).await?;
     app.metrics.page(page.status);
     response(&who, page.status, &*page.body)
 }
@@ -351,10 +350,8 @@ pub(crate) async fn multi_search(
     for (i, query) in batch.queries.into_iter().enumerate() {
         let within = |e: Error| e.within(format_args!("queries[{i}]"));
         let collection = app.store.get(&query.index).await.map_err(within)?;
-        let page = collection
-            .search(&who, query.request, &app.cache)
-            .await
-            .map_err(within)?;
+        let page = collection.search(&who, query.request, &app.cache).await;
+        let page = collection.confirm(page).await.map_err(within)?;
         app.metrics.page(page.status);
         results.push(page);
     }

@@ -89,6 +89,14 @@ impl Error {
         )
     }
 
+    pub fn optimizing() -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "busy",
+            "another server is optimizing this index, retry later",
+        )
+    }
+
     pub fn initializing() -> Self {
         Self::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -169,6 +177,11 @@ impl Error {
             self.message = format!("{part}: {}", self.message);
         }
         self
+    }
+
+    /// Whether the request itself is at fault.
+    pub fn is_rejection(&self) -> bool {
+        self.status.is_client_error()
     }
 
     pub fn message(&self) -> &str {
