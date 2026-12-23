@@ -1,9 +1,15 @@
 //! Admit a request before any handler sees it: identify the key, receive the whole
 //! body within limits, then take one of a fixed number of work slots.
-use std::{sync::Arc, time::Duration};
+use std::{
+    convert::Infallible,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use axum::{
-    body::Body,
+    body::{Body, to_bytes},
     extract::{MatchedPath, Request, State},
     http::{Method, header},
     middleware::Next,
@@ -11,7 +17,8 @@ use axum::{
 };
 use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
-use tokio::sync::Semaphore;
+use http_body::{Frame, SizeHint};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{
     api::Shared,
@@ -24,6 +31,12 @@ const MAX_BODY: usize = 8 << 20;
 /// Closing a connection with unread data can reset it before the client sees the
 /// response. Read and discard this much of an oversized body first.
 const MAX_EXCESS: usize = 16 << 20;
+/// Memory for responses that the clients of one class of keys have not read yet.
+const MAX_UNREAD: usize = 128 << 20;
+/// Smaller responses always fit, above all those to writes.
+const SMALL_RESPONSE: usize = 64 << 10;
+/// Pass on this much of a response at a time, to notice when the client has read it.
+const CHUNK: usize = 64 << 10;
 
 /// Slots for one class of keys. Receiving a body and working on it count
 /// separately, so slow clients never hold the slots that searches and writes need.
@@ -33,6 +46,8 @@ pub(crate) struct Lane {
     upload_timeout: Duration,
     slots: u32,
     work: Arc<Semaphore>,
+    /// Room for unread responses in KiB.
+    unread: Arc<Semaphore>,
 }
 
 impl Lane {
@@ -43,11 +58,56 @@ impl Lane {
             upload_timeout,
             slots,
             work: Arc::new(Semaphore::new(slots as usize)),
+            unread: Arc::new(Semaphore::new(MAX_UNREAD >> 10)),
         }
+    }
+
+    /// Count a large response until its client has read it.
+    async fn send(&self, response: Response) -> Result<Response> {
+        let (parts, body) = response.into_parts();
+        // Handlers return complete bodies, so this copies nothing.
+        let rest = to_bytes(body, usize::MAX).await.map_err(Error::internal)?;
+        if rest.len() <= SMALL_RESPONSE {
+            return Ok(Response::from_parts(parts, Body::from(rest)));
+        }
+        let size = rest.len().min(MAX_UNREAD) >> 10;
+        let room = self.unread.clone().try_acquire_many_owned(size as u32);
+        let _room = room.map_err(|_| Error::busy())?;
+        Ok(Response::from_parts(
+            parts,
+            Body::new(Unread { rest, _room }),
+        ))
     }
 
     pub fn active(&self) -> usize {
         self.slots as usize - self.work.available_permits()
+    }
+}
+
+struct Unread {
+    rest: Bytes,
+    _room: OwnedSemaphorePermit,
+}
+
+impl http_body::Body for Unread {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<Frame<Bytes>, Infallible>>> {
+        let size = self.rest.len().min(CHUNK);
+        let chunk = self.rest.split_to(size);
+        Poll::Ready((size > 0).then(|| Ok(Frame::data(chunk))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.rest.is_empty()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.rest.len() as u64)
     }
 }
 
@@ -102,7 +162,13 @@ pub(crate) async fn admit(
         .extensions()
         .get::<MatchedPath>()
         .is_some_and(|path| path.as_str().ends_with("search"));
-    let limit = if search { MAX_SEARCH_BODY } else { MAX_BODY };
+    // Only administrators and writers have a use for larger bodies.
+    let trusted = matches!(who, Principal::Admin | Principal::Writer { .. });
+    let limit = if trusted && !search {
+        MAX_BODY
+    } else {
+        MAX_SEARCH_BODY
+    };
     let cancelable = search || request.method() == Method::GET || request.method() == Method::HEAD;
 
     let (mut parts, body) = request.into_parts();
@@ -126,18 +192,18 @@ pub(crate) async fn admit(
         .map_err(|_| Error::busy())?;
     parts.extensions.insert(who);
     let request = Request::from_parts(parts, Body::from(body));
-    if cancelable {
-        let _permit = permit;
-        return Ok(next.run(request).await);
-    }
-    // A client that disconnects drops this future. Finish writes anyway: stopping
-    // between a commit and its first index build leaves an index unsearchable.
-    tokio::spawn(async move {
+    let work = async move {
         let _permit = permit;
         next.run(request).await
-    })
-    .await
-    .map_err(Error::internal)
+    };
+    let response = if cancelable {
+        work.await
+    } else {
+        // A client that disconnects drops this future. Finish writes anyway: stopping
+        // between a commit and its first index build leaves an index unsearchable.
+        tokio::spawn(work).await.map_err(Error::internal)?
+    };
+    lane.send(response).await
 }
 
 async fn receive(body: Body, limit: usize, deadline: Duration) -> Result<Bytes> {
@@ -153,7 +219,7 @@ async fn receive(body: Body, limit: usize, deadline: Duration) -> Result<Bytes> 
             } else if size > limit + MAX_EXCESS {
                 break;
             } else {
-                received.clear();
+                received = BytesMut::new();
             }
         }
         if size > limit {
@@ -174,6 +240,31 @@ mod tests {
     use futures::stream;
 
     use super::*;
+
+    #[tokio::test]
+    async fn unread_responses_are_limited_in_total_size() {
+        let lane = Lane::new("reader", 1, Duration::from_secs(1), 1);
+        let send = |size: usize| lane.send(vec![b'x'; size].into_response());
+        let first = send(MAX_UNREAD / 2).await.unwrap();
+        assert_eq!(
+            http_body::Body::size_hint(first.body()).exact(),
+            Some(MAX_UNREAD as u64 / 2)
+        );
+        let second = send(MAX_UNREAD / 2).await.unwrap();
+        let error = send(SMALL_RESPONSE + 1024).await.unwrap_err();
+        assert_eq!(
+            error.into_response().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        send(SMALL_RESPONSE).await.unwrap();
+
+        // A client that has read everything or is gone makes room again.
+        let body = to_bytes(first.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(body, vec![b'x'; MAX_UNREAD / 2]);
+        drop(second);
+        // One response can be larger than the limit if it is the only one.
+        send(MAX_UNREAD + 1).await.unwrap();
+    }
 
     #[tokio::test]
     async fn bodies_are_limited_in_size_and_time() {

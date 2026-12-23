@@ -64,6 +64,8 @@ pub(super) struct Analyzed<'a> {
     q: &'a str,
     fields: Fields,
     groups: Vec<Group>,
+    /// All words in one text, if a field may split them differently next to each other.
+    together: Option<String>,
     minimum: usize,
     hybrid: Option<Hybrid>,
 }
@@ -88,6 +90,9 @@ impl Natural {
         for condition in filters {
             *gate = format!("({gate}) AND ({condition})");
         }
+        let words: Vec<_> = groups.iter().map(|g| g.originals[0].as_str()).collect();
+        let together =
+            (words.len() > 1 && fields.depend_on_context(config)).then(|| words.join(" "));
         let minimum = self.minimum_match.unwrap_or(groups.len());
         if self.minimum_match.is_some() && !(1..=groups.len()).contains(&minimum) {
             return Err(Error::bad(
@@ -145,6 +150,7 @@ impl Natural {
             q,
             fields,
             groups,
+            together,
             minimum,
             hybrid: self.hybrid.clone(),
         })
@@ -180,6 +186,8 @@ struct Lexical {
     concepts: u8,
     original: u8,
     synonyms: u8,
+    /// Every word was found by searching for all of them at once.
+    together: bool,
     evidence: Evidence,
     pin: Option<Rank>,
     best: Option<Match>,
@@ -258,10 +266,24 @@ impl Analyzed<'_> {
                 .await?;
             }
         }
-        rows.retain(|_, score| {
-            score.finish_concept();
-            usize::from(score.concepts) >= self.minimum
-        });
+        rows.values_mut().for_each(Lexical::finish_concept);
+        if let Some(text) = &self.together {
+            let all = self.groups.len() as u8;
+            let plan = Plan::new(text, &collection.config, self.fields).bodies_only();
+            Collector::Concept(&mut |row, _, score| {
+                check_candidate_limit(&rows, row)?;
+                let item = rows.entry(row).or_default();
+                if item.original < all || item.together {
+                    item.together = true;
+                    (item.concepts, item.original, item.synonyms) = (all, all, 0);
+                    item.evidence.score = item.evidence.score.max(score);
+                }
+                Ok(())
+            })
+            .term(base, &plan)
+            .await?;
+        }
+        rows.retain(|_, item| usize::from(item.concepts) >= self.minimum);
         if !rows.is_empty() && (self.groups.len() != 1 || self.groups[0].originals[0] != self.q) {
             // A title can match the original request exactly even after a
             // stop phrase, a filter or a particle left only one concept.
@@ -288,9 +310,10 @@ impl Analyzed<'_> {
             When::Always => true,
             When::NoHits => rows.is_empty(),
             When::Auto => {
-                let identifier = self.q.bytes().all(|b| b.is_ascii_digit())
-                    || text::is_initial_query(self.q)
-                    || (!self.q.contains(' ') && self.q.chars().any(|c| !c.is_alphanumeric()));
+                let q = text::trim_punctuation(self.q);
+                let identifier = q.bytes().all(|b| b.is_ascii_digit())
+                    || text::initial_query(q).is_some()
+                    || (!q.contains(' ') && q.chars().any(|c| !c.is_alphanumeric()));
                 !identifier
                     && (rows.is_empty() || self.q.split_whitespace().count() >= 3)
                     && !rows.values().any(|r| r.pin.is_some())

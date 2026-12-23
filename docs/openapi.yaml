@@ -8,9 +8,9 @@ info:
   description: >-
     Search JSON documents in LanceDB. Use the admin key for management.
     Use separate reader and writer keys scoped to the requested indexes.
-    Search bodies are limited to 1 MiB and other JSON bodies to 8 MiB. The
-    server also checks UTF-8 byte limits, field names, and the index-specific
-    document shape.
+    Search bodies are limited to 1 MiB. Other JSON bodies are limited to 8 MiB
+    with an admin or writer key and to 1 MiB with any other key. The server also
+    checks UTF-8 byte limits, field names, and the index-specific document shape.
 externalDocs:
   description: HTTP examples and ranking rules
   url: https://github.com/seo-rii/lancedb-textq/blob/main/docs/api.md
@@ -43,8 +43,9 @@ paths:
       operationId: ready
       summary: Check that storage answers
       description: >-
-        The server repeats the storage check at most every five seconds. It opens
-        no index.
+        The check fails if storage does not answer or the bucket or data directory
+        is missing. The server repeats it at most every five seconds. It opens no
+        index.
       security: []
       responses:
         '200':
@@ -197,7 +198,7 @@ paths:
       description: >-
         Requires the admin key. Removes documents, deletion records and history
         without confirmation. It cannot be undone. Fails with code busy while
-        another server is optimizing the index.
+        another server is optimizing the index or another request already waits.
       parameters:
         - $ref: '#/components/parameters/Index'
       responses:

@@ -28,7 +28,7 @@ See also [matching and ranking](#matching-and-ranking), [filters and sorting](#f
 
 ## Request format and access
 
-Send UTF-8 JSON with `Content-Type: application/json` for requests with bodies. Search and multi-search bodies can use up to 1 MiB, all other bodies up to 8 MiB. All byte limits below use UTF-8. Send `Authorization: Bearer <key>` on every route except `/health` and `/ready`. If a platform uses that header for its own token, send the key alone in `X-TextQ-Key` instead, which takes precedence. Use HTTPS outside a local test environment.
+Send UTF-8 JSON with `Content-Type: application/json` for requests with bodies. Search and multi-search bodies can use up to 1 MiB. Other bodies can use up to 8 MiB with an admin or writer key and up to 1 MiB with any other key. All byte limits below use UTF-8. Send `Authorization: Bearer <key>` on every route except `/health` and `/ready`. If a platform uses that header for its own token, send the key alone in `X-TextQ-Key` instead, which takes precedence. Use HTTPS outside a local test environment.
 
 - The **admin key** (`TEXTQ_MASTER_KEY`) can manage every index and search all active documents, including private ones. Keep it on a trusted server.
 - Each **writer key** in `TEXTQ_WRITE_KEYS` can insert, replace and delete documents in its listed indexes. It cannot search, read documents or definitions, create or drop indexes or run optimization.
@@ -45,7 +45,7 @@ curl -fsS "$URL/health"
 
 A live HTTP process returns `{"status":"ok"}`. This check does not test storage, dictionaries or index readiness.
 
-`GET /ready` also checks that storage answers. It returns `{"status":"ready"}`, or HTTP 503 with the code `storage_unavailable`. The server repeats the storage check at most every five seconds, so probes add little traffic. It does not open any index.
+`GET /ready` also checks that storage answers. It returns `{"status":"ready"}`, or HTTP 503 with the code `storage_unavailable`. It also returns 503 if the bucket or the data directory does not exist. The server repeats the storage check at most every five seconds, so probes add little traffic. It does not open any index.
 
 ## Create an index
 
@@ -115,7 +115,7 @@ printf 'Authorization: Bearer %s\n' "$TEXTQ_MASTER_KEY" |
   curl -fsS -H @- -X DELETE "$URL/indexes/problems-old"
 ```
 
-A successful request returns `{"status":"ok"}`. Repeating it returns HTTP 404. If you create an index with the same name afterwards, another server that still had the old one open answers one request with HTTP 503 and the code `index_replaced`. Retry that request. Stop writers before dropping an index, because a delayed event could otherwise reach its replacement. While another server optimizes the index, the request fails with HTTP 503 and the code `busy`. Retry it later. If that server has stopped midway, this can take five minutes.
+A successful request returns `{"status":"ok"}`. Repeating it returns HTTP 404. If you create an index with the same name afterwards, another server that still had the old one open answers one request with HTTP 503 and the code `index_replaced`. Retry that request. Stop writers before dropping an index, because a delayed event could otherwise reach its replacement. A write or optimization that is still running on another server then fails and never changes the new index. The request waits for an optimization on the same server. It fails with HTTP 503 and the code `busy` if another server optimizes the index or another request already waits. Retry it later. If a server has stopped midway, this can take five minutes.
 
 ## Insert or replace documents
 
@@ -232,7 +232,7 @@ For a simple `q`, explicit sort terms take precedence. Ties use the following or
 2. An entire `substring` field equal to the normalized query.
 3. A `substring` field containing every whitespace-separated term in any order. The terms must occur in the same field.
 4. A match using Korean spacing or initials, when enabled.
-5. A `fulltext` match in descending BM25 score. One field must match every term.
+5. A `fulltext` match in descending BM25 score. One field must match every term. If several do, the highest score counts.
 
 Remaining ties use the string form of the primary key in ascending order. An empty query also uses this order unless you supply a sort.
 
@@ -245,7 +245,7 @@ Full-text fields treat each query term in one of these ways.
 
 - **Words** go through the field's tokenizer.
 - **Terms with symbols inside**, such as `C++`, `A+B` or `node.js`, must appear unchanged in the field. `C++ search` requires both the literal `c++` and the word `search`. A query without any plain word has no BM25 score.
-- **Quotes, surrounding brackets and sentence punctuation** at the ends of a term are ignored, so `"graph" search?` finds `graph search`. A term made only of punctuation is skipped unless the whole query is punctuation.
+- **Quotes, surrounding brackets and sentence punctuation** at the ends of a term are ignored, so `"graph" search?` finds `graph search`. A term made only of punctuation is skipped, and so is a lone symbol that joins words, such as the `-` in `cats - dogs`, or `&`, `/` or `·`. If the whole query consists of such terms, TextQ searches for them as typed. Operators such as `+` and `==` count as terms with symbols.
 - **Words without tokens** are skipped. `ko-dic` removes particles such as `에서` when they stand alone.
 - **A query of Korean initials** is matched as literal text.
 
@@ -277,8 +277,8 @@ Each node has one form. Use a nonempty `and` or `or` array, a single child under
 
 | Mode | Meaning after text normalization |
 | --- | --- |
-| `all` (default) | Every whitespace-separated term must match. Each term can match a different selected field using its configured search type. A term that every selected full-text field would [skip](#matching-and-ranking) must occur in a selected substring field, or a full-text field must match another term of the query. |
-| `any` | At least one such term must match. |
+| `all` (default) | Every whitespace-separated term must match. Each term can match a different selected field using its configured search type. A term that every selected full-text field would [skip](#matching-and-ranking) must occur in a selected substring field, or a full-text field must match another term of the query. `ko-dic` can split a word differently next to other words. A `ko-dic` field that matches the whole text therefore counts too. |
+| `any` | At least one such term must match. Full-text fields skip the same terms as above, unless nothing else is left. |
 | `phrase` | One field contains the whole text as a contiguous substring, including spaces and punctuation. |
 | `prefix` | One field starts with the whole text. This tests the beginning of the field. |
 | `exact` | One field equals the whole text. |
@@ -393,7 +393,7 @@ printf 'Authorization: Bearer %s\n' "$TEXTQ_MASTER_KEY" |
   curl -fsS -H @- -X POST "$URL/indexes/problems/optimize"
 ```
 
-Send an empty body. A successful call returns `{"status":"ok"}`. This operation compacts files, builds indexes for filters, updates every index and rebuilds any that [`stats`](#list-inspect-and-drop-indexes) reports as `outdated`. Changes are searchable before optimization. TextQ also [runs it in the background](operations.md#optimizing-indexes) once enough changes have accumulated, so call it yourself mainly after bulk loads. Writes continue meanwhile. If other servers write so steadily that the files cannot be merged, the indexes are still updated and the call returns HTTP 503. While it runs, filters by value can briefly read every document.
+Send an empty body. A successful call returns `{"status":"ok"}`. This operation compacts files, builds indexes for filters, updates every index and rebuilds any that [`stats`](#list-inspect-and-drop-indexes) reports as `outdated`. Changes are searchable before optimization. TextQ also [runs it in the background](operations.md#optimizing-indexes) once enough changes have accumulated, so call it yourself mainly after bulk loads. A call waits for one that is already running on the same server. Only one can wait, and others get HTTP 503 with the code `busy`. Writes continue meanwhile. If other servers write so steadily that the files cannot be merged, the indexes are still updated and the call returns HTTP 503. While it runs, filters by value can briefly read every document.
 
 To call it on a schedule, add `?minUnindexedRows=500`. It then returns `{"status":"skipped"}` without changing anything if fewer rows are waiting, the server is resting after a run on this index, or an optimization is already in progress. Use the optimization key for such calls.
 
@@ -422,19 +422,21 @@ Every TextQ error is a JSON object such as `{"error":"index already exists","cod
 | 408 | `body_timeout` | The body did not arrive in time. | Send smaller batches or use a faster connection. |
 | 409 | `index_exists` | The name is taken. | Inspect the definition. |
 | 409 | `conflict` | Incompatible primary key or duplicate legacy IDs. | Follow the [upgrade guidance](operations.md#upgrading-older-tables). |
-| 413 | `body_too_large` | The body exceeds 1 MiB for searches or 8 MiB otherwise. | Split the batch. |
+| 413 | `body_too_large` | The body exceeds the [limit](#request-format-and-access) for the route and key. | Split the batch. |
 | 500 | `internal` | Internal search or storage failure. | Check server logs. Verify the state before replaying writes. |
 | 501 | `unsafe_storage` | The storage backend failed the conditional creation check. | Use storage with atomic conditional object creation. |
-| 503 | `busy` | The process has no free request slot, or another server is optimizing the index that you want to drop. | Retry with backoff or add instances. |
+| 503 | `busy` | The process has no free request slot or no room for the response, or the index that you want to optimize or drop is being optimized. | Retry with backoff or add instances. |
 | 503 | `write_contention`, `index_initializing`, `index_replaced` | Another write or the first index build is in progress, or a peer recreated the index. | Retry with the same document versions. |
-| 503 | `embedding_unavailable` | The embedding endpoint failed while encoding documents. Nothing was written. | Retry with the same document versions. |
+| 503 | `embedding_unavailable` | The embedding endpoint did not answer or was overloaded while encoding documents. Nothing was written. | Retry with the same document versions. |
 | 503 | `storage_unavailable` | The readiness check could not reach storage. | Check storage and credentials. |
-| 503 | `server_misconfigured` | The dictionary is missing, or a search profile does not match the index. Retries do not help. | Ask the operator to check the server log. |
+| 503 | `server_misconfigured` | The dictionary is missing, a search profile does not match the index, or the embedding endpoint rejects every request. Retries do not help. | Ask the operator to check the server log. |
 
 Every 503 includes `Retry-After: 1`. Use bounded retries with backoff. Keep versions unchanged when replaying batches or deletes. If `index_initializing` persists, an administrator can retry the first batch or call `optimize`.
 
 ### Concurrency and timeouts
 
 Each process works on up to 16 reader requests and, separately, up to 16 writer and administrator requests. Heavy search traffic therefore cannot block ingestion or management. The optimization key has 4 slots of its own. Receiving a body does not take one of these slots. A process receives up to 128 reader bodies for up to 10 seconds each, 32 writer and administrator bodies for up to 60 seconds each, and 32 bodies with the optimization key for up to 10 seconds each. Above these limits it answers `busy` at once.
+
+Read responses without long pauses. A process keeps up to 128 MiB of unread responses for reader keys, and as much for each of the other two groups. Responses up to 64 KiB do not count. Above this limit it answers `busy`. The server closes a connection that accepts no data for 20 seconds.
 
 A write, a deletion or an optimization continues after the client disconnects. If you did not receive the response, retry with the same versions.

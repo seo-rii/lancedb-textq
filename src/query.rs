@@ -10,14 +10,14 @@ use serde::{
 use crate::{
     error::{Error, Result},
     filter::{self, Filter},
-    model::{Attribute, Config},
+    model::{Attribute, Config, Tokenizer},
     text::{self, MAX_QUERY_BYTES, MAX_QUERY_TERMS, Term},
 };
 
 const MAX_NODES: usize = 64;
 const MAX_DEPTH: usize = 8;
-/// One bit per scan in the membership mask of a row.
-const MAX_SCANS: usize = 16;
+/// One bit per clause in the membership mask of a row.
+const MAX_CLAUSES: usize = 16;
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -165,6 +165,16 @@ impl Fields {
         found.then_some(self)
     }
 
+    /// Whether a selected field can split a word differently next to other words. Such words
+    /// must also be searched together.
+    pub fn depend_on_context(self, config: &Config) -> bool {
+        let attributes = config.searchable_attributes.iter().enumerate();
+        attributes.into_iter().any(|(i, attribute)| {
+            self.includes(i)
+                && matches!(attribute, Attribute::Fulltext { tokenizer, .. } if *tokenizer == Tokenizer::KoDic)
+        })
+    }
+
     /// Whether the selected full-text fields all skip this term.
     pub fn ignore(self, config: &Config, term: &str) -> bool {
         let term = text::classify(term);
@@ -224,6 +234,8 @@ impl Fields {
 
 pub(crate) enum Scan {
     Term(String, Fields),
+    /// Several words in the same full-text field.
+    Body(String, Fields),
     Literal(String, Fields, Mode),
     Filter(String),
 }
@@ -250,7 +262,8 @@ impl Condition {
 
 pub(crate) struct Program {
     condition: Condition,
-    pub scans: Vec<Scan>,
+    /// Every scan with the clauses that its matches satisfy.
+    pub scans: Vec<(Scan, u16)>,
     pub positive_text: u16,
 }
 
@@ -263,7 +276,8 @@ impl Program {
 
 #[derive(Default)]
 struct Compiler {
-    scans: Vec<Scan>,
+    scans: Vec<(Scan, u16)>,
+    clauses: usize,
     positive_text: u16,
     nodes: usize,
     terms: usize,
@@ -272,14 +286,15 @@ struct Compiler {
 
 impl Compiler {
     fn scan(&mut self, scan: Scan, score: bool) -> Result<Condition> {
-        if self.scans.len() >= MAX_SCANS {
+        if self.clauses >= MAX_CLAUSES {
             return Err(Error::bad("query exceeds 16 text or filter scans"));
         }
-        let bit = 1_u16 << self.scans.len();
+        let bit = 1_u16 << self.clauses;
+        self.clauses += 1;
         if score {
             self.positive_text |= bit;
         }
-        self.scans.push(scan);
+        self.scans.push((scan, bit));
         Ok(Condition::Leaf(bit))
     }
 
@@ -298,12 +313,15 @@ impl Compiler {
             let terms = skipped.iter().map(|word| self.term(word, fields, score));
             return Ok(Condition::All(terms.collect::<Result<_>>()?));
         }
-        let first = self.scans.len();
+        let first = self.clauses;
         let mut terms = words
             .iter()
             .map(|word| self.term(word, fields, score))
             .collect::<Result<Vec<_>>>()?;
-        let matched = (first..self.scans.len()).fold(0, |bits, i| bits | 1 << i);
+        let matched = (first..self.clauses).fold(0, |bits, i| bits | 1 << i);
+        if words.len() + skipped.len() > 1 && fields.depend_on_context(config) {
+            self.scans.push((Scan::Body(q.to_owned(), fields), matched));
+        }
         for word in skipped {
             let mut found = vec![Condition::Fulltext(matched)];
             if let Some(fields) = fields.substrings(config) {
@@ -312,6 +330,25 @@ impl Compiler {
             terms.push(Condition::Any(found));
         }
         Ok(Condition::All(terms))
+    }
+
+    // A lone question mark must not match every text that contains one.
+    fn any(&mut self, config: &Config, q: &str, fields: Fields, score: bool) -> Result<Condition> {
+        let searchable = q
+            .split_whitespace()
+            .any(|word| !fields.ignore(config, word));
+        let mut terms = Vec::new();
+        for word in q.split_whitespace() {
+            let fields = if searchable && fields.ignore(config, word) {
+                fields.substrings(config)
+            } else {
+                Some(fields)
+            };
+            if let Some(fields) = fields {
+                terms.push(self.term(word, fields, score)?);
+            }
+        }
+        Ok(Condition::Any(terms))
     }
 
     fn visit(
@@ -366,11 +403,7 @@ impl Compiler {
                 let fields = Fields::select(config, fields.as_deref_mut())?;
                 match mode {
                     Mode::All => self.all(config, q, fields, positive),
-                    Mode::Any => {
-                        let terms = q.split_whitespace();
-                        let terms = terms.map(|term| self.term(term, fields, positive));
-                        Ok(Condition::Any(terms.collect::<Result<_>>()?))
-                    }
+                    Mode::Any => self.any(config, q, fields, positive),
                     _ => self.scan(Scan::Literal(q.clone(), fields, *mode), positive),
                 }
             }

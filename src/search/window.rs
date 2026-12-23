@@ -47,6 +47,8 @@ pub(super) struct Window {
     pub keep: usize,
     pub hits: Vec<Hit>,
     pub seen: HashSet<u64>,
+    /// The same row can arrive again with a better score.
+    pub repeats: bool,
     pub facets: Facets,
 }
 
@@ -81,6 +83,12 @@ impl Window {
     // Only the requested page needs full document JSON. Keep a bounded
     // shortlist of ranks and use row IDs to deduplicate substring and full-text hits.
     fn trim(&mut self) {
+        if self.repeats {
+            let sort = &self.sort;
+            self.hits
+                .sort_unstable_by(|l, r| l.row.cmp(&r.row).then_with(|| Self::compare(sort, l, r)));
+            self.hits.dedup_by_key(|hit| hit.row);
+        }
         if self.hits.len() > self.keep {
             self.hits
                 .select_nth_unstable_by(self.keep, |l, r| Self::compare(&self.sort, l, r));
@@ -95,7 +103,8 @@ impl Window {
         sort: Option<&str>,
         evidence: Evidence,
     ) -> Result<bool> {
-        if !self.seen.insert(row) {
+        let new = self.seen.insert(row);
+        if !new && !self.repeats {
             return Ok(false);
         }
         let sort = match sort {
@@ -113,7 +122,7 @@ impl Window {
         if self.hits.len() >= (self.keep * 2).max(512) {
             self.trim();
         }
-        Ok(true)
+        Ok(new)
     }
 
     // Positive expressions can use sparse lookups. For a query such as NOT X, rows
@@ -234,6 +243,15 @@ pub(super) struct Evidence {
     pub fulltext: u16,
     pub rank: Rank,
     pub score: f32,
+    pub last: Option<Last>,
+}
+
+/// The full-text scan that scored a row last. Another field can still raise its score.
+pub(super) struct Last {
+    pub scan: usize,
+    /// The total without this scan.
+    pub before: f32,
+    pub share: f32,
 }
 
 impl Default for Evidence {
@@ -243,6 +261,7 @@ impl Default for Evidence {
             fulltext: 0,
             rank: Rank::Fulltext,
             score: 0.,
+            last: None,
         }
     }
 }

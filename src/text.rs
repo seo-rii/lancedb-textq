@@ -51,7 +51,9 @@ pub(crate) fn fold_width(s: &str) -> String {
 /// Ignore quotes, enclosing brackets and punctuation that ends a sentence, as in
 /// "그래프"? A bracket with its partner inside the word stays, as in f(x).
 pub(crate) fn trim_punctuation(s: &str) -> &str {
-    const SENTENCE: &[char] = &['.', ',', '!', '?', ';', '…', '。', '！', '？'];
+    const SENTENCE: &[char] = &[
+        '.', ',', '!', '?', ';', ':', '~', '…', '。', '！', '？', '：', '～',
+    ];
     const QUOTES: &[char] = &['"', '\'', '“', '”', '‘', '’', '「', '」', '『', '』'];
     const BRACKETS: &[(char, char)] = &[('(', ')'), ('[', ']'), ('《', '》'), ('〈', '〉')];
     let mut s = s;
@@ -86,9 +88,12 @@ pub(crate) enum Term<'a> {
     Punctuation,
 }
 
+/// Symbols that only connect words when they stand alone, as in cats & dogs.
+const JOINERS: &[&str] = &["-", "–", "—", "&", "/", "|", "·", "ㆍ", "・", "•"];
+
 pub(crate) fn classify(term: &str) -> Term<'_> {
     let term = trim_punctuation(term);
-    if term.is_empty() {
+    if term.is_empty() || JOINERS.contains(&term) {
         Term::Punctuation
     } else if term.chars().all(char::is_alphanumeric) {
         Term::Word(term)
@@ -277,7 +282,14 @@ mod tests {
         assert_eq!(classify("c++,"), Term::Symbol("c++"));
         assert_eq!(classify("node.js."), Term::Symbol("node.js"));
         assert_eq!(classify("?!"), Term::Punctuation);
-        assert_eq!(classify("--"), Term::Symbol("--"));
+        for joiner in ["-", "&", "/", "·", "~", ":", "—", "(-)"] {
+            assert_eq!(classify(joiner), Term::Punctuation, "{joiner}");
+        }
+        for operator in ["--", "&&", "+", "->"] {
+            assert_eq!(classify(operator), Term::Symbol(operator));
+        }
+        assert_eq!(classify("std::"), Term::Word("std"));
+        assert_eq!(classify("a/b"), Term::Symbol("a/b"));
         for (typed, word) in [
             ("\"graph\"", "graph"),
             ("\u{201c}그래프\u{201d}?", "그래프"),

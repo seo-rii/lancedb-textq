@@ -8,7 +8,7 @@ use crate::{
     error::{Error, Result},
     filter::{self, Filter},
     model::Config,
-    text::{self, MAX_QUERY_BYTES, MAX_QUERY_TERMS},
+    text::{self, MAX_QUERY_BYTES, MAX_QUERY_TERMS, Term},
 };
 
 const MAX_PHRASES: usize = 4096;
@@ -203,7 +203,13 @@ impl Rules {
                         &config.filterable_attributes,
                         config.format,
                     )
-                    .map_err(Error::bad)?;
+                    .map_err(|reason| {
+                        // The caller only typed the phrase.
+                        tracing::error!(index = %config.name, reason, "profile filter unusable");
+                        Error::misconfigured(
+                            "the server's search profile does not match this index",
+                        )
+                    })?;
                     if !result.filters.contains(&predicate) {
                         result.filters.push(predicate);
                     }
@@ -211,11 +217,10 @@ impl Rules {
                 }
                 Some(Rule::Search(group)) => group.clone(),
                 None => {
-                    let word = text::trim_punctuation(span);
-                    if word.is_empty() {
+                    let (Term::Word(word) | Term::Symbol(word)) = text::classify(span) else {
                         punctuation.get_or_insert(span);
                         continue;
-                    }
+                    };
                     Group {
                         originals: vec![word.to_owned()],
                         ..Group::default()

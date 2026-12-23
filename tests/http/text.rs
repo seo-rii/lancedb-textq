@@ -83,6 +83,113 @@ async fn punctuation_and_symbols_do_not_hide_full_text_matches() {
     assert_eq!(page["total"], 4);
 }
 
+#[tokio::test]
+async fn symbols_that_join_words_do_not_empty_the_result() {
+    let dir = TempDir::new().unwrap();
+    let app = library(
+        &dir,
+        "simple",
+        vec![
+            doc("a", 1, "", "cats and dogs"),
+            doc("b", 2, "", "is it a cat?"),
+            doc("c", 3, "why?", "a - b"),
+        ],
+    )
+    .await;
+    for q in [
+        "cats - dogs",
+        "cats & dogs",
+        "cats / dogs",
+        "cats · dogs",
+        "cats: dogs~",
+    ] {
+        assert_finds(&app, q, &["a"]).await;
+        assert_all(&app, q, json!(["title", "content"]), &["a"]).await;
+        let natural = json!({"q":q,"natural":{}});
+        assert_hits(&post(&app, SEARCH, PUBLIC, natural).await, 1, &["a"]);
+    }
+    // On its own, such a symbol is what the caller looks for.
+    assert_finds(&app, "-", &["c"]).await;
+    // A question mark does not count as one of several words in a body.
+    let any = json!({"query":{"q":"dogs ?","mode":"any"},"sort":["number:asc"]});
+    assert_hits(&post(&app, SEARCH, PUBLIC, any).await, 2, &["a", "c"]);
+    let any = json!({"query":{"q":"dogs ?","mode":"any","fields":["content"]}});
+    assert_hits(&post(&app, SEARCH, PUBLIC, any).await, 1, &["a"]);
+}
+
+#[tokio::test]
+async fn long_queries_fit_the_stack_of_a_thread() {
+    let dir = TempDir::new().unwrap();
+    let app = open(&dir).await;
+    let mut index = config();
+    index["searchableAttributes"] = (0..8)
+        .map(|i| json!({"field":format!("f{i}"),"type":"substring","ignoreSpaces":true}))
+        .collect();
+    request(&app, "POST", "/indexes", ADMIN, index, 201).await;
+    let q = ["가나"; 16].join(" ");
+    let mut found = doc("a", 1, "", "");
+    found["f7"] = json!(q);
+    post(&app, DOCUMENTS, ADMIN, json!({"documents":[found]})).await;
+    assert_finds(&app, &q, &["a"]).await;
+}
+
+/// Two full-text fields, with one old weak match among indexed documents and newer strong
+/// matches that no index covers yet.
+#[tokio::test]
+async fn several_full_text_fields_rank_new_and_indexed_documents_alike() {
+    let dir = TempDir::new().unwrap();
+    let app = open(&dir).await;
+    let mut index = config();
+    index["searchableAttributes"] = json!([
+        {"field":"title","type":"fulltext"}, {"field":"content","type":"fulltext"}
+    ]);
+    request(&app, "POST", "/indexes", ADMIN, index, 201).await;
+    let filler = "alpha beta gamma delta epsilon zeta eta theta ".repeat(4);
+    let mut old: Vec<_> = (0..60)
+        .map(|i| doc(&format!("old{i}"), i, "report", &filler))
+        .collect();
+    old[7]["content"] = json!(format!("{filler} olympics"));
+    post(&app, DOCUMENTS, ADMIN, json!({"documents":old})).await;
+    post(&app, OPTIMIZE, ADMIN, json!({})).await;
+    let new: Vec<_> = (0..5)
+        .map(|i| doc(&format!("new{i}"), i, "olympics", "olympics opening"))
+        .collect();
+    post(&app, DOCUMENTS, ADMIN, json!({"documents":new})).await;
+    let expected = ["new0", "new1", "new2", "new3", "new4", "old7"];
+    for body in [
+        json!({"q":"olympics"}),
+        json!({"q":"olympic"}),
+        json!({"query":{"q":"olympics"}}),
+        json!({"q":"olympics","natural":{}}),
+    ] {
+        assert_hits(&post(&app, SEARCH, PUBLIC, body).await, 6, &expected);
+    }
+}
+
+#[tokio::test]
+async fn the_best_field_decides_the_score_of_a_query_with_symbols() {
+    let dir = TempDir::new().unwrap();
+    let app = open(&dir).await;
+    let mut index = config();
+    index["searchableAttributes"] = json!([
+        {"field":"title","type":"fulltext"}, {"field":"content","type":"fulltext"}
+    ]);
+    request(&app, "POST", "/indexes", ADMIN, index, 201).await;
+    let long = format!("c++ graph {}", "word ".repeat(30));
+    let documents = json!([
+        doc("a", 1, "other", "c++ graph and more"),
+        doc("b", 2, &long, "c++ graph"),
+    ]);
+    post(&app, DOCUMENTS, ADMIN, json!({"documents":documents})).await;
+    for body in [
+        json!({"q":"c++ graph"}),
+        json!({"query":{"q":"c++ graph"}}),
+        json!({"query":{"or":[{"q":"c++ graph"},{"q":"missing"}]}}),
+    ] {
+        assert_hits(&post(&app, SEARCH, PUBLIC, body).await, 2, &["b", "a"]);
+    }
+}
+
 async fn assert_all(app: &Router, q: &str, fields: Value, expected: &[&str]) {
     let query = json!({"q":q,"mode":"all","fields":fields});
     let body = json!({"query":query,"sort":["number:asc"]});
@@ -166,4 +273,32 @@ async fn korean_words_without_tokens_do_not_empty_the_result() {
     assert_all(&app, "그래프 에서", both, &["a", "b", "d"]).await;
     let natural = json!({"q":"그래프 에서 최단 경로?","natural":{},"sort":["number:asc"]});
     assert_hits(&post(&app, SEARCH, PUBLIC, natural).await, 2, &["a", "b"]);
+}
+
+#[tokio::test]
+#[ignore = "requires ko-dic and LANCE_LANGUAGE_MODEL_HOME"]
+async fn korean_words_match_as_they_do_next_to_each_other() {
+    let dir = TempDir::new().unwrap();
+    let app = library(
+        &dir,
+        "ko-dic",
+        vec![
+            doc(
+                "a",
+                1,
+                "",
+                "이 문제는 그래프에서 두 정점 사이의 최단 경로를 구하는 문제이다",
+            ),
+            doc("b", 2, "", "트리의 지름을 구하는 문제"),
+        ],
+    )
+    .await;
+    for q in ["그래프에서 두 정점", "사이의 최단 경로"] {
+        assert_finds(&app, q, &["a"]).await;
+        assert_all(&app, q, json!(["title", "content"]), &["a"]).await;
+        let natural = json!({"q":q,"natural":{}});
+        assert_hits(&post(&app, SEARCH, PUBLIC, natural).await, 1, &["a"]);
+        let not = json!({"query":{"not":{"q":q}}});
+        assert_hits(&post(&app, SEARCH, PUBLIC, not).await, 1, &["b"]);
+    }
 }

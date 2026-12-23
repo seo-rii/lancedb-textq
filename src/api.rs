@@ -102,8 +102,18 @@ pub(crate) async fn health() -> Json<Value> {
 
 /// Unauthenticated, so at most one storage request runs per interval.
 pub(crate) async fn ready(State(app): State<Shared>) -> Result<Json<Value>> {
+    // A probe with a short timeout must not stop the check that would answer the next one.
+    let ready = tokio::spawn(async move { is_ready(&app).await });
+    if ready.await.map_err(Error::internal)? {
+        Ok(Json(json!({"status": "ready"})))
+    } else {
+        Err(Error::storage_unavailable())
+    }
+}
+
+async fn is_ready(app: &Service) -> bool {
     let mut last = app.ready.lock().await;
-    let ready = match *last {
+    match *last {
         Some((checked, ready)) if checked.elapsed() < READY_TTL => ready,
         _ => {
             let ready = match tokio::time::timeout(READY_TIMEOUT, app.store.ping()).await {
@@ -120,11 +130,6 @@ pub(crate) async fn ready(State(app): State<Shared>) -> Result<Json<Value>> {
             *last = Some((Instant::now(), ready));
             ready
         }
-    };
-    if ready {
-        Ok(Json(json!({"status": "ready"})))
-    } else {
-        Err(Error::storage_unavailable())
     }
 }
 
@@ -193,7 +198,9 @@ pub(crate) async fn stats(
     Route(index): Route<String>,
 ) -> Result<Json<Stats>> {
     who.admin()?;
-    Ok(Json(app.store.get(&index).await?.stats().await?))
+    let collection = app.store.get(&index).await?;
+    let stats = collection.stats().await;
+    Ok(Json(collection.confirm(stats).await?))
 }
 
 pub(crate) async fn upsert(
@@ -237,7 +244,8 @@ pub(crate) async fn document(
 ) -> Result<Json<Box<RawValue>>> {
     who.read(&index)?;
     let collection = app.store.get(&index).await?;
-    Ok(Json(collection.document(&who, &id).await?))
+    let document = collection.document(&who, &id).await;
+    Ok(Json(collection.confirm(document).await?))
 }
 
 pub(crate) async fn remove(
@@ -248,7 +256,8 @@ pub(crate) async fn remove(
 ) -> Result<Json<WriteStats>> {
     who.write(&index)?;
     let collection = app.store.writable(&index).await?;
-    let stats = collection.delete(id, delete.version).await?;
+    let stats = collection.delete(id, delete.version).await;
+    let stats = collection.confirm(stats).await?;
     app.written(&collection).await;
     Ok(Json(stats))
 }
@@ -262,7 +271,8 @@ pub(crate) async fn remove_batch(
     who.write(&index)?;
     let documents = batch.into_batch()?;
     let collection = app.store.writable(&index).await?;
-    let stats = collection.delete_many(documents).await?;
+    let stats = collection.delete_many(documents).await;
+    let stats = collection.confirm(stats).await?;
     app.written(&collection).await;
     Ok(Json(stats))
 }
@@ -312,7 +322,8 @@ pub(crate) async fn prune(
     let age = Duration::from_secs(3600 * u64::from(options.older_than_hours));
     let since = SystemTime::now().checked_sub(age).unwrap_or(UNIX_EPOCH);
     let collection = app.store.writable(&index).await?;
-    Ok(Json(collection.prune(since).await?))
+    let pruned = collection.prune(since).await;
+    Ok(Json(collection.confirm(pruned).await?))
 }
 
 pub(crate) async fn search(

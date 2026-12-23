@@ -119,6 +119,7 @@ impl Collection {
                 sort: sort.clone(),
                 hits: Vec::new(),
                 seen: HashSet::new(),
+                repeats: false,
                 facets: facets.clone(),
             };
             // Keep the full query plan off the handler stack while the cache
@@ -190,16 +191,20 @@ impl Collection {
             }
             Input::Boolean(program) => {
                 let mut rows = HashMap::new();
-                for (i, scan) in program.scans.iter().enumerate() {
-                    let bit = 1 << i;
+                for (i, (scan, bits)) in program.scans.iter().enumerate() {
                     let mut collect = Collector::Leaf {
                         rows: &mut rows,
-                        bit,
-                        score: program.positive_text & bit != 0,
+                        scan: i,
+                        bits: *bits,
+                        score: program.positive_text & bits != 0,
                     };
                     match scan {
                         Scan::Term(term, fields) => {
                             let plan = Plan::new(term, &self.config, *fields);
+                            collect.term(&base, &plan).await?;
+                        }
+                        Scan::Body(text, fields) => {
+                            let plan = Plan::new(text, &self.config, *fields).bodies_only();
                             collect.term(&base, &plan).await?;
                         }
                         Scan::Literal(term, fields, mode) => {

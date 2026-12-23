@@ -39,8 +39,8 @@ TextQ는 시작할 때 환경 설정을 읽습니다. 설정을 바꾸면 새 �
 | `TEXTQ_OPTIMIZE_QUEUE` | 미설정 | 백그라운드 최적화를 시작할 [Cloud Tasks 큐](#cloud-tasks로-최적화-시작하기)입니다. `projects/<project>/locations/<location>/queues/<queue>` 형식으로 지정합니다. |
 | `TEXTQ_OPTIMIZE_URL` | 미설정 | 큐가 호출할 서버의 기본 URL입니다. 큐를 사용할 때 필요합니다. HTTPS나 루프백 HTTP를 사용하세요. |
 | `TEXTQ_OPTIMIZE_SERVICE_ACCOUNT` | 미설정 | 큐가 보낼 ID 토큰의 서비스 계정입니다. 호출할 서비스가 비공개일 때 필요합니다. |
-| `TEXTQ_SHUTDOWN_TIMEOUT_SECONDS` | `25` | 종료 신호를 받은 뒤 요청과 쓰기를 마칠 때까지 기다리는 시간(초)입니다. [서버 종료](#서버-종료)를 참고하세요. |
-| `RUST_LOG` | `lancedb_textq=info` | Rust 로그 필터입니다. [지표와 로그](#지표와-로그)를 참고하세요. |
+| `TEXTQ_SHUTDOWN_TIMEOUT_SECONDS` | `25` | 종료 신호를 받은 뒤 요청과 쓰기를 마칠 때까지 기다리는 시간(초)이며 최대 86,400입니다. [서버 종료](#서버-종료)를 참고하세요. |
+| `RUST_LOG` | `lancedb_textq=info` | Rust 로그 필터입니다. 빈 값은 지정하지 않은 것으로 봅니다. [지표와 로그](#지표와-로그)를 참고하세요. |
 
 ### 키와 문서 공개 범위
 
@@ -227,6 +227,8 @@ app.drain(Duration::from_secs(25)).await;
 
 인덱스를 [최적화](#인덱스-최적화)하는 시점과 방법을 바꾸려면 `AppBuilder::maintenance`에 `MaintenanceConfig`를 전달하세요.
 
+안전장치 두 가지는 라우터가 아니라 서버 프로그램에 있습니다. 긴 검색어는 재귀가 깊어질 수 있어 스레드마다 8 MiB 스택을 쓰고, 20초 동안 데이터를 전혀 받지 않는 연결은 닫습니다. Tokio 런타임에 `thread_stack_size`를 지정하고, 멈춘 연결은 애플리케이션의 서버에서 제한하세요.
+
 기존 함수 `app`, `app_with_cache`, `app_with_encryption`, `app_with_write_keys`, `app_with_profiles`도 계속 사용할 수 있으며 라우터만 반환합니다.
 
 ## 객체 저장소와 서버리스 환경
@@ -263,6 +265,8 @@ services:
 저장소는 읽기와 목록 조회의 일관성을 보장해야 하며, 같은 경로에 객체가 없을 때만 생성하는 작업을 원자적으로 지원해야 합니다. 각 프로세스는 GCS나 S3에 처음 쓰기 전에 설정한 경로 아래 `.textq-write-check-<UUID>`를 생성합니다. 같은 경로에 두 번째 조건부 생성을 시도해 거부되는지 확인한 뒤 검사 객체를 삭제합니다. 읽기 요청에서는 검사하지 않습니다. 저장소가 조건을 무시하고 덮어쓰면 해당 요청의 테이블 쓰기를 중단합니다. 이 검사만으로 동시 쓰기의 안전성을 보장할 수는 없습니다.
 
 Cloud Run에서는 `gs://` URI를 직접 사용하세요. [실행 환경 문서](https://docs.cloud.google.com/run/docs/container-contract)에 설명된 대로 컨테이너의 쓰기 가능한 파일 시스템에 저장한 데이터는 인스턴스 종료 시 사라집니다. `PORT`는 Cloud Run이 지정하게 두고 [`TEXTQ_SHUTDOWN_TIMEOUT_SECONDS=8`](#서버-종료)을 설정합니다. 비공개 서비스라면 [Cloud Run ID 토큰](https://docs.cloud.google.com/run/docs/authenticating/service-to-service)은 `X-Serverless-Authorization` 헤더로, TextQ 키는 `Authorization` 헤더로 보냅니다. 두 헤더 모두 값 앞에 `Bearer `를 붙입니다.
+
+서비스의 [동시 요청 수](https://docs.cloud.google.com/run/docs/about-concurrency)는 `--concurrency`로 지정하세요. Cloud Run의 기본 한도는 인스턴스 하나에 요청 80개 이상이지만, 인스턴스는 [검색 키 요청을 한 번에 16개](api.ko.md#동시-처리와-시간-제한)만 처리하고 나머지에는 `busy`를 반환합니다. 주로 검색하는 서비스라면 `--concurrency=16`부터 시작하세요. 그러면 Cloud Run이 대신 인스턴스를 늘립니다.
 
 로컬에서는 파일 시스템, GCS XML API 에뮬레이터와 S3 호환 RustFS를 검증했습니다. 실제 서비스로 전환하기 전에 사용하려는 저장소에서 대표 데이터와 동시 쓰기를 테스트하세요. [벤치마크 가이드](benchmark.ko.md)에서 로컬 결과와 Cloud Run 및 GCS 실측 방법을 따로 확인할 수 있습니다.
 
@@ -370,7 +374,7 @@ printf 'Authorization: Bearer %s\n' "$TEXTQ_MASTER_KEY" |
 
 ## 상태 확인과 문제 해결
 
-프로세스가 응답하면 `GET /health`가 `{"status":"ok"}`를 반환합니다. 프로세스가 살아 있는지 확인할 때 사용하세요. `GET /ready`는 저장소가 응답하지 않는 동안 HTTP 503을 반환합니다. 인스턴스로 트래픽을 보낼지 판단하는 데 사용하고 이 결과로 서버를 재시작하지는 마세요. 두 경로 모두 키가 필요 없습니다. 인덱스와 접근 권한까지 확인하려면 범위를 제한한 검색 키로 결과를 알고 있는 문서를 검색하세요.
+프로세스가 응답하면 `GET /health`가 `{"status":"ok"}`를 반환합니다. 프로세스가 살아 있는지 확인할 때 사용하세요. `GET /ready`는 저장소가 응답하지 않거나 버킷이나 데이터 디렉터리가 없는 동안 HTTP 503을 반환합니다. 인스턴스로 트래픽을 보낼지 판단하는 데 사용하고 이 결과로 서버를 재시작하지는 마세요. 두 경로 모두 키가 필요 없습니다. 인덱스와 접근 권한까지 확인하려면 범위를 제한한 검색 키로 결과를 알고 있는 문서를 검색하세요.
 
 ### 지표와 로그
 
@@ -385,7 +389,7 @@ printf 'Authorization: Bearer %s\n' "$TEXTQ_MASTER_KEY" |
 | `textq_optimization_tasks_total` | `outcome`별 [Cloud Tasks](#cloud-tasks로-최적화-시작하기) 요청 횟수입니다. 값은 `ok` 또는 `failed`입니다. |
 | `textq_active_requests` | `lane`별로 처리 중인 요청 수입니다. `reader`는 검색 키, `trusted`는 쓰기 키와 관리자 키, `optimizer`는 최적화 키입니다. 각각 [별도의 슬롯](api.ko.md#동시-처리와-시간-제한)을 사용합니다. |
 
-지표와 요청 로그에는 `/indexes/{index}/search` 같은 경로 형식만 기록합니다. 인덱스 이름, 문서 ID, 검색어와 키는 포함하지 않습니다. 상태 코드가 500 이상인 요청은 경고로 기록합니다. 모든 요청을 기록하려면 `RUST_LOG=lancedb_textq=debug`를 설정하세요.
+지표와 요청 로그에는 `/indexes/{index}/search` 같은 경로 형식만 기록합니다. 인덱스 이름, 문서 ID, 검색어와 키는 포함하지 않습니다. 응답을 받기 전에 클라이언트 연결이 끊긴 요청은 상태 `499`로 집계합니다. 이때도 서버는 쓰기를 끝까지 마칩니다. 상태 코드가 500 이상인 요청은 경고로 기록합니다. 모든 요청을 기록하려면 `RUST_LOG=lancedb_textq=debug`를 설정하세요.
 
 | 증상 | 조치 |
 | --- | --- |
@@ -395,7 +399,7 @@ printf 'Authorization: Bearer %s\n' "$TEXTQ_MASTER_KEY" |
 | 재시작 후 HTTP 404 | 새로 생성하기 전에 URI, 작업 디렉터리와 Compose 프로젝트 이름을 확인합니다. |
 | 인덱스 생성 시 HTTP 409 | 다른 요청이 성공했을 수 있습니다. 기존 정의를 읽어 의도한 스키마와 일치하는지 확인합니다. |
 | 쓰기 시 HTTP 501 | 조건부 생성을 지원하는 저장소를 사용합니다. 여러 클라이언트가 동시에 요청할 때의 동작도 확인합니다. |
-| HTTP 503 | 응답의 [`code`](api.ko.md#오류와-재시도)를 확인합니다. `server_misconfigured`라면 서버 로그에서 `ko-dic` 파일 누락이나 인덱스와 맞지 않는 검색 프로필을 확인합니다. 그 외에는 최초 색인 생성을 마치거나 동시 요청 수를 줄입니다. 일시적인 오류라면 `Retry-After`에 따라 기다린 뒤 재시도합니다. 재시도 횟수를 제한하고 간격은 점차 늘리세요. |
+| HTTP 503 | 응답의 [`code`](api.ko.md#오류와-재시도)를 확인합니다. `server_misconfigured`라면 서버 로그에서 `ko-dic` 파일 누락, 인덱스와 맞지 않는 검색 프로필, 요청을 거부하는 임베딩 서버가 있는지 확인합니다. 그 외에는 최초 색인 생성을 마치거나 동시 요청 수를 줄입니다. 일시적인 오류라면 `Retry-After`에 따라 기다린 뒤 재시도합니다. 재시도 횟수를 제한하고 간격은 점차 늘리세요. |
 | HTTP 500 | 서버 로그, 저장소 권한과 남은 공간을 확인합니다. 데이터가 커밋됐는지 확인한 뒤 같은 버전으로 재시도합니다. |
 | 저장 공간이 계속 증가 | 변경할 때마다 이전 버전이 남습니다. [이전 버전을 제거](#이전-버전-제거)하세요. |
 | 소수 값이 거부됨 | [형식 1](#인덱스-형식) 인덱스입니다. |

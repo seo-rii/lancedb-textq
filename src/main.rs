@@ -1,3 +1,5 @@
+mod listener;
+
 use std::{
     env,
     io::{Read, Write},
@@ -16,6 +18,14 @@ use tokio::{
 };
 use tracing_subscriber::EnvFilter;
 
+use self::listener::Impatient;
+
+/// How long a client may accept no data of its response. Shorter than the default grace
+/// period, so that such a client does not delay a shutdown until its end.
+const STALL_LIMIT: Duration = Duration::from_secs(20);
+/// Any longer period is a mistake, and an extreme one would overflow the clock.
+const MAX_GRACE: u64 = 24 * 60 * 60;
+
 fn number<T: std::str::FromStr>(name: &str, default: T) -> anyhow::Result<T> {
     match env::var(name) {
         Ok(value) if !value.is_empty() => match value.parse() {
@@ -30,7 +40,7 @@ fn number<T: std::str::FromStr>(name: &str, default: T) -> anyhow::Result<T> {
 fn main() -> anyhow::Result<()> {
     let mut args = env::args().skip(1);
     match (args.next().as_deref(), args.next()) {
-        (None, _) => serve(),
+        (None, _) => runtime()?.block_on(serve()),
         (Some("healthcheck"), None) => healthcheck(),
         _ => bail!("usage: lancedb-textq [healthcheck]"),
     }
@@ -50,18 +60,44 @@ fn healthcheck() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[tokio::main]
+/// Planning a long query recurses deeply, most of all in a debug build. The memory is only
+/// reserved until a thread uses it.
+const THREAD_STACK: usize = 8 << 20;
+
+fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(THREAD_STACK)
+        .enable_all()
+        .build()
+}
+
+/// An empty variable means unset, as for every other setting. As a filter it would hide
+/// everything except errors.
+fn log_filter(rules: Option<String>) -> EnvFilter {
+    rules
+        .filter(|rules| !rules.trim().is_empty())
+        .and_then(|rules| EnvFilter::try_new(rules).ok())
+        .unwrap_or_else(|| "lancedb_textq=info".into())
+}
+
 async fn serve() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| "lancedb_textq=info".into()),
-        )
+        .with_env_filter(log_filter(env::var(EnvFilter::DEFAULT_ENV).ok()))
         .init();
     let port: u16 = number("PORT", 8080)?;
-    let grace = Duration::from_secs(number("TEXTQ_SHUTDOWN_TIMEOUT_SECONDS", 25)?);
+    let grace = number("TEXTQ_SHUTDOWN_TIMEOUT_SECONDS", 25)?;
+    ensure!(
+        grace <= MAX_GRACE,
+        "TEXTQ_SHUTDOWN_TIMEOUT_SECONDS must be at most {MAX_GRACE}"
+    );
+    let grace = Duration::from_secs(grace);
     let app = AppBuilder::from_env()?.build().await?;
     let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).await?;
     tracing::info!(address = %listener.local_addr()?, "TextQ listening");
+    let listener = Impatient {
+        listener,
+        limit: STALL_LIMIT,
+    };
 
     let stopping = Arc::new(Notify::new());
     let stop = {
@@ -103,4 +139,18 @@ async fn shutdown() {
     }
     #[cfg(not(unix))]
     let _ = signal::ctrl_c().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_or_invalid_log_filter_keeps_the_default() {
+        for rules in [None, Some(""), Some(" "), Some("a=b=c")] {
+            let filter = log_filter(rules.map(str::to_owned));
+            assert_eq!(filter.to_string(), "lancedb_textq=info", "{rules:?}");
+        }
+        assert_eq!(log_filter(Some("debug".into())).to_string(), "debug");
+    }
 }

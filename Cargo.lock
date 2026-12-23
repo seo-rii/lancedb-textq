@@ -4087,6 +4087,7 @@ dependencies = [
  "chrono",
  "futures",
  "hex",
+ "http-body",
  "indexmap 2.15.0",
  "lance",
  "lance-core",

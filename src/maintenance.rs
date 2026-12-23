@@ -219,7 +219,7 @@ impl Service {
             Err(_) if index.is_stale() => return result,
             Err(e) => {
                 self.metrics.optimization("failed");
-                tracing::warn!(index = %name, reason = e.message(), "cannot optimize index");
+                tracing::warn!(index = %name, reason = e.detail(), "cannot optimize index");
             }
         }
         index.schedule.rest(elapsed * REST);

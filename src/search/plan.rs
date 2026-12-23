@@ -40,8 +40,24 @@ pub(super) fn gate(principal: &Principal, request: &Search, config: &Config) -> 
     Ok(sql)
 }
 
-pub(super) fn any(predicates: Vec<DfExpr>) -> Option<DfExpr> {
-    predicates.into_iter().reduce(DfExpr::or)
+/// Join conditions as a balanced tree. Planning recurses into it, and a long chain could
+/// overflow the stack of its thread.
+pub(super) fn join(
+    mut conditions: Vec<DfExpr>,
+    operator: fn(DfExpr, DfExpr) -> DfExpr,
+) -> Option<DfExpr> {
+    while conditions.len() > 1 {
+        let mut rest = conditions.into_iter();
+        let mut pairs = Vec::with_capacity(rest.len().div_ceil(2));
+        while let Some(left) = rest.next() {
+            pairs.push(match rest.next() {
+                Some(right) => operator(left, right),
+                None => left,
+            });
+        }
+        conditions = pairs;
+    }
+    conditions.pop()
 }
 
 pub(super) struct Body {
@@ -90,12 +106,11 @@ impl<'a> Plan<'a> {
                     ..
                 } => {
                     let name = columns::text(i);
-                    predicates.extend(
-                        terms
-                            .iter()
-                            .map(|term| contains(col(&name), lit((*term).to_owned())))
-                            .reduce(DfExpr::and),
-                    );
+                    let found = terms
+                        .iter()
+                        .map(|term| contains(col(&name), lit((*term).to_owned())))
+                        .collect();
+                    predicates.extend(join(found, DfExpr::and));
                     if *ignore_spaces && compact {
                         predicates.push(contains(col(columns::compact(i)), lit(text::compact(q))));
                     }
@@ -122,7 +137,7 @@ impl<'a> Plan<'a> {
             q,
             terms,
             substrings,
-            substring_match: any(predicates),
+            substring_match: join(predicates, DfExpr::or),
             bodies,
             words,
             symbols,
@@ -135,6 +150,12 @@ impl<'a> Plan<'a> {
     /// Ignore full-text fields, for example to compare whole titles only.
     pub fn substrings_only(mut self) -> Self {
         self.bodies.clear();
+        self
+    }
+
+    /// Search full-text fields only.
+    pub fn bodies_only(mut self) -> Self {
+        self.substring_match = None;
         self
     }
 }
@@ -164,6 +185,20 @@ fn body_terms<'a>(q: &'a str, terms: &[&'a str]) -> (Vec<&'a str>, Vec<&'a str>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn joined_conditions_form_a_shallow_tree() {
+        let names = |count: usize| (0..count).map(|i| col(format!("c{i}"))).collect();
+        assert!(join(names(0), DfExpr::and).is_none());
+        for (count, sql) in [
+            (1, "c0"),
+            (3, "((c0 AND c1) AND c2)"),
+            (5, "(((c0 AND c1) AND (c2 AND c3)) AND c4)"),
+        ] {
+            let joined = join(names(count), DfExpr::and).unwrap();
+            assert_eq!(expr_to_sql_string(&joined).unwrap(), sql);
+        }
+    }
 
     #[test]
     fn full_text_terms_separate_words_symbols_and_punctuation() {
