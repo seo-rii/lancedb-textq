@@ -343,13 +343,18 @@ async fn validation_never_widens_to_a_browse_or_uses_unselected_embedding_fields
 use axum::{Json, http::StatusCode, routing::post as route_post};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 #[derive(Default)]
 struct Mock {
     calls: Mutex<Vec<Vec<String>>>,
     unavailable: AtomicBool,
+    /// Fail this many requests, then recover.
+    interruptions: AtomicUsize,
+    /// Permanently reject requests that contain this text.
+    rejected: Mutex<Option<&'static str>>,
+    dimensions: Mutex<Option<Value>>,
 }
 
 impl Mock {
@@ -373,7 +378,19 @@ async fn provider() -> (String, Arc<Mock>, tokio::task::JoinHandle<()>) {
                 let inputs: Vec<String> = serde_json::from_value(value["input"].clone()).unwrap();
                 assert!((1..=16).contains(&inputs.len()));
                 state.calls.lock().unwrap().push(inputs.clone());
-                if state.unavailable.load(Ordering::SeqCst) {
+                *state.dimensions.lock().unwrap() = value.get("dimensions").cloned();
+                let rejected = *state.rejected.lock().unwrap();
+                if rejected.is_some_and(|text| inputs.iter().any(|input| input.contains(text))) {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"error":"private-error"})),
+                    );
+                }
+                let interrupted = state
+                    .interruptions
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok();
+                if interrupted || state.unavailable.load(Ordering::SeqCst) {
                     return (
                         StatusCode::SERVICE_UNAVAILABLE,
                         Json(json!({"error":"private-error"})),
@@ -459,7 +476,15 @@ async fn provider_batches_only_new_inputs_and_never_commits_a_failed_batch() {
         503,
     )
     .await;
-    assert_eq!(failed, json!({"error":"embedding provider unavailable"}));
+    assert_eq!(
+        failed,
+        json!({"error":"embedding provider unavailable","code":"embedding_unavailable"})
+    );
+    // The first request and two retries.
+    assert_eq!(
+        state.calls()[1..],
+        [["passage: riverbank\na tree"]; 3].map(Vec::from)
+    );
     assert_hits(
         &post(&app, SEARCH, PUBLIC, q.clone()).await,
         3,
@@ -468,7 +493,7 @@ async fn provider_batches_only_new_inputs_and_never_commits_a_failed_batch() {
     state.unavailable.store(false, Ordering::SeqCst);
     post(&app, DOCUMENTS, WRITER, json!({"documents":[updated]})).await;
     assert_hits(&post(&app, SEARCH, PUBLIC, q).await, 2, &["c", "d"]);
-    assert_eq!(state.calls()[2], ["passage: riverbank\na tree"]);
+    assert_eq!(state.calls()[4..], [["passage: riverbank\na tree"]]);
     post(
         &app,
         DELETE_BATCH,
@@ -476,7 +501,7 @@ async fn provider_batches_only_new_inputs_and_never_commits_a_failed_batch() {
         json!({"documents":[{"id":"d","version":2}]}),
     )
     .await;
-    assert_eq!(state.calls().len(), 3);
+    assert_eq!(state.calls().len(), 5);
     handle.abort();
 }
 
@@ -698,6 +723,84 @@ async fn auto_pins_the_original_title_and_no_provider_call_discloses_hidden_rows
     let result = post(&app, SEARCH, PUBLIC, pin).await;
     assert_eq!(result["semantic"], "skipped");
     assert_hits(&result, 2, &["z", "a"]);
+    assert!(state.calls().is_empty());
+    handle.abort();
+}
+
+#[tokio::test]
+async fn document_embeddings_survive_interruptions_and_partial_failures() {
+    let dir = TempDir::new().unwrap();
+    let (url, state, handle) = provider().await;
+    let app = profiled(&dir, provider_profile(), Some(&url), CacheConfig::default()).await;
+    request(&app, "POST", "/indexes", ADMIN, vector_config(), 201).await;
+    state.interruptions.store(1, Ordering::SeqCst);
+    let first = json!({"documents":[doc("a", 1, "Oak", "")]});
+    post(&app, DOCUMENTS, WRITER, first).await;
+    assert_eq!(state.calls().len(), 2);
+
+    // 40 inputs need three requests. One of them can never succeed.
+    let batch: Vec<_> = (0..40)
+        .map(|i| doc(&format!("n{i}"), i, &format!("title {i:02}"), ""))
+        .collect();
+    let batch = json!({"documents": batch});
+    *state.rejected.lock().unwrap() = Some("title 20");
+    state.calls.lock().unwrap().clear();
+    request(&app, "POST", DOCUMENTS, WRITER, batch.clone(), 503).await;
+    assert_eq!(state.calls().len(), 3);
+    assert_eq!(post(&app, SEARCH, ADMIN, json!({})).await["total"], 1);
+    *state.rejected.lock().unwrap() = None;
+    state.calls.lock().unwrap().clear();
+    post(&app, DOCUMENTS, WRITER, batch).await;
+    let calls = state.calls();
+    assert_eq!(calls.len(), 1, "embedded again: {calls:?}");
+    assert!(calls[0].contains(&"passage: title 20".to_owned()));
+    assert_eq!(post(&app, SEARCH, ADMIN, json!({})).await["total"], 41);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn embedding_dimensions_are_sent_only_on_request() {
+    let (url, state, handle) = provider().await;
+    for (requested, expected) in [(false, None), (true, Some(json!(2)))] {
+        let dir = TempDir::new().unwrap();
+        let mut profile = provider_profile();
+        profile["embedding"]["sendDimensions"] = json!(requested);
+        let app = profiled(&dir, profile, Some(&url), CacheConfig::default()).await;
+        request(&app, "POST", "/indexes", ADMIN, vector_config(), 201).await;
+        let batch = json!({"documents":[doc("a", 1, "Oak", "")]});
+        post(&app, DOCUMENTS, WRITER, batch).await;
+        assert_eq!(*state.dimensions.lock().unwrap(), expected);
+    }
+    handle.abort();
+}
+
+#[tokio::test]
+async fn mismatched_embedding_profiles_blame_the_server_once_the_index_exists() {
+    let dir = TempDir::new().unwrap();
+    let app = open(&dir).await;
+    request(&app, "POST", "/indexes", ADMIN, vector_config(), 201).await;
+    drop(app);
+    let (url, state, handle) = provider().await;
+    let profile = json!({"embedding":{"model":"other"}});
+    let app = profiled(&dir, profile.clone(), Some(&url), CacheConfig::default()).await;
+    let batch = json!({"documents":[doc("a", 1, "Oak", "")]});
+    let error = request(&app, "POST", DOCUMENTS, WRITER, batch, 503).await;
+    assert_eq!(error["code"], "server_misconfigured");
+    // Searches that need no embedding continue.
+    assert_hits(
+        &post(&app, SEARCH, PUBLIC, json!({"q":"oak"})).await,
+        0,
+        &[],
+    );
+    drop(app);
+
+    // The caller can still correct an index that does not exist yet.
+    let dir = TempDir::new().unwrap();
+    let app = profiled(&dir, profile, Some(&url), CacheConfig::default()).await;
+    for index in [vector_config(), config()] {
+        let error = request(&app, "POST", "/indexes", ADMIN, index, 400).await;
+        assert_eq!(error["code"], "invalid_request");
+    }
     assert!(state.calls().is_empty());
     handle.abort();
 }

@@ -8,7 +8,7 @@ use crate::{
     error::{Error, Result},
     filter::{self, Filter},
     model::Config,
-    text,
+    text::{self, MAX_QUERY_BYTES, MAX_QUERY_TERMS},
 };
 
 const MAX_PHRASES: usize = 4096;
@@ -71,7 +71,7 @@ fn phrase(raw: &str) -> Result<String> {
     if name.len() > MAX_PHRASE_BYTES
         || name.is_empty()
         || name.contains('\0')
-        || name.split_whitespace().count() > 16
+        || name.split_whitespace().count() > MAX_QUERY_TERMS
     {
         return Err(Error::bad(
             "natural search phrases must contain 1 to 16 words, at most 256 bytes and no NUL",
@@ -179,7 +179,10 @@ impl Rules {
     }
 
     pub(crate) fn analyze(&self, q: &str, config: &Config) -> Result<Analysis> {
-        if q.len() > 1024 || q.contains('\0') || q.split_whitespace().count() > 16 {
+        if q.len() > MAX_QUERY_BYTES
+            || q.contains('\0')
+            || q.split_whitespace().count() > MAX_QUERY_TERMS
+        {
             return Err(Error::bad(
                 "natural search exceeds 1024 bytes, contains NUL, or has over 16 terms",
             ));
@@ -188,25 +191,36 @@ impl Rules {
         let mut result = Analysis::default();
         let mut scans = 0;
         let mut rest = q.trim();
+        let mut punctuation = None;
         while !rest.is_empty() {
             let (span, rule) = longest(rest, dictionary);
             rest = rest[span.len()..].trim_start();
             let group = match rule {
                 Some(Rule::Stop) => continue,
                 Some(Rule::Filter(i)) => {
-                    let predicate =
-                        filter::predicate(&self.filters[*i].filter, &config.filterable_attributes)
-                            .map_err(Error::bad)?;
+                    let predicate = filter::predicate(
+                        &self.filters[*i].filter,
+                        &config.filterable_attributes,
+                        config.format,
+                    )
+                    .map_err(Error::bad)?;
                     if !result.filters.contains(&predicate) {
                         result.filters.push(predicate);
                     }
                     continue;
                 }
                 Some(Rule::Search(group)) => group.clone(),
-                None => Group {
-                    originals: vec![span.to_owned()],
-                    ..Group::default()
-                },
+                None => {
+                    let word = text::trim_punctuation(span);
+                    if word.is_empty() {
+                        punctuation.get_or_insert(span);
+                        continue;
+                    }
+                    Group {
+                        originals: vec![word.to_owned()],
+                        ..Group::default()
+                    }
+                }
             };
             // Typing two names for the same concept should not increase its
             // weight. Both names are now original terms, and either may have
@@ -236,6 +250,15 @@ impl Rules {
                 return Err(Error::bad("natural search exceeds 32 expanded terms"));
             }
         }
+        if result.groups.is_empty()
+            && result.filters.is_empty()
+            && let Some(span) = punctuation
+        {
+            result.groups.push(Group {
+                originals: vec![span.to_owned()],
+                ..Group::default()
+            });
+        }
         if result.groups.is_empty() && result.filters.is_empty() {
             return Err(Error::bad(
                 "natural search requires a searchable term or a filter phrase",
@@ -246,8 +269,8 @@ impl Rules {
 }
 
 // The caller has already normalized q to NFC, lower case and single spaces.
-// Probe whole phrases from longest to shortest. Unknown words remain intact,
-// including symbols such as C++ and A+B and words that happen to end in 로.
+// Probe whole phrases from longest to shortest. Unknown words keep symbols, as in
+// C++ and A+B, and endings such as 로. They lose only sentence punctuation.
 fn longest<'q, 'd>(q: &'q str, dictionary: &'d Dictionary) -> (&'q str, Option<&'d Rule>) {
     let mut span = q;
     loop {
@@ -265,7 +288,7 @@ fn lookup<'a>(span: &str, dictionary: &'a Dictionary) -> Option<&'a Rule> {
     if let Some(rule) = dictionary.get(span) {
         return Some(rule);
     }
-    let base = span.trim_end_matches(['.', ',', '!', '?', '…', '。', '！', '？']);
+    let base = text::trim_punctuation(span);
     if base != span
         && let Some(rule) = dictionary.get(base)
     {
@@ -386,6 +409,21 @@ mod tests {
     }
 
     #[test]
+    fn unknown_words_lose_sentence_punctuation() {
+        let rules = Rules::default();
+        let originals = |q: &str| -> Vec<String> {
+            let analysis = rules.analyze(q, &config()).unwrap();
+            let groups = analysis.groups.into_iter();
+            groups.flat_map(|group| group.originals).collect()
+        };
+        assert_eq!(
+            originals("node.js? 그래프, 그래프 !"),
+            ["node.js", "그래프"]
+        );
+        assert_eq!(originals("?!"), ["?!"]);
+    }
+
+    #[test]
     fn filter_phrases_require_index_permission_and_can_stand_alone() {
         let rules = rules(json!({
             "filters": [{"phrase":"for beginners","filter":{"field":"level","op":"lte","value":2}}],
@@ -394,7 +432,7 @@ mod tests {
         }));
         let mut config = config();
         let result = rules.analyze("show me for beginners", &config).unwrap();
-        assert_eq!(result.filters, ["f0_num <= 2"]);
+        assert_eq!(result.filters, ["(f0_num <= 2 OR f0_dec <= 2.0)"]);
         assert!(result.groups.is_empty());
         assert!(rules.analyze("easy", &config).unwrap().filters.is_empty());
         assert!(rules.analyze("show me", &config).is_err());

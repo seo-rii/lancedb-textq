@@ -1,243 +1,60 @@
-use std::{collections::HashSet, sync::Arc};
+//! HTTP handlers. [`crate::request`] has already authenticated and admitted them.
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use axum::{
-    Extension, Json, Router,
-    extract::{DefaultBodyLimit, FromRequest, Path, Query, Request, State},
-    http::{StatusCode, header},
-    middleware::{self, Next},
+    Extension, Json,
+    extract::{FromRequest, FromRequestParts, Path, Query, Request, State},
+    http::{StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json, value::RawValue};
-use subtle::ConstantTimeEq;
-use tokio::sync::Semaphore;
+use tokio::sync::Mutex;
 
 use crate::{
-    EncryptionConfig, SearchProfiles,
-    cache::{CacheConfig, SearchCache},
+    auth::{Keys, Principal},
+    cache::SearchCache,
     error::{Error, Result},
-    model::{self, Config, Deletion, Documents, MultiSearch, Search, Tombstone, WriteStats},
-    store::Store,
+    metrics::Metrics,
+    model::{Config, Deletion, Documents, MultiSearch, Search, Tombstone, WriteStats},
+    request::Lanes,
+    store::{Stats, Store},
 };
 
-/// A read-only key. Its immutable scope is assigned by the server operator.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SearchKey {
-    pub key: String,
-    pub indexes: Vec<String>,
-    pub subject: Option<String>,
-}
+const READY_TTL: Duration = Duration::from_secs(5);
+const READY_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// May insert, replace or delete documents only in the listed indexes.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WriteKey {
-    pub key: String,
-    pub indexes: Vec<String>,
-}
-
-#[derive(Clone)]
-pub enum Principal {
-    Admin,
-    Reader {
-        indexes: Arc<[String]>,
-        subject: Option<String>,
-    },
-    Writer {
-        indexes: Arc<[String]>,
-    },
-}
-
-impl Principal {
-    fn admin(&self) -> Result<()> {
-        if matches!(self, Self::Admin) {
-            Ok(())
-        } else {
-            Err(Error::forbidden())
-        }
-    }
-
-    fn read(&self, name: &str) -> Result<()> {
-        match self {
-            Self::Admin => Ok(()),
-            Self::Reader { indexes, .. } if indexes.iter().any(|i| i == name) => Ok(()),
-            _ => Err(Error::forbidden()),
-        }
-    }
-
-    fn write(&self, name: &str) -> Result<()> {
-        match self {
-            Self::Admin => Ok(()),
-            Self::Writer { indexes } if indexes.iter().any(|i| i == name) => Ok(()),
-            _ => Err(Error::forbidden()),
-        }
-    }
-}
-
-struct Service {
-    store: Store,
-    cache: SearchCache,
-    keys: Vec<(String, Principal)>,
-    permits: Semaphore,
+pub(crate) struct Service {
+    pub store: Store,
+    pub cache: SearchCache,
+    pub keys: Keys,
+    pub lanes: Lanes,
+    pub metrics: Metrics,
     writer_id: String,
+    ready: Mutex<Option<(Instant, bool)>>,
 }
 
-type App = Arc<Service>;
+pub(crate) type Shared = Arc<Service>;
 
-fn validate_key(key: &str) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        (16..=512).contains(&key.len()) && key.bytes().all(|c| c.is_ascii_graphic()),
-        "keys must contain 16 to 512 visible ASCII characters"
-    );
-    Ok(())
-}
-
-fn scoped_indexes(
-    key: &str,
-    indexes: Vec<String>,
-    unique: &mut HashSet<String>,
-) -> anyhow::Result<Arc<[String]>> {
-    validate_key(key)?;
-    anyhow::ensure!(unique.insert(key.to_owned()), "duplicate key");
-    anyhow::ensure!(
-        !indexes.is_empty() && indexes.iter().all(|i| model::check_index(i).is_ok()),
-        "each scoped key needs a nonempty list of valid indexes"
-    );
-    Ok(indexes.into())
-}
-
-pub async fn app(uri: &str, master_key: &str, keys: Vec<SearchKey>) -> anyhow::Result<Router> {
-    app_with_cache(uri, master_key, keys, CacheConfig::default()).await
-}
-
-/// Build a router with an instance-local cache and optional shared Redis cache.
-pub async fn app_with_cache(
-    uri: &str,
-    master_key: &str,
-    keys: Vec<SearchKey>,
-    cache: CacheConfig,
-) -> anyhow::Result<Router> {
-    app_with_encryption(uri, master_key, keys, cache, EncryptionConfig::default()).await
-}
-
-/// Build a router with explicit storage and Redis encryption keys.
-pub async fn app_with_encryption(
-    uri: &str,
-    master_key: &str,
-    keys: Vec<SearchKey>,
-    cache: CacheConfig,
-    encryption: EncryptionConfig,
-) -> anyhow::Result<Router> {
-    app_with_write_keys(uri, master_key, keys, Vec::new(), cache, encryption).await
-}
-
-/// Build a router with separate scoped readers and document writers.
-pub async fn app_with_write_keys(
-    uri: &str,
-    master_key: &str,
-    readers: Vec<SearchKey>,
-    writers: Vec<WriteKey>,
-    cache: CacheConfig,
-    encryption: EncryptionConfig,
-) -> anyhow::Result<Router> {
-    app_with_profiles(
-        uri,
-        master_key,
-        readers,
-        writers,
-        cache,
-        encryption,
-        SearchProfiles::default(),
-    )
-    .await
-}
-
-/// Build a router with operator-supplied natural search and optional embedding settings.
-pub async fn app_with_profiles(
-    uri: &str,
-    master_key: &str,
-    readers: Vec<SearchKey>,
-    writers: Vec<WriteKey>,
-    cache: CacheConfig,
-    encryption: EncryptionConfig,
-    profiles: SearchProfiles,
-) -> anyhow::Result<Router> {
-    validate_key(master_key)?;
-    let mut auth = vec![(master_key.to_owned(), Principal::Admin)];
-    let mut unique = HashSet::from([master_key.to_owned()]);
-    for SearchKey {
-        key,
-        indexes,
-        subject,
-    } in readers
-    {
-        let indexes = scoped_indexes(&key, indexes, &mut unique)?;
-        if let Some(s) = &subject {
-            anyhow::ensure!(model::check_id(s).is_ok(), "invalid key subject");
-        }
-        auth.push((key, Principal::Reader { indexes, subject }));
-    }
-    for WriteKey { key, indexes } in writers {
-        let indexes = scoped_indexes(&key, indexes, &mut unique)?;
-        auth.push((key, Principal::Writer { indexes }));
-    }
-    let state = Arc::new(Service {
-        cache: SearchCache::new(cache, encryption.cache_key(master_key))?,
-        store: Store::connect(uri, &encryption)
-            .await?
-            .with_profiles(profiles),
-        keys: auth,
-        permits: Semaphore::new(16),
-        writer_id: uuid::Uuid::new_v4().to_string(),
-    });
-    Ok(Router::new()
-        .route("/indexes", post(create))
-        .route("/indexes/{index}", get(settings))
-        .route("/indexes/{index}/documents", post(upsert))
-        .route("/indexes/{index}/documents/{id}", delete(remove))
-        .route(
-            "/indexes/{index}/documents/delete",
-            post(remove_batch).delete(remove),
-        )
-        .route("/indexes/{index}/search", post(search))
-        .route("/indexes/{index}/optimize", post(optimize))
-        .route("/multi-search", post(multi_search))
-        .route_layer(middleware::from_fn_with_state(state.clone(), authenticate))
-        .route("/health", get(|| async { Json(json!({"status":"ok"})) }))
-        .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
-        .with_state(state))
-}
-
-async fn authenticate(
-    State(app): State<App>,
-    mut request: Request,
-    next: Next,
-) -> Result<Response> {
-    let key = request
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .ok_or_else(Error::unauthorized)?;
-    let mut principal = None;
-    for (secret, value) in &app.keys {
-        if bool::from(secret.as_bytes().ct_eq(key.as_bytes())) {
-            principal = Some(value.clone());
+impl Service {
+    pub fn new(store: Store, cache: SearchCache, keys: Keys) -> Self {
+        Self {
+            store,
+            cache,
+            keys,
+            lanes: Lanes::default(),
+            metrics: Metrics::default(),
+            writer_id: uuid::Uuid::new_v4().to_string(),
+            ready: Mutex::new(None),
         }
     }
-    request
-        .extensions_mut()
-        .insert(principal.ok_or_else(Error::unauthorized)?);
-    let _permit = app
-        .permits
-        .try_acquire()
-        .map_err(|_| Error::unavailable("server busy, retry later"))?;
-    Ok(next.run(request).await)
 }
 
-struct Body<T>(T);
+// Axum rejects malformed input with plain text. Answer in the API's error format.
+pub(crate) struct Body<T>(T);
 
 impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for Body<T> {
     type Rejection = Error;
@@ -250,8 +67,90 @@ impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for Body<T> {
     }
 }
 
-async fn create(
-    State(app): State<App>,
+pub(crate) struct Route<T>(T);
+
+impl<T: DeserializeOwned + Send, S: Send + Sync> FromRequestParts<S> for Route<T> {
+    type Rejection = Error;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self> {
+        let Path(value) = Path::<T>::from_request_parts(parts, state)
+            .await
+            .map_err(|e| Error::bad(e.body_text()))?;
+        Ok(Self(value))
+    }
+}
+
+pub(crate) struct Options<T>(T);
+
+impl<T: DeserializeOwned, S: Send + Sync> FromRequestParts<S> for Options<T> {
+    type Rejection = Error;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self> {
+        let Query(value) = Query::<T>::from_request_parts(parts, state)
+            .await
+            .map_err(|e| Error::bad(e.body_text()))?;
+        Ok(Self(value))
+    }
+}
+
+pub(crate) async fn health() -> Json<Value> {
+    Json(json!({"status": "ok"}))
+}
+
+/// Unauthenticated, so at most one storage request runs per interval.
+pub(crate) async fn ready(State(app): State<Shared>) -> Result<Json<Value>> {
+    let mut last = app.ready.lock().await;
+    let ready = match *last {
+        Some((checked, ready)) if checked.elapsed() < READY_TTL => ready,
+        _ => {
+            let ready = match tokio::time::timeout(READY_TIMEOUT, app.store.ping()).await {
+                Ok(Ok(())) => true,
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "storage is not ready");
+                    false
+                }
+                Err(_) => {
+                    tracing::warn!("storage did not answer in time");
+                    false
+                }
+            };
+            *last = Some((Instant::now(), ready));
+            ready
+        }
+    };
+    if ready {
+        Ok(Json(json!({"status": "ready"})))
+    } else {
+        Err(Error::storage_unavailable())
+    }
+}
+
+pub(crate) async fn metrics(
+    State(app): State<Shared>,
+    Extension(who): Extension<Principal>,
+) -> Result<Response> {
+    who.admin()?;
+    let content_type = [(header::CONTENT_TYPE, "text/plain; version=0.0.4")];
+    Ok((content_type, app.metrics.render(&app.lanes)).into_response())
+}
+
+pub(crate) async fn list(
+    State(app): State<Shared>,
+    Extension(who): Extension<Principal>,
+) -> Result<Json<Value>> {
+    who.admin()?;
+    let indexes: Vec<_> = app
+        .store
+        .list()
+        .await?
+        .into_iter()
+        .map(|name| json!({"name": name}))
+        .collect();
+    Ok(Json(json!({"indexes": indexes})))
+}
+
+pub(crate) async fn create(
+    State(app): State<Shared>,
     Extension(who): Extension<Principal>,
     Body(config): Body<Config>,
 ) -> Result<(StatusCode, Json<Value>)> {
@@ -261,24 +160,44 @@ async fn create(
     Ok((StatusCode::CREATED, Json(json!({"name": name}))))
 }
 
-async fn settings(
-    State(app): State<App>,
+pub(crate) async fn settings(
+    State(app): State<Shared>,
     Extension(who): Extension<Principal>,
-    Path(index): Path<String>,
+    Route(index): Route<String>,
 ) -> Result<Json<Config>> {
     who.admin()?;
     Ok(Json(app.store.get(&index).await?.config.clone()))
 }
 
-async fn upsert(
-    State(app): State<App>,
+pub(crate) async fn drop_index(
+    State(app): State<Shared>,
     Extension(who): Extension<Principal>,
-    Path(index): Path<String>,
+    Route(index): Route<String>,
+) -> Result<Json<Value>> {
+    who.admin()?;
+    app.store.drop_index(&index).await?;
+    Ok(Json(json!({"status": "ok"})))
+}
+
+pub(crate) async fn stats(
+    State(app): State<Shared>,
+    Extension(who): Extension<Principal>,
+    Route(index): Route<String>,
+) -> Result<Json<Stats>> {
+    who.admin()?;
+    Ok(Json(app.store.get(&index).await?.stats().await?))
+}
+
+pub(crate) async fn upsert(
+    State(app): State<Shared>,
+    Extension(who): Extension<Principal>,
+    Route(index): Route<String>,
     Body(batch): Body<Documents>,
 ) -> Result<Response> {
     who.write(&index)?;
+    let documents = batch.into_batch()?;
     let collection = app.store.writable(&index).await?;
-    let stats = collection.upsert(batch.documents).await?;
+    let stats = collection.upsert(documents).await?;
     let mut response = Json(stats).into_response();
     if matches!(who, Principal::Admin) {
         response.headers_mut().insert(
@@ -290,54 +209,80 @@ async fn upsert(
 }
 
 #[derive(Deserialize)]
-struct DeletePath {
+pub(crate) struct DocumentPath {
     index: String,
-    id: Option<String>,
+    /// The static batch route also matches the literal ID "delete".
+    #[serde(default = "literal_delete")]
+    id: String,
 }
 
-async fn remove(
-    State(app): State<App>,
-    Extension(who): Extension<Principal>,
-    Path(DeletePath { index, id }): Path<DeletePath>,
-    Query(delete): Query<Deletion>,
-) -> Result<Json<WriteStats>> {
-    who.write(&index)?;
-    // The static batch route also matches DELETE for the literal ID "delete".
-    let id = id.unwrap_or_else(|| "delete".into());
-    Ok(Json(
-        app.store
-            .writable(&index)
-            .await?
-            .delete(id, delete.version)
-            .await?,
-    ))
+fn literal_delete() -> String {
+    "delete".into()
 }
 
-async fn remove_batch(
-    State(app): State<App>,
+pub(crate) async fn document(
+    State(app): State<Shared>,
     Extension(who): Extension<Principal>,
-    Path(index): Path<String>,
-    Body(batch): Body<Documents<Tombstone>>,
+    Route(DocumentPath { index, id }): Route<DocumentPath>,
+) -> Result<Json<Box<RawValue>>> {
+    who.read(&index)?;
+    let collection = app.store.get(&index).await?;
+    Ok(Json(collection.document(&who, &id).await?))
+}
+
+pub(crate) async fn remove(
+    State(app): State<Shared>,
+    Extension(who): Extension<Principal>,
+    Route(DocumentPath { index, id }): Route<DocumentPath>,
+    Options(delete): Options<Deletion>,
 ) -> Result<Json<WriteStats>> {
     who.write(&index)?;
     let collection = app.store.writable(&index).await?;
-    Ok(Json(collection.delete_many(batch.documents).await?))
+    Ok(Json(collection.delete(id, delete.version).await?))
 }
 
-async fn optimize(
-    State(app): State<App>,
+pub(crate) async fn remove_batch(
+    State(app): State<Shared>,
     Extension(who): Extension<Principal>,
-    Path(index): Path<String>,
+    Route(index): Route<String>,
+    Body(batch): Body<Documents<Tombstone>>,
+) -> Result<Json<WriteStats>> {
+    who.write(&index)?;
+    let documents = batch.into_batch()?;
+    let collection = app.store.writable(&index).await?;
+    Ok(Json(collection.delete_many(documents).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Maintenance {
+    older_than_hours: Option<u32>,
+}
+
+pub(crate) async fn optimize(
+    State(app): State<Shared>,
+    Extension(who): Extension<Principal>,
+    Route(index): Route<String>,
+    Options(options): Options<Maintenance>,
 ) -> Result<Json<Value>> {
     who.admin()?;
-    app.store.writable(&index).await?.optimize().await?;
-    Ok(Json(json!({"status":"ok"})))
+    let keep = match options.older_than_hours {
+        // A search pins a version. Never remove one that can still be in use.
+        Some(0) => return Err(Error::bad("olderThanHours must be at least 1")),
+        hours => hours.map(|hours| lancedb::table::Duration::hours(hours.into())),
+    };
+    let collection = app.store.writable(&index).await?;
+    let mut body = json!({"status": "ok"});
+    if let Some(pruned) = collection.optimize(keep).await? {
+        body["pruned"] = json!(pruned);
+    }
+    Ok(Json(body))
 }
 
-async fn search(
-    State(app): State<App>,
+pub(crate) async fn search(
+    State(app): State<Shared>,
     Extension(who): Extension<Principal>,
-    Path(index): Path<String>,
+    Route(index): Route<String>,
     Body(request): Body<Search>,
 ) -> Result<Response> {
     who.read(&index)?;
@@ -347,6 +292,7 @@ async fn search(
         .await?
         .search(&who, request, &app.cache)
         .await?;
+    app.metrics.page(page.status);
     response(&who, page.status, &*page.body)
 }
 
@@ -360,8 +306,8 @@ fn response(who: &Principal, status: &str, body: impl Serialize) -> Result<Respo
     Ok(response)
 }
 
-async fn multi_search(
-    State(app): State<App>,
+pub(crate) async fn multi_search(
+    State(app): State<Shared>,
     Extension(who): Extension<Principal>,
     Body(batch): Body<MultiSearch>,
 ) -> Result<Response> {
@@ -372,14 +318,15 @@ async fn multi_search(
         who.read(&query.index)?;
     }
     let mut results = Vec::with_capacity(batch.queries.len());
-    for query in batch.queries {
-        results.push(
-            app.store
-                .get(&query.index)
-                .await?
-                .search(&who, query.request, &app.cache)
-                .await?,
-        );
+    for (i, query) in batch.queries.into_iter().enumerate() {
+        let within = |e: Error| e.within(format_args!("queries[{i}]"));
+        let collection = app.store.get(&query.index).await.map_err(within)?;
+        let page = collection
+            .search(&who, query.request, &app.cache)
+            .await
+            .map_err(within)?;
+        app.metrics.page(page.status);
+        results.push(page);
     }
     #[derive(Serialize)]
     struct Batch<'a> {

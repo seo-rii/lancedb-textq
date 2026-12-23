@@ -25,6 +25,7 @@ blake3 = "1"
 bytes = "1"
 futures = "0.3"
 hex = "0.4"
+indexmap = { version = "2", features = ["serde"] }
 lance-core = "=15.0.0"
 lance-index = "=15.0.0"
 lance-io = { version = "=15.0.0", default-features = false }
@@ -36,7 +37,7 @@ redis = { version = "1.8", default-features = false, features = ["tokio-rustls-c
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value"] }
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order", "raw_value"] }
 subtle = "2"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "0.1"

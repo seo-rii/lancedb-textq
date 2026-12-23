@@ -13,12 +13,18 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
 
+#[path = "http/documents.rs"]
+mod documents;
 #[path = "http/general.rs"]
 mod general;
 #[path = "http/natural.rs"]
 mod natural;
+#[path = "http/operations.rs"]
+mod operations;
 #[path = "http/query.rs"]
 mod query;
+#[path = "http/text.rs"]
+mod text;
 
 const ADMIN: &str = "test-admin-key-for-textq-http-fixture";
 const ROTATED_ADMIN: &str = "test-rotated-admin-key-for-textq-http-fixture";
@@ -526,7 +532,8 @@ async fn batch_deletes_reject_invalid_input_before_any_change() {
         json!({"id":" ", "version":1}),
         json!({"id":"a\n", "version":1}),
         json!({"id":"한".repeat(86), "version":1}),
-        json!({"id":2, "version":1}),
+        json!({"id":2.5, "version":1}),
+        json!({"id":true, "version":1}),
         json!({"id":"y", "version":0}),
         json!({"id":"y", "version":-1}),
         json!({"id":"y", "version":1.5}),

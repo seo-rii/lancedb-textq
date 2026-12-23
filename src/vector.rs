@@ -14,15 +14,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
+    columns::{DISTANCE, EMBEDDING, EMBEDDING_SOURCE, HAS_EMBEDDING, ROW_ID},
+    document::{self, Fields},
     error::{Error, Result},
-    model::{self, Config, Document},
+    model::{self, Config},
     search::column,
 };
 
 pub(crate) const VECTOR_FIELD: &str = "_vector";
-pub(crate) const EMBEDDING: &str = "embedding";
-pub(crate) const PRESENT: &str = "has_embedding";
-pub(crate) const SOURCE: &str = "embedding_source";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -75,8 +74,8 @@ impl VectorConfig {
 
     pub fn storage_fields(&self) -> [Field; 3] {
         [
-            Field::new(PRESENT, DataType::Boolean, false),
-            Field::new(SOURCE, DataType::Utf8, false),
+            Field::new(HAS_EMBEDDING, DataType::Boolean, false),
+            Field::new(EMBEDDING_SOURCE, DataType::Utf8, false),
             Field::new(
                 EMBEDDING,
                 DataType::new_fixed_size_list(DataType::Float32, self.dimensions as i32, true),
@@ -85,23 +84,20 @@ impl VectorConfig {
         ]
     }
 
-    // Remove embeddings before serializing the payload. Missing embeddings and
-    // tombstones get zero padding and never participate in cosine search.
-    pub fn take_columns<'a>(
-        &self,
-        docs: impl ExactSizeIterator<Item = Option<&'a mut Document>>,
-    ) -> Result<[ArrayRef; 3]> {
+    // Missing embeddings and tombstones get zero padding and never participate
+    // in cosine search.
+    pub fn arrays(&self, docs: &[&Fields]) -> Result<[ArrayRef; 3]> {
         let mut present = Vec::with_capacity(docs.len());
         let floats = Float32Builder::with_capacity(docs.len() * self.dimensions);
         let mut vectors =
             FixedSizeListBuilder::with_capacity(floats, self.dimensions as i32, docs.len());
-        for doc in docs {
-            let value = doc.and_then(|d| d.remove(VECTOR_FIELD));
+        for (i, doc) in docs.iter().enumerate() {
+            let value = doc.get(VECTOR_FIELD);
             present.push(value.is_some());
             match value {
-                Some(value) => vectors
-                    .values()
-                    .append_slice(&parse_vector(&value, self.dimensions)?),
+                Some(value) => vectors.values().append_slice(
+                    &parse_vector(value, self.dimensions).map_err(|e| e.within(document::at(i)))?,
+                ),
                 None => vectors.values().append_value_n(0., self.dimensions),
             }
             vectors.append(true);
@@ -156,8 +152,8 @@ pub(crate) fn normalize(mut values: Vec<f32>, dimensions: usize) -> Result<Vec<f
 pub(crate) async fn has_candidates(base: &Query) -> Result<bool> {
     let mut stream = base
         .clone()
-        .only_if(format!("{PRESENT} = true"))
-        .select(Select::columns(&[PRESENT]))
+        .only_if(format!("{HAS_EMBEDDING} = true"))
+        .select(Select::columns(&[HAS_EMBEDDING]))
         .limit(1)
         .execute()
         .await?;
@@ -180,20 +176,20 @@ pub(crate) async fn nearest(
     // before taking k, including ties that straddle the limit.
     let mut batches = base
         .clone()
-        .only_if(format!("{PRESENT} = true"))
+        .only_if(format!("{HAS_EMBEDDING} = true"))
         .nearest_to(vector)?
         .column(EMBEDDING)
         .distance_type(DistanceType::Cosine)
         .bypass_vector_index()
         .limit(k)
-        .select(Select::columns(&["_distance"]))
+        .select(Select::columns(&[DISTANCE]))
         .with_row_id()
         .execute()
         .await?;
     let mut hits = Vec::with_capacity(k);
     while let Some(batch) = batches.try_next().await? {
-        let rows = column::<UInt64Array>(&batch, "_rowid")?;
-        let distances = column::<Float32Array>(&batch, "_distance")?;
+        let rows = column::<UInt64Array>(&batch, ROW_ID)?;
+        let distances = column::<Float32Array>(&batch, DISTANCE)?;
         for i in 0..batch.num_rows() {
             let score = (1. - distances.value(i)).clamp(-1., 1.);
             if score >= min_score {
@@ -259,21 +255,21 @@ mod tests {
     }
 
     #[test]
-    fn embeddings_are_separate_from_payloads_and_missing_rows() {
+    fn missing_embeddings_are_flagged_and_padded() {
         let config = VectorConfig {
             model: "example".into(),
             dimensions: 2,
             fields: vec!["body".into()],
         };
-        let mut doc: Document = serde_json::from_value(json!({
-            "body": "text", "_vector": [3, 4]
-        }))
-        .unwrap();
-        let mut missing = Document::new();
-        let [present, sources, vectors] = config
-            .take_columns([Some(&mut doc), Some(&mut missing), None].into_iter())
-            .unwrap();
-        assert_eq!(Value::Object(doc), json!({"body": "text"}));
+        let doc = json!({"body": "text", "_vector": [3, 4]});
+        let missing = Fields::new();
+        let docs = [doc.as_object().unwrap(), &missing, &missing];
+        let [present, sources, vectors] = config.arrays(&docs).unwrap();
+        let bad = json!({"_vector": [0, 0]});
+        let error = config
+            .arrays(&[&missing, bad.as_object().unwrap()])
+            .unwrap_err();
+        assert!(error.message().starts_with("documents[1]: "));
         let [flag, source, embedding] = config.storage_fields();
         assert_eq!(sources.data_type(), source.data_type());
         assert_eq!(present.data_type(), flag.data_type());

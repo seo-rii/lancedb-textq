@@ -1,0 +1,152 @@
+//! Request counters in the Prometheus text format, and the access log. Labels hold
+//! only route templates, never index names, document IDs, queries or keys.
+use std::{
+    collections::BTreeMap,
+    fmt::Write as _,
+    sync::{Mutex, MutexGuard, PoisonError},
+    time::{Duration, Instant},
+};
+
+use axum::{
+    extract::{MatchedPath, Request, State},
+    http::Method,
+    middleware::Next,
+    response::Response,
+};
+
+use crate::{api::Shared, request::Lanes};
+
+const BUCKETS: [f64; 11] = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1., 2.5, 5., 10.];
+
+type Labels = (&'static str, String, u16);
+
+#[derive(Default)]
+pub(crate) struct Metrics {
+    requests: Mutex<BTreeMap<Labels, Histogram>>,
+    pages: Mutex<BTreeMap<&'static str, u64>>,
+}
+
+#[derive(Default)]
+struct Histogram {
+    buckets: [u64; BUCKETS.len()],
+    count: u64,
+    seconds: f64,
+}
+
+// A panic while counting cannot leave these maps in a harmful state.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Metrics {
+    fn request(&self, labels: Labels, elapsed: Duration) {
+        let seconds = elapsed.as_secs_f64();
+        let mut requests = lock(&self.requests);
+        let histogram = requests.entry(labels).or_default();
+        histogram.count += 1;
+        histogram.seconds += seconds;
+        for (count, limit) in histogram.buckets.iter_mut().zip(BUCKETS) {
+            *count += u64::from(seconds <= limit);
+        }
+    }
+
+    /// Count where a result page came from.
+    pub fn page(&self, status: &'static str) {
+        *lock(&self.pages).entry(status).or_default() += 1;
+    }
+
+    pub fn render(&self, lanes: &Lanes) -> String {
+        let mut out = String::from(
+            "# HELP textq_request_duration_seconds Time from request headers to response headers.\n\
+             # TYPE textq_request_duration_seconds histogram\n",
+        );
+        // Writing to a String cannot fail.
+        for ((method, route, status), histogram) in &*lock(&self.requests) {
+            let labels = format!("method=\"{method}\",route=\"{route}\",status=\"{status}\"");
+            let name = "textq_request_duration_seconds";
+            for (count, limit) in histogram.buckets.iter().zip(BUCKETS) {
+                let _ = writeln!(out, "{name}_bucket{{{labels},le=\"{limit}\"}} {count}");
+            }
+            let Histogram { count, seconds, .. } = histogram;
+            let _ = writeln!(out, "{name}_bucket{{{labels},le=\"+Inf\"}} {count}");
+            let _ = writeln!(out, "{name}_sum{{{labels}}} {seconds}");
+            let _ = writeln!(out, "{name}_count{{{labels}}} {count}");
+        }
+        out.push_str(
+            "# HELP textq_result_pages_total Result pages by cache outcome.\n\
+             # TYPE textq_result_pages_total counter\n",
+        );
+        for (status, count) in &*lock(&self.pages) {
+            let _ = writeln!(
+                out,
+                "textq_result_pages_total{{cache=\"{status}\"}} {count}"
+            );
+        }
+        out.push_str(
+            "# HELP textq_active_requests Admitted requests that have not finished.\n\
+             # TYPE textq_active_requests gauge\n",
+        );
+        for lane in lanes.iter() {
+            let (name, active) = (lane.name, lane.active());
+            let _ = writeln!(out, "textq_active_requests{{lane=\"{name}\"}} {active}");
+        }
+        out
+    }
+}
+
+pub(crate) async fn observe(State(app): State<Shared>, request: Request, next: Next) -> Response {
+    let method = match *request.method() {
+        Method::GET => "GET",
+        Method::HEAD => "HEAD",
+        Method::POST => "POST",
+        Method::DELETE => "DELETE",
+        // A client can invent methods. Keep the number of series fixed.
+        _ => "OTHER",
+    };
+    let route = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map_or_else(|| "unmatched".to_owned(), |path| path.as_str().to_owned());
+    let started = Instant::now();
+    let response = next.run(request).await;
+    let elapsed = started.elapsed();
+    let status = response.status().as_u16();
+    let milliseconds = elapsed.as_secs_f64() * 1000.;
+    if status >= 500 {
+        tracing::warn!(method, route, status, milliseconds, "request failed");
+    } else {
+        tracing::debug!(method, route, status, milliseconds, "request");
+    }
+    app.metrics.request((method, route, status), elapsed);
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn histograms_are_cumulative() {
+        let metrics = Metrics::default();
+        for milliseconds in [4, 30, 20_000] {
+            let labels = ("POST", "/multi-search".to_owned(), 200);
+            metrics.request(labels, Duration::from_millis(milliseconds));
+        }
+        metrics.page("miss");
+        let text = metrics.render(&Lanes::default());
+        let labels = r#"{method="POST",route="/multi-search",status="200""#;
+        for (le, count) in [
+            ("0.005", 1),
+            ("0.025", 1),
+            ("0.05", 2),
+            ("10", 2),
+            ("+Inf", 3),
+        ] {
+            let line =
+                format!("textq_request_duration_seconds_bucket{labels},le=\"{le}\"}} {count}\n");
+            assert!(text.contains(&line), "{line}{text}");
+        }
+        assert!(text.contains("textq_result_pages_total{cache=\"miss\"} 1\n"));
+        assert!(text.contains("textq_active_requests{lane=\"trusted\"} 0\n"));
+    }
+}

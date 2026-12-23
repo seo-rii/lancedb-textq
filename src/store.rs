@@ -1,35 +1,35 @@
+//! Open indexes, versioned writes and index maintenance.
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
-use arrow_array::{
-    ArrayRef, BooleanArray, Int64Array, RecordBatch, RecordBatchIterator, StringArray,
-};
-use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use arrow_array::{RecordBatchIterator, StringArray};
 use futures::TryStreamExt;
-use lance_core::datatypes::LANCE_UNENFORCED_PRIMARY_KEY_POSITION;
 use lancedb::{
     Connection, Table,
-    index::{Index, IndexConfig, IndexType, scalar::FtsIndexBuilder},
+    index::{Index, IndexConfig, IndexType},
     query::{ExecutableQuery, QueryBase, Select},
-    table::OptimizeAction,
+    table::{Duration as Age, OptimizeAction},
 };
-use serde_json::Value;
+use serde::Serialize;
 use tokio::sync::{Mutex, OnceCell, RwLock};
 
 use crate::{
+    columns::{self, DOC_KEY},
+    document::{self, RawDocument, Row},
     encryption::{EncryptionConfig, Storage},
     error::{self, Error, Result},
-    filter,
-    model::{self, Attribute, Config, Document, Tokenizer, Tombstone, WriteStats},
+    model::{self, Config, Tombstone, WriteStats},
     profiles::{Profile, SearchProfiles},
-    text,
+    schema::{self, Format, Layout},
 };
 
-const CONFIG: &str = "textq.config.v1";
-const DOC_KEY: &str = "doc_key";
+const TABLE_PREFIX: &str = "textq_";
 
 // Lance retries row conflicts itself. A concurrent schema/index change can
 // instead require planning the entire operation again on a fresh snapshot.
@@ -39,7 +39,7 @@ async fn retry_conflicts<T, F: Future<Output = lancedb::Result<T>>>(
     for delay in [15, 40, 100, 250] {
         match operation().await {
             Err(e) if error::can_replan(&e) => {
-                tokio::time::sleep(Duration::from_millis(delay)).await;
+                tokio::time::sleep(jitter(Duration::from_millis(delay))).await;
             }
             result => return result,
         }
@@ -47,16 +47,43 @@ async fn retry_conflicts<T, F: Future<Output = lancedb::Result<T>>>(
     operation().await
 }
 
-fn installed(current: &[IndexConfig], column: &str, index: &Index) -> bool {
-    let expected = match index {
-        Index::BTree(_) => IndexType::BTree,
-        Index::NGram(_) => IndexType::NGram,
-        Index::FTS(_) => IndexType::FTS,
-        _ => return false,
-    };
+/// Spread retries over 50% to 150% of the delay. Writers that collided once would
+/// otherwise wake together and collide again.
+pub(crate) fn jitter(delay: Duration) -> Duration {
+    let random = uuid::Uuid::new_v4().as_bytes()[0];
+    delay.mul_f64(0.5 + f64::from(random) / 255.)
+}
+
+fn index_type(index: &Index) -> Option<IndexType> {
+    match index {
+        Index::BTree(_) => Some(IndexType::BTree),
+        Index::NGram(_) => Some(IndexType::NGram),
+        Index::FTS(_) => Some(IndexType::FTS),
+        _ => None,
+    }
+}
+
+fn find<'a>(current: &'a [IndexConfig], column: &str, index: &Index) -> Option<&'a IndexConfig> {
+    let expected = index_type(index)?;
     current
         .iter()
-        .any(|c| c.columns.len() == 1 && c.columns[0] == column && c.index_type == expected)
+        .find(|c| c.columns.len() == 1 && c.columns[0] == column && c.index_type == expected)
+}
+
+/// Older versions built full-text indexes that silently drop words of 40 bytes or
+/// more. Only optimize replaces them, because a rebuild reads the whole table.
+fn outdated(current: &IndexConfig, index: &Index) -> bool {
+    let Index::FTS(expected) = index else {
+        return false;
+    };
+    let limit = |details: serde_json::Value| details.get("max_token_length").cloned();
+    let stored = current
+        .index_details
+        .as_deref()
+        .and_then(|details| serde_json::from_str(details).ok())
+        .and_then(limit);
+    let wanted = serde_json::to_value(expected).ok().and_then(limit);
+    stored.is_some() && wanted.is_some() && stored != wanted
 }
 
 pub struct Store {
@@ -69,44 +96,128 @@ pub struct Store {
 pub struct Collection {
     pub config: Config,
     pub profile: Arc<Profile>,
+    layout: Layout,
     table: Table,
     writer: Mutex<()>,
     keyed: OnceCell<()>,
     ready: OnceCell<()>,
+    identity: HashMap<String, String>,
+    stale: AtomicBool,
+}
+
+/// What optimize removed. Absent unless the caller asked to prune old versions.
+#[derive(Serialize)]
+pub struct Pruned {
+    pub versions: u64,
+    pub bytes: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Stats {
+    documents: usize,
+    tombstones: usize,
+    version: u64,
+    format: u8,
+    ready: bool,
+    indexes: Vec<IndexStats>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct IndexStats {
+    column: String,
+    #[serde(rename = "type")]
+    kind: String,
+    indexed_rows: Option<u64>,
+    unindexed_rows: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    size_bytes: Option<u64>,
+    outdated: bool,
 }
 
 impl Store {
-    pub async fn connect(uri: &str, encryption: &EncryptionConfig) -> anyhow::Result<Self> {
+    pub async fn connect(
+        uri: &str,
+        encryption: &EncryptionConfig,
+        profiles: SearchProfiles,
+    ) -> anyhow::Result<Self> {
         let db = lancedb::connect(uri)
             .read_consistency_interval(Duration::ZERO)
             .execute()
             .await?;
         Ok(Self {
             db,
-            profiles: SearchProfiles::default(),
+            profiles,
             open: RwLock::new(HashMap::new()),
             storage: Storage::open(uri, encryption).await?,
         })
     }
 
-    pub fn with_profiles(mut self, profiles: SearchProfiles) -> Self {
-        self.profiles = profiles;
-        self
-    }
-
-    pub async fn create(&self, config: Config) -> Result<()> {
+    pub async fn create(&self, mut config: Config) -> Result<()> {
+        config.format = Format::CURRENT;
         config.validate()?;
-        self.profiles.get(&config.name).encoder(&config)?;
+        self.profiles.get(&config.name).check(&config)?;
         config.check_models()?;
         self.storage.writable().await?;
         // The creation handle has a first-version-only commit handler.
         // Normal readers and writers open the winner through get().
         self.db
-            .create_empty_table(format!("textq_{}", config.name), schema(&config)?)
+            .create_empty_table(
+                format!("{TABLE_PREFIX}{}", config.name),
+                Layout::new(&config)?.unique(),
+            )
             .write_options(crate::create::options(self.db.uri(), self.storage.params()).await?)
             .execute()
             .await?;
         Ok(())
+    }
+
+    pub async fn list(&self) -> Result<Vec<String>> {
+        let names = self.db.table_names().execute().await?;
+        Ok(names
+            .iter()
+            .filter_map(|name| name.strip_prefix(TABLE_PREFIX))
+            .filter(|name| model::check_index(name).is_ok())
+            .map(str::to_owned)
+            .collect())
+    }
+
+    /// Permanently remove an index and its files, including deletion records.
+    pub async fn drop_index(&self, name: &str) -> Result<()> {
+        model::check_index(name)?;
+        self.storage.writable().await?;
+        // Object stores accept the deletion of a missing prefix. Do not open the
+        // index either, so that a damaged one can still be removed.
+        if !self.list().await?.iter().any(|existing| existing == name) {
+            return Err(Error::index_not_found());
+        }
+        // Wait for a write in this process. A peer notices on its next request.
+        let open = self.open.read().await.get(name).cloned();
+        let _guard = match &open {
+            Some(collection) => Some(collection.writer.lock().await),
+            None => None,
+        };
+        self.db
+            .drop_table(format!("{TABLE_PREFIX}{name}"), &[])
+            .await?;
+        if let Some(collection) = &open {
+            self.forget(name, collection).await;
+        }
+        Ok(())
+    }
+
+    async fn forget(&self, name: &str, stale: &Arc<Collection>) {
+        stale.stale.store(true, Ordering::Release);
+        let mut open = self.open.write().await;
+        if open.get(name).is_some_and(|c| Arc::ptr_eq(c, stale)) {
+            open.remove(name);
+        }
+    }
+
+    /// Whether storage answers. This reads one small object and creates nothing.
+    pub async fn ping(&self) -> anyhow::Result<()> {
+        self.storage.ping().await
     }
 
     pub async fn writable(&self, name: &str) -> Result<Arc<Collection>> {
@@ -117,24 +228,24 @@ impl Store {
 
     pub async fn get(&self, name: &str) -> Result<Arc<Collection>> {
         model::check_index(name)?;
-        if let Some(index) = self.open.read().await.get(name) {
-            return Ok(index.clone());
+        let cached = self.open.read().await.get(name).cloned();
+        if let Some(index) = cached {
+            if !index.stale.load(Ordering::Acquire) {
+                return Ok(index);
+            }
+            self.forget(name, &index).await;
         }
         let table = self
             .db
-            .open_table(format!("textq_{name}"))
+            .open_table(format!("{TABLE_PREFIX}{name}"))
             .lance_read_params(lancedb::table::ReadParams {
                 store_options: self.storage.params(),
                 ..Default::default()
             })
             .execute()
             .await?;
-        let schema = table.schema().await?;
-        let serialized = schema
-            .metadata()
-            .get(CONFIG)
-            .ok_or_else(|| Error::internal("missing TextQ schema metadata"))?;
-        let config: Config = serde_json::from_str(serialized).map_err(Error::internal)?;
+        let identity = table.schema().await?.metadata().clone();
+        let config = schema::configuration(&identity)?;
         if config.name != name {
             return Err(Error::internal(
                 "index name does not match its configuration",
@@ -142,310 +253,100 @@ impl Store {
         }
         config.validate()?;
         config.check_models()?;
+        let profile = self.profiles.get(name);
+        if let Err(e) = profile.check(&config) {
+            // Searches without embeddings still work, so report it and carry on.
+            tracing::error!(
+                index = name,
+                reason = e.message(),
+                "embedding profile unusable"
+            );
+        }
+        let collection = Arc::new(Collection::new(config, table, profile, identity)?);
         let mut open = self.open.write().await;
-        Ok(open
-            .entry(name.to_owned())
-            .or_insert_with(|| Arc::new(Collection::new(config, table, self.profiles.get(name))))
-            .clone())
+        Ok(open.entry(name.to_owned()).or_insert(collection).clone())
     }
-}
-
-enum TextColumn {
-    Normal(usize),
-    Compact(usize),
-    Initials(usize),
-    Body(usize, Tokenizer),
-    Spelling,
-}
-
-impl TextColumn {
-    fn name(&self) -> String {
-        match self {
-            Self::Normal(i) => format!("text{i}"),
-            Self::Compact(i) => format!("compact{i}"),
-            Self::Initials(i) => format!("initials{i}"),
-            Self::Body(i, _) => format!("body{i}"),
-            Self::Spelling => "spelling".into(),
-        }
-    }
-
-    fn index(&self) -> Index {
-        let tokenizer = match self {
-            Self::Body(_, tokenizer) => *tokenizer,
-            Self::Spelling => Tokenizer::Simple,
-            _ => return Index::NGram(Default::default()),
-        };
-        Index::FTS(
-            FtsIndexBuilder::default()
-                .base_tokenizer(tokenizer.name().to_owned())
-                .with_position(true)
-                .stem(false)
-                .remove_stop_words(false)
-                .ascii_folding(false),
-        )
-    }
-}
-
-fn text_columns(config: &Config) -> Vec<TextColumn> {
-    let mut columns = Vec::new();
-    for (i, attr) in config.searchable_attributes.iter().enumerate() {
-        match attr {
-            Attribute::Substring {
-                ignore_spaces,
-                korean_initials,
-                ..
-            } => {
-                columns.push(TextColumn::Normal(i));
-                if *ignore_spaces {
-                    columns.push(TextColumn::Compact(i));
-                }
-                if *korean_initials {
-                    columns.push(TextColumn::Initials(i));
-                }
-            }
-            Attribute::Fulltext { tokenizer, .. } => columns.push(TextColumn::Body(i, *tokenizer)),
-        }
-    }
-    if config.has_substring() {
-        columns.push(TextColumn::Spelling);
-    }
-    columns
-}
-
-fn schema(config: &Config) -> Result<SchemaRef> {
-    let mut fields = vec![
-        // Match the ON clause exactly. Lance only tracks new-key conflicts
-        // across simultaneous merge_insert commits for a declared key.
-        Field::new(DOC_KEY, DataType::Utf8, false).with_metadata(HashMap::from([(
-            LANCE_UNENFORCED_PRIMARY_KEY_POSITION.to_owned(),
-            "1".to_owned(),
-        )])),
-        Field::new("revision", DataType::Int64, false),
-        Field::new("deleted", DataType::Boolean, false),
-        Field::new("doc_public", DataType::Boolean, false),
-        Field::new("doc_owner", DataType::Utf8, false),
-        Field::new("doc_number", DataType::Utf8, false),
-        Field::new("payload", DataType::Utf8, false),
-        Field::new("sort_data", DataType::Utf8, false),
-    ];
-    fields.extend(
-        text_columns(config)
-            .iter()
-            .map(|c| Field::new(c.name(), DataType::Utf8, false)),
-    );
-    fields.extend(filter::fields(&config.filterable_attributes));
-    if let Some(vector) = &config.vector {
-        fields.extend(vector.storage_fields());
-    }
-    let metadata = HashMap::from([(
-        CONFIG.to_owned(),
-        serde_json::to_string(config).map_err(Error::internal)?,
-    )]);
-    Ok(Arc::new(Schema::new_with_metadata(fields, metadata)))
-}
-
-struct Row {
-    key: String,
-    version: i64,
-    document: Option<Document>,
-}
-
-impl Row {
-    fn parse(doc: Document, config: &Config) -> Result<Self> {
-        let key = model::identifier(
-            doc.get(&config.primary_key)
-                .ok_or_else(|| Error::bad("missing primary key"))?,
-        )?;
-        let version = doc
-            .get("_version")
-            .and_then(Value::as_i64)
-            .filter(|n| *n > 0)
-            .ok_or_else(|| Error::bad("_version must be a positive 64-bit integer"))?;
-        Ok(Self {
-            key,
-            version,
-            document: Some(doc),
-        })
-    }
-}
-
-fn optional_id(doc: &Document, field: Option<&String>) -> Result<String> {
-    match field.and_then(|f| doc.get(f)) {
-        None | Some(Value::Null) => Ok(String::new()),
-        Some(v) => model::identifier(v),
-    }
-}
-
-fn strings(values: Vec<String>) -> ArrayRef {
-    Arc::new(StringArray::from_iter_values(values))
-}
-
-fn batch(config: &Config, mut rows: Vec<Row>) -> Result<RecordBatch> {
-    let embeddings = config
-        .vector
-        .as_ref()
-        .map(|vector| vector.take_columns(rows.iter_mut().map(|row| row.document.as_mut())))
-        .transpose()?;
-    let empty = Document::new();
-    let docs: Vec<_> = rows
-        .iter()
-        .map(|r| r.document.as_ref().unwrap_or(&empty))
-        .collect();
-    let mut public = Vec::new();
-    let mut owners = Vec::new();
-    let mut numbers = Vec::new();
-    let mut payloads = Vec::new();
-    let mut sorts = Vec::new();
-    let attributes = text_columns(config);
-    let mut texts = vec![Vec::with_capacity(rows.len()); attributes.len()];
-    for doc in &docs {
-        let (visible, owner) = match &config.access {
-            Some(access) => {
-                let visible = match doc.get(&access.public_field) {
-                    Some(Value::Bool(v)) => *v,
-                    None | Some(Value::Null) => false,
-                    _ => return Err(Error::bad("publicField must contain a boolean")),
-                };
-                (visible, optional_id(doc, access.owner_field.as_ref())?)
-            }
-            None => (true, String::new()),
-        };
-        public.push(visible);
-        owners.push(owner);
-        numbers.push(optional_id(doc, config.number_field.as_ref())?);
-        payloads.push(serde_json::to_string(doc).map_err(Error::internal)?);
-        let sort = filter::sort_values(&config.sortable_attributes, doc).map_err(Error::bad)?;
-        sorts.push(serde_json::to_string(&sort).map_err(Error::internal)?);
-
-        let mut normalized = Vec::new();
-        let mut spelling = Vec::new();
-        for attr in &config.searchable_attributes {
-            let value = match doc.get(attr.field()) {
-                Some(Value::String(s)) => text::normalize(s),
-                Some(Value::Null) | None => String::new(),
-                _ => return Err(Error::bad(format!("{} must be a string", attr.field()))),
-            };
-            if matches!(attr, Attribute::Substring { .. }) {
-                spelling.push(value.clone());
-            }
-            normalized.push(value);
-        }
-        for (column, values) in attributes.iter().zip(&mut texts) {
-            values.push(match column {
-                TextColumn::Normal(i) | TextColumn::Body(i, _) => normalized[*i].clone(),
-                TextColumn::Compact(i) => text::compact(&normalized[*i]),
-                TextColumn::Initials(i) => text::initials(&normalized[*i]),
-                TextColumn::Spelling => spelling.join(" "),
-            });
-        }
-    }
-    let mut arrays: Vec<ArrayRef> = vec![
-        Arc::new(StringArray::from_iter_values(rows.iter().map(|r| &r.key))),
-        Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.version))),
-        Arc::new(BooleanArray::from(
-            rows.iter()
-                .map(|r| r.document.is_none())
-                .collect::<Vec<_>>(),
-        )),
-        Arc::new(BooleanArray::from(public)),
-        strings(owners),
-        strings(numbers),
-        strings(payloads),
-        strings(sorts),
-    ];
-    arrays.extend(texts.into_iter().map(strings));
-    arrays.extend(filter::columns(&config.filterable_attributes, &docs).map_err(Error::bad)?);
-    if let Some(columns) = embeddings {
-        arrays.extend(columns);
-    }
-    RecordBatch::try_new(schema(config)?, arrays).map_err(Error::internal)
 }
 
 impl Collection {
-    fn new(config: Config, table: Table, profile: Arc<Profile>) -> Self {
-        Self {
+    fn new(
+        config: Config,
+        table: Table,
+        profile: Arc<Profile>,
+        identity: HashMap<String, String>,
+    ) -> Result<Self> {
+        Ok(Self {
+            layout: Layout::new(&config)?,
             config,
             profile,
             table,
             writer: Mutex::new(()),
             keyed: OnceCell::new(),
             ready: OnceCell::new(),
-        }
+            identity,
+            stale: AtomicBool::new(false),
+        })
     }
 
-    fn indexes(&self) -> Vec<(String, Index)> {
-        let mut indexes = vec![(DOC_KEY.into(), Index::BTree(Default::default()))];
-        if self.config.number_field.is_some() {
-            indexes.push(("doc_number".into(), Index::BTree(Default::default())));
-        }
-        indexes.extend(
-            text_columns(&self.config)
-                .into_iter()
-                .map(|c| (c.name(), c.index())),
-        );
-        indexes
-    }
-
-    pub async fn snapshot(&self) -> Result<Table> {
-        // Row IDs are only valid on the revision where we ranked them.
-        if self.ready.initialized() {
-            return Ok(self.table.checkout_current().await?);
-        }
-        // A concurrent first write may have committed data while it builds
-        // the indexes. Readers must never switch to an unconfigured tokenizer.
-        let _guard = self.writer.lock().await;
-        let snapshot = self.table.checkout_current().await?;
-        if snapshot.count_rows(None).await? != 0 {
-            let current = snapshot.list_indices().await?;
-            if self
-                .indexes()
-                .iter()
-                .any(|(column, index)| !installed(&current, column, index))
-            {
-                return Err(Error::unavailable(
-                    "index is initializing, retry or run optimize",
-                ));
+    /// Pin the latest revision. Another process can drop this index and create a
+    /// different one under its name, so confirm that it is still the same table.
+    async fn current(&self) -> Result<Table> {
+        let snapshot = match self.table.checkout_current().await {
+            Ok(snapshot) => snapshot,
+            Err(e) => {
+                if error::table_missing(&e) {
+                    self.stale.store(true, Ordering::Release);
+                }
+                return Err(e.into());
             }
-            self.ready.get_or_init(|| async {}).await;
+        };
+        if snapshot.schema().await?.metadata() != &self.identity {
+            self.stale.store(true, Ordering::Release);
+            return Err(Error::replaced());
         }
         Ok(snapshot)
     }
 
-    fn check_batch_size(len: usize) -> Result<()> {
-        if !(1..=1000).contains(&len) {
-            return Err(Error::bad("expected 1 to 1000 documents"));
+    pub async fn snapshot(&self) -> Result<Table> {
+        // Row IDs are only valid on the revision where we ranked them.
+        let snapshot = self.current().await?;
+        if self.ready.initialized() {
+            return Ok(snapshot);
         }
-        Ok(())
+        // Never wait for the writer lock here. Requests for a new index would hold
+        // their slots during its whole first build and starve every other index.
+        let current = snapshot.list_indices().await?;
+        let complete = self
+            .layout
+            .indexes(&self.config)
+            .iter()
+            .all(|(column, index)| find(&current, column, index).is_some());
+        if complete {
+            // A writer in this process may be setting the same cell.
+            let _ = self.ready.set(());
+        } else if snapshot.count_rows(None).await? != 0 {
+            // A first write commits data before it builds the indexes. Readers
+            // must never fall back to an unconfigured tokenizer in between.
+            return Err(Error::initializing());
+        }
+        Ok(snapshot)
     }
 
-    pub async fn upsert(&self, docs: Vec<Document>) -> Result<WriteStats> {
-        Self::check_batch_size(docs.len())?;
-        let rows: Vec<_> = docs
-            .into_iter()
-            .map(|doc| Row::parse(doc, &self.config))
-            .collect::<Result<_>>()?;
-        self.merge(rows).await
+    pub async fn upsert(&self, docs: Vec<RawDocument>) -> Result<WriteStats> {
+        self.merge(document::parse_batch(docs, &self.config)?).await
     }
 
-    pub async fn delete(&self, key: String, version: i64) -> Result<WriteStats> {
-        self.delete_many(vec![Tombstone { id: key, version }]).await
+    pub async fn delete(&self, id: String, version: i64) -> Result<WriteStats> {
+        self.merge(vec![Row::deleted(Tombstone { id, version })?])
+            .await
     }
 
     pub async fn delete_many(&self, docs: Vec<Tombstone>) -> Result<WriteStats> {
-        Self::check_batch_size(docs.len())?;
-        let mut rows = Vec::with_capacity(docs.len());
-        for Tombstone { id, version } in docs {
-            model::check_id(&id)?;
-            if version <= 0 {
-                return Err(Error::bad("version must be positive"));
-            }
-            // Retain the revision even for a delete that arrived before its insert.
-            rows.push(Row {
-                key: id,
-                version,
-                document: None,
-            });
-        }
+        let rows = docs
+            .into_iter()
+            .enumerate()
+            .map(|(i, doc)| Row::deleted(doc).map_err(|e| e.within(document::at(i))))
+            .collect::<Result<_>>()?;
         self.merge(rows).await
     }
 
@@ -503,18 +404,27 @@ impl Collection {
     }
 
     async fn merge(&self, rows: Vec<Row>) -> Result<WriteStats> {
-        if rows.iter().map(|r| &r.key).collect::<HashSet<_>>().len() != rows.len() {
-            return Err(Error::bad("duplicate primary keys in batch"));
+        let mut keys = HashSet::with_capacity(rows.len());
+        for (i, row) in rows.iter().enumerate() {
+            if !keys.insert(row.key.as_str()) {
+                return Err(Error::bad("duplicate primary key in batch").within(document::at(i)));
+            }
         }
         let total = rows.len() as u64;
-        let upsert = rows.iter().any(|row| row.document.is_some());
-        let mut batch = batch(&self.config, rows)?;
+        let upsert = rows.iter().any(|row| row.body.is_some());
+        let mut batch = self.layout.batch(&self.config, &rows)?;
+        drop(rows);
+        self.current().await?;
         if upsert && let Some(encoder) = self.profile.encoder(&self.config)? {
             // Only fully validated documents reach the provider. Don't hold the
             // writer lock while waiting for it. The merge below still arbitrates versions.
             Box::pin(encoder.complete(&self.table, &self.config, &mut batch)).await?;
         }
         let _guard = self.writer.lock().await;
+        if self.stale.load(Ordering::Acquire) {
+            // This index was dropped while the write waited for the lock.
+            return Err(Error::replaced());
+        }
         self.ensure_document_key().await?;
         let stats = retry_conflicts(|| {
             let reader =
@@ -534,29 +444,33 @@ impl Collection {
         })
     }
 
+    async fn build_index(&self, column: &str, index: &Index, replace: bool) -> Result<()> {
+        let result = retry_conflicts(|| {
+            self.table
+                .create_index(&[column], index.clone())
+                .replace(replace)
+                .execute()
+        })
+        .await;
+        if let Err(e) = result {
+            // A peer can finish any of the remaining indexes while this process
+            // builds one. Confirm the type before reuse.
+            let current = self.table.list_indices().await?;
+            if find(&current, column, index).is_none_or(|found| replace && outdated(found, index)) {
+                return Err(e.into());
+            }
+        }
+        Ok(())
+    }
+
     // Build once on the first nonempty write. Retries can finish a partial build.
     async fn ensure_indexes(&self) -> Result<()> {
         self.ready
             .get_or_try_init(|| async {
-                let mut current = self.table.list_indices().await?;
-                for (column, index) in self.indexes() {
-                    if installed(&current, &column, &index) {
-                        continue;
-                    }
-                    let result = retry_conflicts(|| {
-                        self.table
-                            .create_index(&[column.as_str()], index.clone())
-                            .replace(false)
-                            .execute()
-                    })
-                    .await;
-                    if let Err(e) = result {
-                        // A peer can finish any of the remaining indexes while
-                        // this process builds one. Confirm the type before reuse.
-                        current = self.table.list_indices().await?;
-                        if !installed(&current, &column, &index) {
-                            return Err(e.into());
-                        }
+                let current = self.table.list_indices().await?;
+                for (column, index) in self.layout.indexes(&self.config) {
+                    if find(&current, &column, &index).is_none() {
+                        self.build_index(&column, &index, false).await?;
                     }
                 }
                 Ok::<(), Error>(())
@@ -565,8 +479,21 @@ impl Collection {
         Ok(())
     }
 
-    pub async fn optimize(&self) -> Result<()> {
+    async fn rebuild_outdated(&self) -> Result<()> {
+        let current = self.table.list_indices().await?;
+        for (column, index) in self.layout.indexes(&self.config) {
+            if find(&current, &column, &index).is_some_and(|found| outdated(found, &index)) {
+                tracing::info!(index = %self.config.name, column, "rebuilding outdated index");
+                self.build_index(&column, &index, true).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `keep` also removes versions older than that age, which frees their files.
+    pub async fn optimize(&self, keep: Option<Age>) -> Result<Option<Pruned>> {
         let _guard = self.writer.lock().await;
+        self.current().await?;
         if self.table.count_rows(None).await? != 0 {
             self.ensure_document_key().await?;
             self.ensure_indexes().await?;
@@ -577,40 +504,103 @@ impl Collection {
                 })
             })
             .await?;
+            self.rebuild_outdated().await?;
             retry_conflicts(|| {
                 self.table
                     .optimize(OptimizeAction::Index(Default::default()))
             })
             .await?;
         }
-        Ok(())
+        let Some(keep) = keep else {
+            return Ok(None);
+        };
+        let stats = retry_conflicts(|| {
+            self.table.optimize(OptimizeAction::Prune {
+                older_than: Some(keep),
+                // Lance keeps unreferenced files under 7 days old. They can belong
+                // to a transaction that another process has not committed yet.
+                delete_unverified: Some(false),
+                error_if_tagged_old_versions: None,
+            })
+        })
+        .await?;
+        let removed = stats
+            .prune
+            .ok_or_else(|| Error::internal("prune returned no statistics"))?;
+        Ok(Some(Pruned {
+            versions: removed.old_versions,
+            bytes: removed.bytes_removed,
+        }))
+    }
+
+    pub async fn stats(&self) -> Result<Stats> {
+        let snapshot = self.current().await?;
+        let total = snapshot.count_rows(None).await?;
+        let tombstones = snapshot
+            .count_rows(Some(format!("{} = true", columns::DELETED)))
+            .await?;
+        let current = snapshot.list_indices().await?;
+        let expected = self.layout.indexes(&self.config);
+        let indexes = expected
+            .iter()
+            .filter_map(|(column, index)| {
+                let found = find(&current, column, index)?;
+                Some(IndexStats {
+                    column: column.clone(),
+                    kind: found.index_type.to_string(),
+                    indexed_rows: found.num_indexed_rows,
+                    unindexed_rows: found.num_unindexed_rows,
+                    size_bytes: found.size_bytes,
+                    outdated: outdated(found, index),
+                })
+            })
+            .collect::<Vec<_>>();
+        Ok(Stats {
+            documents: total.saturating_sub(tombstones),
+            tombstones,
+            version: snapshot.version().await?,
+            format: self.config.format.number(),
+            ready: total == 0 || indexes.len() == expected.len(),
+            indexes,
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow_array::RecordBatch;
+    use arrow_schema::{DataType, Field, Schema};
     use axum::{http::StatusCode, response::IntoResponse};
     use serde_json::json;
     use tempfile::TempDir;
 
+    async fn connect(dir: &TempDir) -> Store {
+        Store::connect(
+            dir.path().to_str().unwrap(),
+            &EncryptionConfig::default(),
+            SearchProfiles::default(),
+        )
+        .await
+        .unwrap()
+    }
+
     async fn legacy_table(dir: &TempDir, count: usize) -> Arc<Collection> {
-        let store = Store::connect(dir.path().to_str().unwrap(), &EncryptionConfig::default())
-            .await
-            .unwrap();
-        let config = serde_json::from_value(json!({
+        let store = connect(dir).await;
+        let mut config: Config = serde_json::from_value(json!({
             "name":"items", "searchableAttributes":[{"field":"body","type":"fulltext"}]
         }))
         .unwrap();
+        config.format = Format::V1;
         // Old versions wrote unkeyed schemas, including for tombstones.
         let rows = (0..count)
             .map(|_| Row {
                 key: "deleted".into(),
                 version: 5,
-                document: None,
+                body: None,
             })
             .collect::<Vec<_>>();
-        let data = batch(&config, rows).unwrap();
+        let data = Layout::new(&config).unwrap().batch(&config, &rows).unwrap();
         let schema = data.schema();
         let mut fields = schema.fields().to_vec();
         fields[0] = Arc::new(Field::new(DOC_KEY, DataType::Utf8, false));
@@ -629,9 +619,7 @@ mod tests {
     async fn simultaneous_upgrades_keep_legacy_tombstones() {
         let dir = TempDir::new().unwrap();
         let a = legacy_table(&dir, 1).await;
-        let peer = Store::connect(dir.path().to_str().unwrap(), &EncryptionConfig::default())
-            .await
-            .unwrap();
+        let peer = connect(&dir).await;
         let b = peer.get("items").await.unwrap();
         assert!(!a.has_document_key().await.unwrap());
         assert!(!b.has_document_key().await.unwrap());
@@ -655,6 +643,58 @@ mod tests {
         assert_eq!(error.into_response().status(), StatusCode::CONFLICT);
         assert_eq!(collection.table.version().await.unwrap(), before);
         assert!(!collection.has_document_key().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn searches_never_wait_for_the_first_index_build() {
+        let dir = TempDir::new().unwrap();
+        let collection = legacy_table(&dir, 1).await;
+        let _building = collection.writer.lock().await;
+        let limit = Duration::from_secs(5);
+        let Ok(Err(error)) = tokio::time::timeout(limit, collection.snapshot()).await else {
+            panic!("a search must fail at once while another request builds the indexes");
+        };
+        let response = error.into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()["retry-after"], "1");
+    }
+
+    #[tokio::test]
+    async fn optimize_replaces_indexes_that_drop_long_words() {
+        let dir = TempDir::new().unwrap();
+        let collection = legacy_table(&dir, 1).await;
+        let body = columns::body(0);
+        let old = lancedb::index::scalar::FtsIndexBuilder::default().max_token_length(Some(40));
+        collection
+            .table
+            .create_index(&[&body], Index::FTS(old))
+            .execute()
+            .await
+            .unwrap();
+        let word = "x".repeat(60);
+        let doc = json!({"id":"a","_version":1,"body":word}).to_string();
+        let doc = serde_json::from_str(&doc).unwrap();
+        collection.upsert(vec![doc]).await.unwrap();
+        let stats = async || {
+            let stats = serde_json::to_value(collection.stats().await.unwrap()).unwrap();
+            let indexes = stats["indexes"].as_array().unwrap().clone();
+            indexes.into_iter().find(|i| i["type"] == "FTS").unwrap()
+        };
+        let find = async || {
+            use lance_index::scalar::FullTextSearchQuery;
+            let snapshot = collection.snapshot().await.unwrap();
+            let query = FullTextSearchQuery::new(word.clone())
+                .with_column(body.clone())
+                .unwrap();
+            let rows = snapshot.query().full_text_search(query);
+            let batches: Vec<_> = rows.execute().await.unwrap().try_collect().await.unwrap();
+            batches.iter().map(|b| b.num_rows()).sum::<usize>()
+        };
+        assert_eq!(stats().await["outdated"], true);
+        assert_eq!(find().await, 0);
+        assert!(collection.optimize(None).await.unwrap().is_none());
+        assert_eq!(stats().await["outdated"], false);
+        assert_eq!(find().await, 1);
     }
 
     #[tokio::test]

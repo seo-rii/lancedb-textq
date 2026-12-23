@@ -8,6 +8,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::{
+    columns,
     error::{Error, Result},
     filter,
 };
@@ -54,7 +55,7 @@ impl Facets {
                 .ok_or_else(|| Error::bad("unknown filterable facet field"))?;
             selected.push(Field {
                 name: name.clone(),
-                column: format!("f{i}"),
+                column: columns::labels(i),
                 counts: HashMap::new(),
             });
         }
@@ -156,6 +157,7 @@ fn decode(token: &str) -> Option<Value> {
         "btrue" => Some(Value::Bool(true)),
         "bfalse" => Some(Value::Bool(false)),
         _ => match token.split_at_checked(1)? {
+            ("d", x) => Some(Value::from(x.parse::<f64>().ok()?)),
             ("i", n) => Some(Value::from(n.parse::<i64>().ok()?)),
             ("s", s) => Some(Value::String(String::from_utf8(hex::decode(s).ok()?).ok()?)),
             _ => None,
@@ -171,11 +173,13 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::schema::Format;
 
     fn batch(fields: &[String], rows: &[Value]) -> RecordBatch {
-        let schema = Arc::new(Schema::new(filter::fields(fields)));
+        let schema = Arc::new(Schema::new(filter::fields(fields, Format::CURRENT)));
         let docs: Vec<_> = rows.iter().map(|row| row.as_object().unwrap()).collect();
-        RecordBatch::try_new(schema, filter::columns(fields, &docs).unwrap()).unwrap()
+        let columns = filter::arrays(fields, &docs, Format::CURRENT).unwrap();
+        RecordBatch::try_new(schema, columns).unwrap()
     }
 
     #[test]
@@ -236,7 +240,20 @@ mod tests {
     #[test]
     fn ties_follow_typed_sort_order_including_negative_integers_and_unicode() {
         let fields = ["category".into()];
-        let values = json!(["한글", "7", "", 11, 7, -2, i64::MIN, true, false]);
+        let values = json!([
+            "한글",
+            "7",
+            "",
+            11,
+            7,
+            7.5,
+            7.0,
+            -2,
+            -1.25e-9,
+            i64::MIN,
+            true,
+            false
+        ]);
         let rows = batch(&fields, &[json!({"category":values})]);
         let mut facets = Facets::new(&fields, 100, &fields).unwrap();
         facets.count(&rows, &[0]).unwrap();
@@ -247,7 +264,19 @@ mod tests {
             .collect();
         assert_eq!(
             json!(categories),
-            json!([false, true, i64::MIN, -2, 7, 11, "", "7", "한글"])
+            json!([
+                false,
+                true,
+                i64::MIN,
+                -2,
+                -1.25e-9,
+                7,
+                7.5,
+                11,
+                "",
+                "7",
+                "한글"
+            ])
         );
     }
 

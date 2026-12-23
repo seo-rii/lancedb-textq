@@ -23,6 +23,19 @@ const WIRE: u64 = 64 * 1024;
 const BLOCK: u64 = WIRE - OVERHEAD as u64;
 const PART_FRAMES: usize = 5 * 1024 * 1024 / WIRE as usize;
 
+// S3 allows 10,000 parts, so 5 MiB parts end at 48 GiB. Some compatible stores
+// require equal part sizes. Grow only when an object is close to the part limit.
+const EQUAL_PARTS: usize = 8_000;
+const LARGE_PART_FRAMES: usize = 16 * PART_FRAMES;
+
+fn part_frames(part: usize) -> usize {
+    if part < EQUAL_PARTS {
+        PART_FRAMES
+    } else {
+        LARGE_PART_FRAMES
+    }
+}
+
 fn invalid() -> Error {
     Error::Generic {
         store: "TextQ",
@@ -247,6 +260,7 @@ impl ObjectStore for Encrypted {
             inner,
             encoder,
             queued: Vec::new(),
+            parts: 0,
         }))
     }
 
@@ -335,6 +349,7 @@ struct Upload {
     inner: Box<dyn MultipartUpload>,
     encoder: Encoder,
     queued: Vec<Bytes>,
+    parts: usize,
 }
 
 impl fmt::Debug for Upload {
@@ -355,7 +370,8 @@ impl MultipartUpload for Upload {
         let mut uploads = Vec::new();
         for frame in frames {
             self.queued.push(frame);
-            if self.queued.len() == PART_FRAMES {
+            if self.queued.len() == part_frames(self.parts) {
+                self.parts += 1;
                 uploads.push(self.inner.put_part(self.queued.drain(..).collect()));
             }
         }
@@ -503,6 +519,13 @@ mod tests {
             store.get(&staging).await.unwrap().bytes().await.unwrap(),
             "second"
         );
+    }
+
+    #[test]
+    fn part_sizes_stay_equal_until_an_object_nears_the_part_limit() {
+        assert!((0..EQUAL_PARTS).all(|part| part_frames(part) == PART_FRAMES));
+        let bytes = |parts| (0..parts).map(part_frames).sum::<usize>() * WIRE as usize;
+        assert!(bytes(10_000) > 190 << 30);
     }
 
     #[tokio::test]
