@@ -115,7 +115,7 @@ printf 'Authorization: Bearer %s\n' "$TEXTQ_MASTER_KEY" |
   curl -fsS -H @- -X DELETE "$URL/indexes/problems-old"
 ```
 
-A successful request returns `{"status":"ok"}`. Repeating it returns HTTP 404. If you create an index with the same name afterwards, another server that still had the old one open answers one request with HTTP 503 and the code `index_replaced`. Retry that request. Stop writers before dropping an index, because a delayed event could otherwise reach its replacement.
+A successful request returns `{"status":"ok"}`. Repeating it returns HTTP 404. If you create an index with the same name afterwards, another server that still had the old one open answers one request with HTTP 503 and the code `index_replaced`. Retry that request. Stop writers before dropping an index, because a delayed event could otherwise reach its replacement. While another server optimizes the index, the request fails with HTTP 503 and the code `busy`. Retry it later. If that server has stopped midway, this can take five minutes.
 
 ## Insert or replace documents
 
@@ -425,7 +425,7 @@ Every TextQ error is a JSON object such as `{"error":"index already exists","cod
 | 413 | `body_too_large` | The body exceeds 1 MiB for searches or 8 MiB otherwise. | Split the batch. |
 | 500 | `internal` | Internal search or storage failure. | Check server logs. Verify the state before replaying writes. |
 | 501 | `unsafe_storage` | The storage backend failed the conditional creation check. | Use storage with atomic conditional object creation. |
-| 503 | `busy` | The process has no free request slot. | Retry with backoff or add instances. |
+| 503 | `busy` | The process has no free request slot, or another server is optimizing the index that you want to drop. | Retry with backoff or add instances. |
 | 503 | `write_contention`, `index_initializing`, `index_replaced` | Another write or the first index build is in progress, or a peer recreated the index. | Retry with the same document versions. |
 | 503 | `embedding_unavailable` | The embedding endpoint failed while encoding documents. Nothing was written. | Retry with the same document versions. |
 | 503 | `storage_unavailable` | The readiness check could not reach storage. | Check storage and credentials. |
@@ -435,6 +435,6 @@ Every 503 includes `Retry-After: 1`. Use bounded retries with backoff. Keep vers
 
 ### Concurrency and timeouts
 
-Each process works on up to 16 reader requests and, separately, up to 16 writer and administrator requests. Heavy search traffic therefore cannot block ingestion or management. Receiving a body does not take one of these slots. A process receives up to 128 reader bodies for up to 10 seconds each, and 32 writer and administrator bodies for up to 60 seconds each. Above these limits it answers `busy` at once.
+Each process works on up to 16 reader requests and, separately, up to 16 writer and administrator requests. Heavy search traffic therefore cannot block ingestion or management. The optimization key has 4 slots of its own. Receiving a body does not take one of these slots. A process receives up to 128 reader bodies for up to 10 seconds each, 32 writer and administrator bodies for up to 60 seconds each, and 32 bodies with the optimization key for up to 10 seconds each. Above these limits it answers `busy` at once.
 
 A write, a deletion or an optimization continues after the client disconnects. If you did not receive the response, retry with the same versions.
