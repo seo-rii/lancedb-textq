@@ -63,7 +63,7 @@ cargo run --locked
 | 키 불러오기, 저장 방식과 암호화한 객체 읽기·쓰기 | [encryption.rs](src/encryption.rs), [objects.rs](src/encryption/objects.rs), [암호화 설정](docs/operations.ko.md#저장-데이터-암호화) |
 | 문서 해석, 저장하는 열, 인덱스 형식 | [document.rs](src/document.rs), [columns.rs](src/columns.rs), [schema.rs](src/schema.rs) |
 | 버전 검사, 색인, 동시 커밋 | [store.rs](src/store.rs), [create.rs](src/create.rs) |
-| 백그라운드 최적화 | [maintenance.rs](src/maintenance.rs), [lease.rs](src/lease.rs) |
+| 백그라운드 최적화 | [maintenance.rs](src/maintenance.rs), [lease.rs](src/lease.rs), [queue.rs](src/queue.rs) |
 | 부하 측정과 클라우드 사용량 | [benchmark.py](scripts/benchmark.py), [cloud_usage.py](scripts/cloud_usage.py) |
 
 HTTP 요청마다 본문을 읽기 전에 한 번 인증합니다. 본문이 모두 도착하고 처리 슬롯을 확보한 뒤에 요청 처리 함수를 실행합니다. 검색은 결과 건수를 세거나 순위를 정하기 전에 접근 권한과 필터를 적용합니다. 페이지에 포함될 문서의 원문은 일치하는 행을 찾은 스냅샷에서 읽습니다. 최초 색인이 끝나기 전에 문서가 먼저 저장될 수 있습니다. 순위, 권한, 재시도, 저장소를 변경할 때 이 동작을 확인하세요.

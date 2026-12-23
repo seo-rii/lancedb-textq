@@ -19,6 +19,7 @@ servers:
     description: Local Docker Compose
 security:
   - bearer: []
+  - keyHeader: []
 tags:
   - name: Health
     description: Probes and process metrics
@@ -471,8 +472,8 @@ paths:
         - name: minUnindexedRows
           in: query
           description: >-
-            Skip the work if fewer rows are missing from the search indexes or another
-            server is already optimizing this index.
+            Skip the work if fewer rows are missing from the search indexes, the server is
+            resting after a run on this index, or an optimization is already in progress.
           schema: {type: integer, minimum: 0}
       responses:
         '200':
@@ -700,7 +701,14 @@ components:
     bearer:
       type: http
       scheme: bearer
-      description: Static TextQ admin, reader or writer key. Reader and writer keys have fixed index scopes.
+      description: >-
+        Static TextQ admin, reader, writer or optimization key. Reader and writer keys have
+        fixed index scopes. An optimization key can only call `optimize`.
+    keyHeader:
+      type: apiKey
+      in: header
+      name: X-TextQ-Key
+      description: The same key without a prefix. Takes precedence over `Authorization`.
   parameters:
     Index:
       name: index

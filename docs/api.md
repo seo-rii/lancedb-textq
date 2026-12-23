@@ -28,11 +28,12 @@ See also [matching and ranking](#matching-and-ranking), [filters and sorting](#f
 
 ## Request format and access
 
-Send UTF-8 JSON with `Content-Type: application/json` for requests with bodies. Search and multi-search bodies can use up to 1 MiB, all other bodies up to 8 MiB. All byte limits below use UTF-8. Send `Authorization: Bearer <key>` on every route except `/health` and `/ready`. Use HTTPS outside a local test environment.
+Send UTF-8 JSON with `Content-Type: application/json` for requests with bodies. Search and multi-search bodies can use up to 1 MiB, all other bodies up to 8 MiB. All byte limits below use UTF-8. Send `Authorization: Bearer <key>` on every route except `/health` and `/ready`. If a platform uses that header for its own token, send the key alone in `X-TextQ-Key` instead, which takes precedence. Use HTTPS outside a local test environment.
 
 - The **admin key** (`TEXTQ_MASTER_KEY`) can manage every index and search all active documents, including private ones. Keep it on a trusted server.
 - Each **writer key** in `TEXTQ_WRITE_KEYS` can insert, replace and delete documents in its listed indexes. It cannot search, read documents or definitions, create or drop indexes or run optimization.
 - Each **reader key** in `TEXTQ_SEARCH_KEYS` has a fixed list of allowed index names and an optional `subject`. The server assigns these at startup. Clients cannot select a subject through a search request.
+- The **optimization key** in `TEXTQ_OPTIMIZE_KEY` can only call [`optimize`](#optimize-an-index), on every index.
 - Without an `access` rule, a reader authorized for the index can see every active document in it. With a rule, a reader can see a document when its public field is `true` or its owner matches the reader's subject. Missing or null public fields count as private.
 - Access applies to the **entire document**. A reader can omit `attributesToRetrieve` to receive all original fields, including those absent from the index definition. Remove sensitive fields before ingestion or use a separate index with its own keys. See [keys and document visibility](operations.md#keys-and-document-visibility) for configuration.
 
@@ -394,7 +395,7 @@ printf 'Authorization: Bearer %s\n' "$TEXTQ_MASTER_KEY" |
 
 Send an empty body. A successful call returns `{"status":"ok"}`. This operation compacts files, builds indexes for filters, updates every index and rebuilds any that [`stats`](#list-inspect-and-drop-indexes) reports as `outdated`. Changes are searchable before optimization. TextQ also [runs it in the background](operations.md#optimizing-indexes) once enough changes have accumulated, so call it yourself mainly after bulk loads. Writes continue meanwhile. If other servers write so steadily that the files cannot be merged, the indexes are still updated and the call returns HTTP 503. While it runs, filters by value can briefly read every document.
 
-To call it on a schedule, add `?minUnindexedRows=500`. It then returns `{"status":"skipped"}` without changing anything if fewer rows are waiting or another server is already optimizing the index.
+To call it on a schedule, add `?minUnindexedRows=500`. It then returns `{"status":"skipped"}` without changing anything if fewer rows are waiting, the server is resting after a run on this index, or an optimization is already in progress. Use the optimization key for such calls.
 
 Every change leaves an older table version behind, and its files keep using storage. Optimization preserves them.
 
@@ -434,6 +435,6 @@ Every 503 includes `Retry-After: 1`. Use bounded retries with backoff. Keep vers
 
 ### Concurrency and timeouts
 
-Each process works on up to 16 reader requests and, separately, up to 16 writer and administrator requests. Heavy search traffic therefore cannot block ingestion or management. Receiving a body does not take one of these slots. A process receives up to 128 reader bodies for up to 10 seconds each, and 32 writer and administrator bodies for up to 60 seconds each. Above these limits it answers `busy` at once.
+Each process works on up to 16 reader requests and, separately, up to 16 writer and administrator requests. Heavy search traffic therefore cannot block ingestion or management. The optimization key has 4 slots of its own. Receiving a body does not take one of these slots. A process receives up to 128 reader bodies for up to 10 seconds each, 32 writer and administrator bodies for up to 60 seconds each, and 32 bodies with the optimization key for up to 10 seconds each. Above these limits it answers `busy` at once.
 
 A write, a deletion or an optimization continues after the client disconnects. If you did not receive the response, retry with the same versions.

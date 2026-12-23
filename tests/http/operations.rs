@@ -1,9 +1,21 @@
-use std::time::{Duration, Instant};
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant, SystemTime},
+};
 
 use super::*;
-use axum::body::Bytes;
+use axum::{
+    Json,
+    body::Bytes,
+    http::StatusCode,
+    routing::{get, post as route_post},
+};
+use chrono::DateTime;
 use futures::{StreamExt, future::join_all, stream};
-use lancedb_textq::{AppBuilder, MaintenanceConfig};
+use lancedb_textq::{AppBuilder, MaintenanceConfig, QueueConfig};
 
 /// A request body that starts and never finishes.
 fn stalled() -> Body {
@@ -411,6 +423,7 @@ async fn accumulated_writes_start_an_optimization_in_the_background() {
         let maintenance = MaintenanceConfig {
             optimize_after_rows,
             delay: Duration::from_millis(20),
+            queue: None,
         };
         let app = AppBuilder::new(dir.path().to_str().unwrap(), ADMIN)
             .maintenance(maintenance)
@@ -467,4 +480,263 @@ async fn accumulated_writes_start_an_optimization_in_the_background() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(!status(&manual).await.1.contains(runs));
+}
+
+const OPTIMIZER: &str = "optimizer-key-0123456789";
+
+#[tokio::test]
+async fn the_optimization_key_never_blocks_writers_and_administrators() {
+    let dir = TempDir::new().unwrap();
+    let app = AppBuilder::new(dir.path().to_str().unwrap(), ADMIN)
+        .optimize_key(OPTIMIZER)
+        .build()
+        .await
+        .unwrap()
+        .router();
+    request(&app, "POST", "/indexes", ADMIN, config(), 201).await;
+    let bearer = format!("Bearer {OPTIMIZER}");
+    let calls: Vec<_> = (0..40)
+        .map(|_| {
+            tokio::spawn(
+                app.clone()
+                    .oneshot(json_request(OPTIMIZE, &bearer, stalled())),
+            )
+        })
+        .collect();
+    while calls.iter().filter(|call| call.is_finished()).count() < 40 - 32 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let busy = request(&app, "POST", OPTIMIZE, OPTIMIZER, Value::Null, 503).await;
+    assert_eq!(busy["code"], "busy");
+    let batch = json!({"documents":[doc("a", 1, "graph", "")]});
+    post(&app, DOCUMENTS, ADMIN, batch).await;
+    post(&app, OPTIMIZE, ADMIN, Value::Null).await;
+    for call in &calls {
+        call.abort();
+    }
+    join_all(calls).await;
+    post(&app, OPTIMIZE, OPTIMIZER, Value::Null).await;
+}
+
+/// A stand-in for Cloud Tasks and the metadata server.
+#[derive(Default)]
+struct Tasks {
+    created: Mutex<Vec<Value>>,
+    requests: AtomicUsize,
+    broken: AtomicBool,
+}
+
+async fn cloud_tasks() -> (QueueConfig, Arc<Tasks>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let tasks = Arc::new(Tasks::default());
+    let state = tasks.clone();
+    let token = get(|headers: HeaderMap| async move {
+        assert_eq!(headers["metadata-flavor"], "Google");
+        Json(json!({"access_token":"fake-token", "expires_in":3599, "token_type":"Bearer"}))
+    });
+    let create = route_post(
+        move |headers: HeaderMap, Json(body): Json<Value>| async move {
+            assert_eq!(headers["authorization"], "Bearer fake-token");
+            state.requests.fetch_add(1, Ordering::SeqCst);
+            if state.broken.load(Ordering::SeqCst) {
+                return StatusCode::FORBIDDEN;
+            }
+            let mut created = state.created.lock().unwrap();
+            if created.iter().any(|t| t["name"] == body["task"]["name"]) {
+                return StatusCode::CONFLICT;
+            }
+            created.push(body["task"].clone());
+            StatusCode::OK
+        },
+    );
+    let queue = "projects/p/locations/l/queues/q";
+    let service = Router::new()
+        .route(
+            "/computeMetadata/v1/instance/service-accounts/default/token",
+            token,
+        )
+        .route(&format!("/v2/{queue}/tasks"), create);
+    tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
+    let config = QueueConfig {
+        service_account: Some("runner@p.iam.gserviceaccount.com".into()),
+        api: address.clone(),
+        metadata: address,
+        ..QueueConfig::new(queue, "https://optimizer.example/")
+    };
+    (config, tasks)
+}
+
+async fn queued_app(dir: &TempDir, delay: Duration, queue: Option<QueueConfig>) -> Router {
+    let maintenance = MaintenanceConfig {
+        optimize_after_rows: if queue.is_some() { 3 } else { 0 },
+        delay,
+        queue,
+    };
+    let app = AppBuilder::new(dir.path().to_str().unwrap(), ADMIN)
+        .optimize_key(OPTIMIZER)
+        .maintenance(maintenance)
+        .build();
+    app.await.unwrap().router()
+}
+
+async fn write(app: &Router, id: &str) {
+    let batch = json!({"documents":[doc(id, 1, "graph", "")]});
+    post(app, DOCUMENTS, ADMIN, batch).await;
+}
+
+#[tokio::test]
+async fn writes_in_one_slot_queue_one_task_and_survive_a_broken_queue() {
+    let dir = TempDir::new().unwrap();
+    let (queue, tasks) = cloud_tasks().await;
+    // Long enough that the whole test stays within one slot.
+    let slot = Duration::from_secs(1000 * 24 * 3600);
+    let first = queued_app(&dir, slot, Some(queue.clone())).await;
+    let second = queued_app(&dir, slot, Some(queue.clone())).await;
+    request(&first, "POST", "/indexes", ADMIN, config(), 201).await;
+    for (app, id) in [(&first, "a"), (&second, "b"), (&first, "c"), (&second, "d")] {
+        write(app, id).await;
+    }
+    assert_eq!(tasks.requests.load(Ordering::SeqCst), 2);
+    let created = tasks.created.lock().unwrap().clone();
+    assert_eq!(created.len(), 1);
+    let task = &created[0];
+    let name = task["name"].as_str().unwrap();
+    let id = name.strip_prefix("projects/p/locations/l/queues/q/tasks/");
+    assert!(id.is_some_and(|id| id.len() == 64), "{name}");
+    let at = DateTime::parse_from_rfc3339(task["scheduleTime"].as_str().unwrap()).unwrap();
+    assert!(SystemTime::from(at) > SystemTime::now());
+    assert_eq!(task["dispatchDeadline"], "1800s");
+    assert_eq!(
+        task["httpRequest"],
+        json!({
+            "url": "https://optimizer.example/indexes/problems/optimize?minUnindexedRows=3",
+            "httpMethod": "POST",
+            "headers": {"x-textq-key": OPTIMIZER},
+            "oidcToken": {
+                "serviceAccountEmail": "runner@p.iam.gserviceaccount.com",
+                "audience": "https://optimizer.example",
+            },
+        })
+    );
+    let series = "textq_optimization_tasks_total{outcome=";
+    let text = metrics(&first).await;
+    assert!(text.contains(&format!("{series}\"ok\"}} 1\n")), "{text}");
+
+    // Writes still succeed, and only one of them waits for the failure.
+    tasks.broken.store(true, Ordering::SeqCst);
+    let third = queued_app(&dir, slot, Some(queue)).await;
+    write(&third, "e").await;
+    write(&third, "f").await;
+    assert_eq!(tasks.requests.load(Ordering::SeqCst), 3);
+    let text = metrics(&third).await;
+    assert!(
+        text.contains(&format!("{series}\"failed\"}} 1\n")),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn queued_checks_continue_until_nothing_is_left() {
+    let dir = TempDir::new().unwrap();
+    let (queue, tasks) = cloud_tasks().await;
+    let app = queued_app(&dir, Duration::from_millis(50), Some(queue)).await;
+    let silent = queued_app(&dir, Duration::ZERO, None).await;
+    request(&app, "POST", "/indexes", ADMIN, config(), 201).await;
+    // The first write builds the indexes, and the others wait for them.
+    for id in ["a", "b", "c", "d"] {
+        write(&app, id).await;
+    }
+    // Deliver tasks as Cloud Tasks does, at their time but without the allowance for
+    // clocks that disagree.
+    let deliver = async |task: Value| {
+        let at = DateTime::parse_from_rfc3339(task["scheduleTime"].as_str().unwrap()).unwrap();
+        let at = SystemTime::from(at) - Duration::from_secs(5);
+        tokio::time::sleep(at.duration_since(SystemTime::now()).unwrap_or_default()).await;
+        let call = &task["httpRequest"];
+        let url: axum::http::Uri = call["url"].as_str().unwrap().parse().unwrap();
+        let request = Request::builder()
+            .method(call["httpMethod"].as_str().unwrap())
+            .uri(url.path_and_query().unwrap().as_str())
+            // Cloud Tasks fills this header with an ID token.
+            .header("authorization", "Bearer id-token")
+            .header(
+                "x-textq-key",
+                call["headers"]["x-textq-key"].as_str().unwrap(),
+            )
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        body["status"].as_str().unwrap().to_owned()
+    };
+    let (mut delivered, mut runs) = (0, 0);
+    loop {
+        let next = tasks.created.lock().unwrap().get(delivered).cloned();
+        let Some(task) = next else { break };
+        delivered += 1;
+        if deliver(task).await == "ok" {
+            runs += 1;
+            if runs == 1 {
+                // This server queues nothing, so only a later check can find these.
+                for id in ["e", "f", "g"] {
+                    write(&silent, id).await;
+                }
+            }
+        }
+        assert!(delivered < 1000, "the checks never end");
+    }
+    assert_eq!(runs, 2);
+    let stats = "/indexes/problems/stats";
+    let stats = request(&app, "GET", stats, ADMIN, Value::Null, 200).await;
+    let mut indexes = stats["indexes"].as_array().unwrap().iter();
+    assert!(indexes.all(|index| index["unindexedRows"] == 0), "{stats}");
+}
+
+#[tokio::test]
+async fn the_optimization_key_opens_nothing_else() {
+    let dir = TempDir::new().unwrap();
+    let app = queued_app(&dir, Duration::ZERO, None).await;
+    request(&app, "POST", "/indexes", ADMIN, config(), 201).await;
+    write(&app, "a").await;
+    let batch = json!({"documents":[doc("b", 1, "graph", "")]});
+    for (method, path, body) in [
+        ("GET", "/indexes", Value::Null),
+        ("GET", "/indexes/problems", Value::Null),
+        ("DELETE", "/indexes/problems", Value::Null),
+        ("GET", "/indexes/problems/stats", Value::Null),
+        ("GET", "/indexes/problems/documents/a", Value::Null),
+        (
+            "DELETE",
+            "/indexes/problems/documents/a?version=2",
+            Value::Null,
+        ),
+        ("POST", DOCUMENTS, batch),
+        ("POST", SEARCH, json!({"q":"graph"})),
+        (
+            "POST",
+            "/indexes/problems/prune?olderThanHours=1",
+            Value::Null,
+        ),
+        ("GET", "/metrics", Value::Null),
+    ] {
+        request(&app, method, path, OPTIMIZER, body, 403).await;
+    }
+    post(&app, OPTIMIZE, OPTIMIZER, Value::Null).await;
+
+    // The separate header wins, because a platform may own the other one.
+    let status = async |key: &str, bearer: &str| {
+        let request = Request::builder()
+            .uri("/indexes")
+            .header("x-textq-key", key)
+            .header("authorization", format!("Bearer {bearer}"))
+            .body(Body::empty())
+            .unwrap();
+        app.clone().oneshot(request).await.unwrap().status()
+    };
+    assert_eq!(status(ADMIN, "id-token").await, StatusCode::OK);
+    assert_eq!(status("unknown", ADMIN).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(status("", ADMIN).await, StatusCode::UNAUTHORIZED);
 }

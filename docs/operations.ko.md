@@ -34,6 +34,10 @@ TextQ는 시작할 때 환경 설정을 읽습니다. 설정을 바꾸면 새 �
 | `PORT` | `8080` | 프로세스가 속한 네트워크의 모든 IPv4 인터페이스에서 수신하는 HTTP 포트 |
 | `TEXTQ_PORT` | `8080` | 제공된 Compose 파일에서만 사용하는 호스트 포트 |
 | `TEXTQ_OPTIMIZE_AFTER_ROWS` | `500` | 아직 색인하지 않은 행이 이만큼 쌓이면 백그라운드에서 인덱스를 최적화합니다. `0`으로 설정하면 끕니다. [최적화](#인덱스-최적화)를 참고하세요. |
+| `TEXTQ_OPTIMIZE_KEY` | 미설정 | [인덱스 최적화](#인덱스-최적화)만 할 수 있는 키입니다. 작업 큐와 예약 작업에 사용합니다. |
+| `TEXTQ_OPTIMIZE_QUEUE` | 미설정 | 백그라운드 최적화를 시작할 [Cloud Tasks 큐](#cloud-tasks로-최적화-시작하기)입니다. `projects/<project>/locations/<location>/queues/<queue>` 형식으로 지정합니다. |
+| `TEXTQ_OPTIMIZE_URL` | 미설정 | 큐가 호출할 서버의 기본 URL입니다. 큐를 사용할 때 필요합니다. HTTPS나 루프백 HTTP를 사용하세요. |
+| `TEXTQ_OPTIMIZE_SERVICE_ACCOUNT` | 미설정 | 큐가 보낼 ID 토큰의 서비스 계정입니다. 호출할 서비스가 비공개일 때 필요합니다. |
 | `TEXTQ_SHUTDOWN_TIMEOUT_SECONDS` | `25` | 종료 신호를 받은 뒤 요청과 쓰기를 마칠 때까지 기다리는 시간(초)입니다. [서버 종료](#서버-종료)를 참고하세요. |
 | `RUST_LOG` | `lancedb_textq=info` | Rust 로그 필터입니다. [지표와 로그](#지표와-로그)를 참고하세요. |
 
@@ -55,6 +59,8 @@ export TEXTQ_WRITE_KEYS="$(printf '[{"key":"%s","indexes":["problems"]}]' "$WRIT
 역할과 관계없이 모든 키는 서로 달라야 하며 공백을 제외한 표시 가능한 ASCII 문자 16~512개를 사용합니다. 검색 키와 쓰기 키마다 올바른 인덱스 이름을 하나 이상 지정하세요. [예제 문서](../examples/documents.json)를 그대로 적재한 뒤 빈 검색어로 조회하면 `READER_KEY`로는 공개 문서 두 건이 나옵니다. `OWNER_KEY`는 `subject`가 `author`이므로 비공개 초안까지 총 세 건을 볼 수 있습니다.
 
 `WRITER_KEY`는 신뢰하는 동기화 서비스에만 전달하세요. 이 키로 `problems`의 비공개 문서까지 교체하거나 삭제할 수 있고 새 버전의 공개 여부도 설정할 수 있습니다. 검색과 인덱스 관리는 허용되지 않습니다. 쓰기 키 설정에는 `key`와 `indexes`만 지정할 수 있습니다. Rust에서는 [`AppBuilder::writers`](#rust-애플리케이션에-포함하기)에 `Vec<WriteKey>`를 전달합니다.
+
+`TEXTQ_OPTIMIZE_KEY`는 다른 사람이 볼 수 있는 곳에 키를 저장하는 작업 큐나 예약 작업에 사용합니다. 모든 인덱스의 최적화를 시작할 수 있지만 문서 조회를 비롯한 다른 작업은 할 수 없습니다. Rust에서는 `AppBuilder::optimize_key`를 사용합니다.
 
 키의 `subject`는 서버 설정에서 결정됩니다. 키를 가진 사람은 누구나 해당 키의 모든 권한을 쓸 수 있습니다. 관리자 키와 사용자별 키는 신뢰하는 백엔드에서 관리하세요. 인덱스 정의에 `access`를 생략하면 해당 인덱스에 접근할 수 있는 모든 검색 키로 삭제되지 않은 문서 전체를 조회할 수 있습니다. 검색 요청에서 `attributesToRetrieve`를 생략하면 원문 전체를 받을 수 있으므로 민감한 필드는 적재 전에 제외하세요.
 
@@ -210,6 +216,8 @@ axum::serve(listener, app.router())
 app.drain(Duration::from_secs(25)).await;
 ```
 
+인덱스를 [최적화](#인덱스-최적화)하는 시점과 방법을 바꾸려면 `AppBuilder::maintenance`에 `MaintenanceConfig`를 전달하세요.
+
 기존 함수 `app`, `app_with_cache`, `app_with_encryption`, `app_with_write_keys`, `app_with_profiles`도 계속 사용할 수 있으며 라우터만 반환합니다.
 
 ## 객체 저장소와 서버리스 환경
@@ -270,10 +278,37 @@ printf 'Authorization: Bearer %s\n' "$TEXTQ_MASTER_KEY" |
 
 **Cloud Run에서는 이 작업에 CPU를 할당할 방법을 정해야 합니다.** 기본값인 요청 기반 과금에서는 [요청을 처리하는 동안에만 CPU가 할당되므로](https://docs.cloud.google.com/run/docs/configuring/billing-settings) 백그라운드 작업이 멈춥니다. 다음 중 하나를 선택하세요.
 
+- [Cloud Tasks](#cloud-tasks로-최적화-시작하기)로 작업을 시작합니다. 그러면 작업이 요청 안에서 실행되고, 전용 서비스로 분리할 수도 있습니다.
 - `--no-cpu-throttling`으로 서비스를 인스턴스 기반 과금으로 바꿉니다.
-- `TEXTQ_OPTIMIZE_AFTER_ROWS=0`을 설정하고, 예약 작업에서 인덱스마다 몇 분 간격으로 `optimize?minUnindexedRows=500`을 호출합니다. 그러면 작업이 요청 안에서 실행됩니다. 기준에 못 미치거나 다른 서버가 작업 중이면 바로 `{"status":"skipped"}`를 반환합니다. Cloud Scheduler는 ID 토큰을 추가할 때 [`Authorization` 헤더를 덮어쓰므로](https://docs.cloud.google.com/scheduler/docs/reference/rest/v1/projects.locations.jobs) 비공개 서비스에는 직접 만든 작업에서 요청을 보내세요.
+- `TEXTQ_OPTIMIZE_AFTER_ROWS=0`을 설정하고, 예약 작업에서 인덱스마다 몇 분 간격으로 `optimize?minUnindexedRows=500`을 호출합니다. 그러면 작업이 요청 안에서 실행됩니다. 기준에 못 미치거나 다른 서버가 작업 중이면 바로 `{"status":"skipped"}`를 반환합니다. Cloud Scheduler는 ID 토큰을 추가할 때 [`Authorization` 헤더를 덮어쓰므로](https://docs.cloud.google.com/scheduler/docs/reference/rest/v1/projects.locations.jobs) `TEXTQ_OPTIMIZE_KEY`는 `X-TextQ-Key` 헤더로 보내세요.
 
-[`stats`](api.ko.md#인덱스-목록-통계-삭제)의 `unindexedRows`와 지표 `textq_automatic_optimizations_total`을 확인하세요. 색인하지 않은 행이 계속 늘어나면 로그에서 `cannot optimize index`를 찾아보세요.
+[`stats`](api.ko.md#인덱스-목록-통계-삭제)의 `unindexedRows`와 지표 `textq_automatic_optimizations_total`을 확인하세요. 색인하지 않은 행이 계속 늘어나면 로그에서 `cannot optimize index`와 `cannot queue an optimization`을 찾아보세요.
+
+#### Cloud Tasks로 최적화 시작하기
+
+큐를 설정하면 서버가 직접 기다렸다가 작업하지 않습니다. 쓰기가 있으면 현재 1분 구간이 끝난 뒤 `optimize?minUnindexedRows=500`을 호출하도록 [Cloud Tasks](https://docs.cloud.google.com/tasks/docs/creating-http-target-tasks)에 요청합니다. 인덱스와 1분 구간마다 모든 쓰기와 서버가 작업 하나를 함께 사용합니다. 호출받은 서버는 색인하지 않은 행이 충분히 쌓였으면 최적화합니다. 최적화를 마쳤거나 다른 작업을 기다려야 하면 그동안 들어온 쓰기를 위해 확인 작업을 하나 더 등록합니다.
+
+한 번에 하나만 호출하고 재시도 횟수를 제한하도록 큐를 만드세요.
+
+```sh
+gcloud tasks queues create textq-optimize --location="$REGION" \
+  --max-concurrent-dispatches=1 --max-attempts=5
+```
+
+그런 다음 이 데이터베이스를 사용하는 모든 TextQ 서비스에 다음 변수와 같은 값의 `TEXTQ_OPTIMIZE_KEY`를 설정합니다.
+
+```sh
+TEXTQ_OPTIMIZE_QUEUE="projects/$PROJECT/locations/$REGION/queues/textq-optimize"
+TEXTQ_OPTIMIZE_URL="https://textq-optimizer-example.run.app"
+TEXTQ_OPTIMIZE_SERVICE_ACCOUNT="textq-tasks@$PROJECT.iam.gserviceaccount.com"
+```
+
+- **호출할 서비스**는 같은 서비스여도 되고, 이미지, 저장소와 설정이 같은 두 번째 서비스로 분리해도 됩니다. 분리하면 최적화가 검색과 쓰기의 CPU와 메모리를 쓰지 않습니다. Cloud Run은 기본적으로 [5분 뒤에](https://docs.cloud.google.com/run/docs/configuring/request-timeout) 요청을 끝내므로 `--timeout=1800`을 지정하세요. 인스턴스는 하나면 충분하므로 `--max-instances=1`을 사용합니다.
+- **권한:** TextQ를 실행하는 서비스 계정에는 큐의 `roles/cloudtasks.enqueuer`와, ID 토큰에 서명할 계정의 `roles/iam.serviceAccountUser`가 필요합니다. ID 토큰에 서명할 계정에는 호출할 서비스의 `roles/run.invoker`가 필요합니다. `TEXTQ_OPTIMIZE_URL`은 토큰의 대상(audience)으로도 쓰이므로 `run.app` 주소를 사용하세요.
+- **키는 작업에 저장됩니다.** 큐에 작업을 만들 수 있는 사람은 [작업의 헤더도 볼 수 있습니다](https://docs.cloud.google.com/tasks/docs/access-control). 그래서 TextQ는 관리자 키를 넣지 않으며, `TEXTQ_OPTIMIZE_KEY`가 없으면 시작하지 않습니다.
+- **쓰기는 큐의 응답을** 서버와 인덱스마다 1분에 한 번만, 최대 3초까지 기다립니다. 큐가 응답하지 않아도 쓰기는 성공합니다. 그 1분이 지난 뒤 다음 쓰기가 다시 요청합니다.
+
+TextQ는 메타데이터 서버에서 액세스 토큰을 받으므로 이 기능은 Google Cloud에서만 동작합니다. 다른 환경에서는 직접 운영하는 큐의 소비자가 `X-TextQ-Key` 헤더와 함께 같은 요청을 보내면 됩니다. 여러 번 또는 동시에 호출해도 문제가 없습니다.
 
 ### 이전 버전 제거
 
@@ -336,7 +371,8 @@ printf 'Authorization: Bearer %s\n' "$TEXTQ_MASTER_KEY" |
 | `textq_request_duration_seconds` | `method`, `route`, `status`별 처리 시간 히스토그램입니다. `_count` 값이 요청 수입니다. |
 | `textq_result_pages_total` | `cache`별 결과 페이지 수입니다. 값은 `memory`, `redis`, `miss`, `bypass` 중 하나입니다. |
 | `textq_automatic_optimizations_total` | `outcome`별 백그라운드 [최적화](#인덱스-최적화) 횟수입니다. 값은 `ok` 또는 `failed`입니다. |
-| `textq_active_requests` | `lane`별로 처리 중인 요청 수입니다. `reader`는 검색 키, `trusted`는 쓰기 키와 관리자 키입니다. 각각 [슬롯 16개](api.ko.md#동시-처리와-시간-제한)를 사용합니다. |
+| `textq_optimization_tasks_total` | `outcome`별 [Cloud Tasks](#cloud-tasks로-최적화-시작하기) 요청 횟수입니다. 값은 `ok` 또는 `failed`입니다. |
+| `textq_active_requests` | `lane`별로 처리 중인 요청 수입니다. `reader`는 검색 키, `trusted`는 쓰기 키와 관리자 키, `optimizer`는 최적화 키입니다. 각각 [별도의 슬롯](api.ko.md#동시-처리와-시간-제한)을 사용합니다. |
 
 지표와 요청 로그에는 `/indexes/{index}/search` 같은 경로 형식만 기록합니다. 인덱스 이름, 문서 ID, 검색어와 키는 포함하지 않습니다. 상태 코드가 500 이상인 요청은 경고로 기록합니다. 모든 요청을 기록하려면 `RUST_LOG=lancedb_textq=debug`를 설정하세요.
 
@@ -344,6 +380,7 @@ printf 'Authorization: Bearer %s\n' "$TEXTQ_MASTER_KEY" |
 | --- | --- |
 | 시작 실패 | 키 길이와 중복 여부, 검색 키와 쓰기 키 JSON, `PORT`를 확인합니다. `docker compose logs --tail 50 textq`로 로컬 로그를 확인하고 공유 전에 민감한 정보를 제거합니다. |
 | HTTP 401 또는 403 | 인증 키와 허용된 인덱스 이름, 관리자 전용 작업인지 확인합니다. |
+| 로그의 `cannot queue an optimization` | `access token`은 메타데이터 서버에서 토큰을 받지 못한 경우입니다. `Cloud Tasks: HTTP 403`이면 역할을, `HTTP 404`이면 큐 이름을 확인합니다. |
 | 재시작 후 HTTP 404 | 새로 생성하기 전에 URI, 작업 디렉터리와 Compose 프로젝트 이름을 확인합니다. |
 | 인덱스 생성 시 HTTP 409 | 다른 요청이 성공했을 수 있습니다. 기존 정의를 읽어 의도한 스키마와 일치하는지 확인합니다. |
 | 쓰기 시 HTTP 501 | 조건부 생성을 지원하는 저장소를 사용합니다. 여러 클라이언트가 동시에 요청할 때의 동작도 확인합니다. |

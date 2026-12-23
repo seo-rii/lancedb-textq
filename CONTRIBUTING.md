@@ -63,7 +63,7 @@ This starts a development process with only an admin key. The native server list
 | Key loading, storage mode and encrypted object I/O | [encryption.rs](src/encryption.rs), [objects.rs](src/encryption/objects.rs), [encryption settings](docs/operations.md#encryption-at-rest) |
 | Document parsing, stored columns and index formats | [document.rs](src/document.rs), [columns.rs](src/columns.rs), [schema.rs](src/schema.rs) |
 | Version checks, indexes and concurrent commits | [store.rs](src/store.rs), [create.rs](src/create.rs) |
-| Background optimization | [maintenance.rs](src/maintenance.rs), [lease.rs](src/lease.rs) |
+| Background optimization | [maintenance.rs](src/maintenance.rs), [lease.rs](src/lease.rs), [queue.rs](src/queue.rs) |
 | Benchmarks and cloud usage | [benchmark.py](scripts/benchmark.py), [cloud_usage.py](scripts/cloud_usage.py) |
 
 One HTTP request authenticates once, before its body is read. Handlers run only after the whole body has arrived and a work slot is free. Search applies access constraints and filters before counting or ranking. A page's payloads come from the same snapshot as its matched rows. A write can commit before initial indexing finishes. Keep these behaviors in mind when changing ranking, authorization, retries or storage.

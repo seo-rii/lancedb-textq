@@ -34,6 +34,10 @@ TextQ reads its configuration at startup. Apply changes by restarting the binary
 | `PORT` | `8080` | HTTP port on all IPv4 interfaces inside the process's network namespace. |
 | `TEXTQ_PORT` | `8080` | Host port in the supplied Compose file only. |
 | `TEXTQ_OPTIMIZE_AFTER_ROWS` | `500` | Optimize an index in the background once this many rows are not indexed yet. Set to `0` to disable it. See [optimization](#optimizing-indexes). |
+| `TEXTQ_OPTIMIZE_KEY` | Unset | Key that can only [optimize indexes](#optimizing-indexes), for task queues and schedulers. |
+| `TEXTQ_OPTIMIZE_QUEUE` | Unset | [Cloud Tasks queue](#starting-optimization-from-cloud-tasks) that starts background optimization, as `projects/<project>/locations/<location>/queues/<queue>`. |
+| `TEXTQ_OPTIMIZE_URL` | Unset | Base URL of the server that the queue calls. Required with a queue. Use HTTPS or loopback HTTP. |
+| `TEXTQ_OPTIMIZE_SERVICE_ACCOUNT` | Unset | Service account whose ID token the queue sends. Required if the called service is private. |
 | `TEXTQ_SHUTDOWN_TIMEOUT_SECONDS` | `25` | Time to finish requests and writes after a termination signal. See [stopping a server](#stopping-a-server). |
 | `RUST_LOG` | `lancedb_textq=info` | Rust tracing filter. See [metrics and logs](#metrics-and-logs). |
 
@@ -55,6 +59,8 @@ export TEXTQ_WRITE_KEYS="$(printf '[{"key":"%s","indexes":["problems"]}]' "$WRIT
 All keys must be distinct across roles and contain 16–512 visible ASCII characters without spaces. Each reader and writer needs at least one valid index name. With the unmodified [sample documents](../examples/documents.json), a search with an empty query returns two public documents for `READER_KEY`. The `OWNER_KEY` reader has the subject `author` and also sees the private draft, for a total of three.
 
 Give `WRITER_KEY` only to a trusted ingestion service. It can replace and delete any document in `problems`, including private records, and set visibility on new versions. A writer has no search or index management access. Each writer entry accepts only `key` and `indexes`. In Rust, pass a `Vec<WriteKey>` to [`AppBuilder::writers`](#embedding-textq-in-a-rust-application).
+
+`TEXTQ_OPTIMIZE_KEY` is for a task queue or scheduler that stores its key where other people can read it. It can start an optimization of any index and nothing else, not even read a document. In Rust, use `AppBuilder::optimize_key`.
 
 A key's subject comes from server configuration. Anyone holding that key gets its full access. Keep administrator and user-specific keys in a trusted backend. If you omit `access` from an index definition, every reader authorized for that index can see all live documents. A reader can request the whole document by omitting `attributesToRetrieve`. Omit sensitive fields during ingestion.
 
@@ -210,6 +216,8 @@ axum::serve(listener, app.router())
 app.drain(Duration::from_secs(25)).await;
 ```
 
+Pass a `MaintenanceConfig` to `AppBuilder::maintenance` to change when and how indexes are [optimized](#optimizing-indexes).
+
 The functions `app`, `app_with_cache`, `app_with_encryption`, `app_with_write_keys` and `app_with_profiles` remain available and return only the router.
 
 ## Object storage and serverless deployments
@@ -270,10 +278,37 @@ printf 'Authorization: Bearer %s\n' "$TEXTQ_MASTER_KEY" |
 
 **On Cloud Run, choose how this work gets its CPU time.** With request-based billing, the default, an instance [has CPU only while it handles a request](https://docs.cloud.google.com/run/docs/configuring/billing-settings), so background work stalls. Use one of these setups:
 
+- Let [Cloud Tasks](#starting-optimization-from-cloud-tasks) start the work. It then runs within a request and can have a service of its own.
 - Switch the service to instance-based billing with `--no-cpu-throttling`.
-- Set `TEXTQ_OPTIMIZE_AFTER_ROWS=0` and call `optimize?minUnindexedRows=500` for each index every few minutes from a scheduled job. The work then runs within the request. Below the limit, or while another server is at work, the call returns `{"status":"skipped"}` right away. Cloud Scheduler [replaces the `Authorization` header](https://docs.cloud.google.com/scheduler/docs/reference/rest/v1/projects.locations.jobs) when it adds an ID token, so for a private service send the request from a job of your own.
+- Set `TEXTQ_OPTIMIZE_AFTER_ROWS=0` and call `optimize?minUnindexedRows=500` for each index every few minutes from a scheduled job. The work then runs within the request. Below the limit, or while another server is at work, the call returns `{"status":"skipped"}` right away. Send `TEXTQ_OPTIMIZE_KEY` in the `X-TextQ-Key` header, because Cloud Scheduler [replaces `Authorization`](https://docs.cloud.google.com/scheduler/docs/reference/rest/v1/projects.locations.jobs) when it adds an ID token.
 
-Watch `unindexedRows` in [`stats`](api.md#list-inspect-and-drop-indexes) and the metric `textq_automatic_optimizations_total`. If the number keeps growing, look for `cannot optimize index` in the logs.
+Watch `unindexedRows` in [`stats`](api.md#list-inspect-and-drop-indexes) and the metric `textq_automatic_optimizations_total`. If the number keeps growing, look for `cannot optimize index` and `cannot queue an optimization` in the logs.
+
+#### Starting optimization from Cloud Tasks
+
+With a queue, a server does not wait and work on its own. After a write, it asks [Cloud Tasks](https://docs.cloud.google.com/tasks/docs/creating-http-target-tasks) to call `optimize?minUnindexedRows=500` once the current minute is over. All writes and servers share one task per index and minute. The called server optimizes the index if enough rows are waiting. After a run, or if it has to wait for another one, it queues one more check for the writes that came in meanwhile.
+
+Create the queue with one call at a time and few retries:
+
+```sh
+gcloud tasks queues create textq-optimize --location="$REGION" \
+  --max-concurrent-dispatches=1 --max-attempts=5
+```
+
+Then set these variables on every TextQ service that uses the database, along with the same `TEXTQ_OPTIMIZE_KEY`:
+
+```sh
+TEXTQ_OPTIMIZE_QUEUE="projects/$PROJECT/locations/$REGION/queues/textq-optimize"
+TEXTQ_OPTIMIZE_URL="https://textq-optimizer-example.run.app"
+TEXTQ_OPTIMIZE_SERVICE_ACCOUNT="textq-tasks@$PROJECT.iam.gserviceaccount.com"
+```
+
+- **The called service** can be the same one, or a second one with the same image, storage and settings, which keeps the CPU and memory use of optimization away from searches and writes. Give it `--timeout=1800`, because Cloud Run otherwise ends requests [after 5 minutes](https://docs.cloud.google.com/run/docs/configuring/request-timeout). One instance is enough: `--max-instances=1`.
+- **Permissions:** the service account that TextQ runs as needs `roles/cloudtasks.enqueuer` on the queue and `roles/iam.serviceAccountUser` on the account that signs the ID token. That account needs `roles/run.invoker` on the called service. Use the `run.app` address in `TEXTQ_OPTIMIZE_URL`, because it is also the audience of the token.
+- **The key is stored in the task.** Everyone who can create tasks in the queue can also [read their headers](https://docs.cloud.google.com/tasks/docs/access-control). TextQ therefore never puts the administrator key there and refuses to start without `TEXTQ_OPTIMIZE_KEY`.
+- **A write waits for the queue** at most once per minute, index and server, and for no longer than three seconds. If the queue does not answer, the write still succeeds. The next write after that minute asks again.
+
+TextQ gets its access token from the metadata server, so this works only on Google Cloud. Elsewhere, have your own queue consumer send the same call with the header `X-TextQ-Key`. Repeated and concurrent calls are harmless.
 
 ### Removing old versions
 
@@ -336,7 +371,8 @@ For a storage-level backup, pause all writers and maintenance, then snapshot the
 | `textq_request_duration_seconds` | Histogram by `method`, `route` and `status`. Its `_count` series gives the number of requests. |
 | `textq_result_pages_total` | Result pages by `cache` outcome, `memory`, `redis`, `miss` or `bypass`. |
 | `textq_automatic_optimizations_total` | Background [optimizations](#optimizing-indexes) by `outcome`, `ok` or `failed`. |
-| `textq_active_requests` | Requests in progress by `lane`, `reader` or `trusted`. Each lane has [16 slots](api.md#concurrency-and-timeouts). |
+| `textq_optimization_tasks_total` | Requests to [Cloud Tasks](#starting-optimization-from-cloud-tasks) by `outcome`, `ok` or `failed`. |
+| `textq_active_requests` | Requests in progress by `lane`: `reader`, `trusted` for writer and administrator keys, or `optimizer`. Each lane has its own [slots](api.md#concurrency-and-timeouts). |
 
 Metrics and access logs contain route templates such as `/indexes/{index}/search`. They never contain index names, document IDs, queries or keys. TextQ logs requests that end with a status of 500 or higher as warnings. To log every request, set `RUST_LOG=lancedb_textq=debug`.
 
@@ -344,6 +380,7 @@ Metrics and access logs contain route templates such as `/indexes/{index}/search
 | --- | --- |
 | Startup fails | Check key length, key uniqueness, reader and writer JSON and `PORT`. Inspect local logs with `docker compose logs --tail 50 textq` and redact before sharing. |
 | HTTP 401 or 403 | Check the bearer key, allowed index names and whether the operation requires the administrator. |
+| `cannot queue an optimization` in the log | `access token` means that the metadata server did not supply one. `Cloud Tasks: HTTP 403` means a missing role, and `HTTP 404` a wrong queue name. |
 | HTTP 404 after restart | Check the URI, working directory and Compose project name before creating anything. |
 | HTTP 409 on creation | Another request may have succeeded. Read the definition and verify it matches the intended schema. |
 | HTTP 501 on writes | Use a backend that honors conditional creation. Check the provider's behavior with concurrent clients. |

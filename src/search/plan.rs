@@ -16,7 +16,7 @@ pub(super) fn visibility(principal: &Principal) -> Result<String> {
     let mut scope = col(columns::DELETED).eq(lit(false));
     match principal {
         Principal::Admin => {}
-        Principal::Writer { .. } => return Err(Error::forbidden()),
+        Principal::Writer { .. } | Principal::Optimizer => return Err(Error::forbidden()),
         Principal::Reader { subject, .. } => {
             let mut allowed = col(columns::PUBLIC).eq(lit(true));
             if let Some(owner) = subject {

@@ -18,8 +18,10 @@ mod maintenance;
 mod metrics;
 mod model;
 mod natural;
+mod outbound;
 mod profiles;
 mod query;
+mod queue;
 mod request;
 mod schema;
 mod search;
@@ -33,6 +35,7 @@ pub use cache::CacheConfig;
 pub use encryption::EncryptionConfig;
 pub use maintenance::MaintenanceConfig;
 pub use profiles::SearchProfiles;
+pub use queue::QueueConfig;
 pub use server::{
     App, AppBuilder, app, app_with_cache, app_with_encryption, app_with_profiles,
     app_with_write_keys,
