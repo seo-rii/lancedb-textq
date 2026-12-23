@@ -30,6 +30,9 @@ use crate::{
 
 const READY_TTL: Duration = Duration::from_secs(5);
 const READY_TIMEOUT: Duration = Duration::from_secs(3);
+/// Open this many indexes at a time, and start without the rest after this time.
+const PRELOADS: usize = 4;
+const PRELOAD_TIMEOUT: Duration = Duration::from_secs(30);
 /// Searches of one request that run at the same time. They share its slot.
 const MAX_PARALLEL_QUERIES: usize = 4;
 
@@ -57,6 +60,30 @@ impl Service {
             maintenance,
             writer_id: uuid::Uuid::new_v4().to_string(),
             ready: Mutex::new(None),
+        }
+    }
+
+    /// Open these indexes and load what every search needs. The server starts even if that
+    /// fails or takes too long, and then the first searches do the rest.
+    pub async fn preload(&self, indexes: &[String]) {
+        let started = Instant::now();
+        let load = async |name: &String| {
+            let loaded = async {
+                let index = self.store.get(name).await?;
+                index.warm(&self.cache).await
+            };
+            match loaded.await {
+                Ok(()) => tracing::info!(index = %name, "index is open"),
+                Err(e) => {
+                    tracing::warn!(index = %name, reason = e.detail(), "cannot open index yet");
+                }
+            }
+        };
+        let all = stream::iter(indexes).map(load).buffer_unordered(PRELOADS);
+        let all = all.for_each(|()| async {});
+        if tokio::time::timeout(PRELOAD_TIMEOUT, all).await.is_err() {
+            let seconds = started.elapsed().as_secs();
+            tracing::warn!(seconds, "starting before every index is open");
         }
     }
 }

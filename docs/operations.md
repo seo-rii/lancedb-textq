@@ -40,6 +40,7 @@ TextQ reads its configuration at startup. Apply changes by restarting the binary
 | `TEXTQ_OPTIMIZE_URL` | Unset | Base URL of the server that the queue calls. Required with a queue. Use HTTPS or loopback HTTP. |
 | `TEXTQ_OPTIMIZE_SERVICE_ACCOUNT` | Unset | Service account whose ID token the queue sends. Required if the called service is private. |
 | `TEXTQ_PRUNE_AFTER_HOURS` | `168` | [Remove table versions](#removing-old-versions) in the background once they were replaced this many hours ago. Set to `0` to keep them all. |
+| `TEXTQ_PRELOAD_INDEXES` | Unset | Names of the indexes to [open at startup](#opening-indexes-at-startup), separated by commas. |
 | `TEXTQ_SHUTDOWN_TIMEOUT_SECONDS` | `25` | Seconds to finish requests and writes after a termination signal, at most 86,400. See [stopping a server](#stopping-a-server). |
 | `RUST_LOG` | `lancedb_textq=info` | Rust tracing filter. An empty value counts as unset. See [metrics and logs](#metrics-and-logs). |
 
@@ -127,7 +128,7 @@ Use the same database URI, Redis endpoint and effective cache secret across repl
 
 #### File cache
 
-The result cache helps only if somebody repeats a search on an unchanged index. For all other searches, TextQ keeps the parts of index files that it has read from GCS, S3 or another object store in memory. These files never change, so entries stay valid after a write and do not expire. Each search still looks up the latest version. Meanwhile, it already runs on the version that it knows. It starts again if the index has changed. TextQ does not use this cache for a local directory, because the operating system already caches those files.
+The result cache helps only if somebody repeats a search on an unchanged index. For all other searches, TextQ keeps the parts of index files that it has read from GCS, S3 or another object store in memory. These files never change, so entries stay valid after a write and do not expire. Requests that need the same part at the same time share one read. Each search still looks up the latest version. Meanwhile, it already runs on the version that it knows. It starts again if the index has changed. TextQ does not use this cache for a local directory, because the operating system already caches those files.
 
 In a local test with 10,000 documents and 30 ms per storage request, searches for one new word took 77 ms with this cache and 138 ms without it. Adjust `TEXTQ_FILE_CACHE_MEMORY_MIB` to your indexes and to the memory of the server. If the `storage` count of `textq_file_reads_total` keeps growing as fast as the `memory` count while nobody writes, a larger cache can help. With storage encryption, the cache holds decrypted data in the memory of the process.
 
@@ -198,6 +199,16 @@ Plan memory for the dictionary. Every full-text field with `ko-dic` loads its ow
 
 The default build includes GCS and S3 support. For local storage only, use `cargo run --release --locked --no-default-features`.
 
+### Opening indexes at startup
+
+A server opens an index when the first request needs it, and reads its search indexes and the dictionary at that time. In a local test with 30 ms per storage request, the first search took about 540 ms and later ones 34 ms. Requests that arrive in the meantime wait for the same work. To move it to the startup, list the indexes that you always need:
+
+```sh
+TEXTQ_PRELOAD_INDEXES=problems,articles
+```
+
+In the same test, the first search then took 140 ms. The server accepts connections only when these indexes are open, so Cloud Run and other platforms send no requests to a new instance before that. It takes at most 30 seconds. If an index does not exist yet or storage does not answer, the server logs `cannot open index yet` and starts anyway. Every index in the list takes [memory for its dictionary](#native-binary-and-korean-dictionary) from the start.
+
 ### Stopping a server
 
 On Ctrl+C or `SIGTERM`, TextQ stops accepting connections and finishes the requests in progress. It then waits for writes whose clients have already disconnected. After `TEXTQ_SHUTDOWN_TIMEOUT_SECONDS`, 25 by default, it exits even if some work is unfinished and logs a warning.
@@ -230,7 +241,7 @@ app.drain(Duration::from_secs(25)).await;
 
 Call `app.begin_shutdown(limit)` as soon as you want to stop. It ends background work, while `drain` alone does so only after the last connection has closed.
 
-Pass a `MaintenanceConfig` to `AppBuilder::maintenance` to change when and how indexes are [optimized](#optimizing-indexes) and [old versions removed](#removing-old-versions).
+Pass a `MaintenanceConfig` to `AppBuilder::maintenance` to change when and how indexes are [optimized](#optimizing-indexes) and [old versions removed](#removing-old-versions). `AppBuilder::preload` takes the indexes to [open at startup](#opening-indexes-at-startup).
 
 Three things belong to the server program, not to the router. It runs its threads with 8 MiB stacks, because long queries need deep recursion, and it closes connections that accept no data for 20 seconds. Set `thread_stack_size` on your Tokio runtime and limit stalled connections in your own server. On Linux with glibc, it also allocates memory with [jemalloc](https://crates.io/crates/tikv-jemallocator), which raised the number of searches per second by half in a local test with four CPUs.
 

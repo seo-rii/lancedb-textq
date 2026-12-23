@@ -2,7 +2,7 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::{
-        Arc,
+        Arc, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -93,10 +93,14 @@ pub struct Store {
     db: Connection,
     profiles: SearchProfiles,
     open: RwLock<HashMap<String, Arc<Collection>>>,
+    /// Requests that need the same index wait for one of them to open it.
+    opening: std::sync::Mutex<HashMap<String, Arc<Opening>>>,
     caches: IndexCaches,
     storage: Storage,
     remote: bool,
 }
+
+type Opening = OnceCell<Result<Arc<Collection>>>;
 
 pub struct Collection {
     pub config: Config,
@@ -182,6 +186,7 @@ impl Store {
             caches,
             profiles,
             open: RwLock::new(HashMap::new()),
+            opening: Default::default(),
             remote: !storage.is_local(),
             storage,
         })
@@ -396,6 +401,30 @@ impl Store {
                 return Ok(index);
             }
             self.forget(name, &index).await;
+        }
+        let opening = {
+            let mut all = self.opening();
+            // Nobody waits for these any more, because every client has left.
+            all.retain(|_, opening| Arc::strong_count(opening) > 1);
+            all.entry(name.to_owned()).or_default().clone()
+        };
+        let index = opening.get_or_init(|| self.open_index(name)).await.clone();
+        let mut all = self.opening();
+        if all.get(name).is_some_and(|o| Arc::ptr_eq(o, &opening)) {
+            all.remove(name);
+        }
+        index
+    }
+
+    fn opening(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<Opening>>> {
+        let opening = self.opening.lock();
+        opening.unwrap_or_else(PoisonError::into_inner)
+    }
+
+    async fn open_index(&self, name: &str) -> Result<Arc<Collection>> {
+        if let Some(index) = self.open.read().await.get(name) {
+            // Someone else has just opened it.
+            return Ok(index.clone());
         }
         // LanceDB takes the session from the connection, never from the read parameters.
         let (cache, session) = self.caches.open();
@@ -1062,6 +1091,7 @@ mod tests {
     use arrow_array::Int64Array;
     use arrow_schema::{DataType, Field, Schema};
     use axum::{http::StatusCode, response::IntoResponse};
+    use futures::future::{join_all, try_join_all};
     use lance_index::scalar::FullTextSearchQuery;
     use serde_json::json;
     use tempfile::TempDir;
@@ -1754,6 +1784,39 @@ mod tests {
         connect(&dir).await.drop_index("items").await.unwrap();
         let error = index.confirm(missing()).await.unwrap_err();
         assert_eq!(error.message(), Error::index_not_found().message());
+    }
+
+    #[tokio::test]
+    async fn simultaneous_requests_open_an_index_once() {
+        let dir = TempDir::new().unwrap();
+        items(&connect(&dir).await).await;
+        let store = connect(&dir).await;
+        let first = store.get("items").await.unwrap();
+        store.forget("items", &first).await;
+        let all = try_join_all((0..8).map(|_| store.get("items"))).await;
+        let all = all.unwrap();
+        assert!(all.iter().all(|index| Arc::ptr_eq(index, &all[0])));
+        assert!(!Arc::ptr_eq(&all[0], &first));
+        // The connection has the first number.
+        assert_eq!(format!("{:?}", first.cache), "IndexCache { id: 1 }");
+        assert_eq!(format!("{:?}", all[0].cache), "IndexCache { id: 2 }");
+
+        let missing = join_all((0..8).map(|_| store.get("missing"))).await;
+        for error in missing {
+            let error = error.err().unwrap();
+            assert_eq!(error.message(), Error::index_not_found().message());
+        }
+        // A client that leaves early does not keep the others from opening the index.
+        store.forget("items", &all[0]).await;
+        // Nobody can finish while this lock is held.
+        let unfinished = store.open.read().await;
+        let mut left = Box::pin(store.get("items"));
+        assert!(futures::poll!(&mut left).is_pending());
+        let mut other = Box::pin(store.get("items"));
+        assert!(futures::poll!(&mut other).is_pending());
+        drop((left, unfinished));
+        other.await.unwrap();
+        assert!(store.opening().is_empty());
     }
 
     #[tokio::test]

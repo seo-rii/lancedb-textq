@@ -34,6 +34,9 @@ use crate::{
     text::{MAX_QUERY_BYTES, MAX_QUERY_TERMS},
 };
 
+/// Listing more documents than this in advance would take too long.
+const MAX_LISTED: usize = 100_000;
+
 pub(crate) fn column<'a, T: Array + 'static>(batch: &'a RecordBatch, name: &str) -> Result<&'a T> {
     batch
         .column_by_name(name)
@@ -130,6 +133,27 @@ impl Collection {
         // Nobody should pay for an embedding that belongs to an outdated search.
         let hybrid = request.natural.as_ref().and_then(|n| n.initial_status());
         self.read(hybrid.is_none(), run).await
+    }
+
+    /// Load what every search needs with two of them.
+    pub async fn warm(&self, cache: &SearchCache) -> Result<()> {
+        // Correcting a word that nobody wrote opens every index for text.
+        let word = uuid::Uuid::new_v4().simple().to_string();
+        let mut searches = vec![serde_json::json!({"q": word})];
+        // Listing the documents opens the data files.
+        if self.snapshot().await?.count_rows(None).await? <= MAX_LISTED {
+            searches.push(serde_json::json!({"limit": 1}));
+        }
+        // No cache has a page for this reader, who also needs the index of owners.
+        let reader = Principal::Reader {
+            indexes: Default::default(),
+            subject: Some(word),
+        };
+        for request in searches {
+            let request = serde_json::from_value(request).map_err(Error::internal)?;
+            self.search(&reader, request, cache).await?;
+        }
+        Ok(())
     }
 
     /// One document by ID, under the same visibility rules as a search.
