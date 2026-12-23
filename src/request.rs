@@ -31,38 +31,40 @@ pub(crate) struct Lane {
     pub name: &'static str,
     uploads: Semaphore,
     upload_timeout: Duration,
+    slots: u32,
     work: Arc<Semaphore>,
 }
 
 impl Lane {
-    const WORK: u32 = 16;
-
-    fn new(name: &'static str, uploads: usize, upload_timeout: Duration) -> Self {
+    fn new(name: &'static str, uploads: usize, upload_timeout: Duration, slots: u32) -> Self {
         Self {
             name,
             uploads: Semaphore::new(uploads),
             upload_timeout,
-            work: Arc::new(Semaphore::new(Self::WORK as usize)),
+            slots,
+            work: Arc::new(Semaphore::new(slots as usize)),
         }
     }
 
     pub fn active(&self) -> usize {
-        Self::WORK as usize - self.work.available_permits()
+        self.slots as usize - self.work.available_permits()
     }
 }
 
-/// Search keys often reach browsers. Keep them from starving administrators and
-/// writers, which have a lane of their own.
+/// Search keys often reach browsers, and others can read the optimization key in a task
+/// queue. Keep both from starving administrators and writers.
 pub(crate) struct Lanes {
     readers: Lane,
     trusted: Lane,
+    optimizers: Lane,
 }
 
 impl Default for Lanes {
     fn default() -> Self {
         Self {
-            readers: Lane::new("reader", 128, Duration::from_secs(10)),
-            trusted: Lane::new("trusted", 32, Duration::from_secs(60)),
+            readers: Lane::new("reader", 128, Duration::from_secs(10), 16),
+            trusted: Lane::new("trusted", 32, Duration::from_secs(60), 16),
+            optimizers: Lane::new("optimizer", 32, Duration::from_secs(10), 4),
         }
     }
 }
@@ -71,19 +73,20 @@ impl Lanes {
     fn of(&self, who: &Principal) -> &Lane {
         match who {
             Principal::Reader { .. } => &self.readers,
-            Principal::Admin | Principal::Writer { .. } | Principal::Optimizer => &self.trusted,
+            Principal::Admin | Principal::Writer { .. } => &self.trusted,
+            Principal::Optimizer => &self.optimizers,
         }
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Lane> {
-        [&self.readers, &self.trusted].into_iter()
+        [&self.readers, &self.trusted, &self.optimizers].into_iter()
     }
 
     /// Wait until every admitted request has finished.
     pub async fn drain(&self) {
         for lane in self.iter() {
             // The semaphores never close.
-            let _ = lane.work.acquire_many(Lane::WORK).await;
+            let _ = lane.work.acquire_many(lane.slots).await;
         }
     }
 }

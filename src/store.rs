@@ -225,9 +225,12 @@ impl Store {
             )),
             None => None,
         };
-        self.db
-            .drop_table(format!("{TABLE_PREFIX}{name}"), &[])
-            .await?;
+        // An optimization elsewhere would commit the old data into a new index.
+        let Some(lease) = self.storage.lease(name).await? else {
+            return Err(Error::optimizing());
+        };
+        let table = format!("{TABLE_PREFIX}{name}");
+        lease.hold(self.db.drop_table(table, &[])).await?;
         if let Some(collection) = &open {
             self.forget(name, collection).await;
         }
@@ -373,6 +376,24 @@ impl Collection {
             followed.map_err(lancedb::Error::from)?;
         }
         Ok(snapshot)
+    }
+
+    /// The definition, unless another process has replaced the index.
+    pub async fn definition(&self) -> Result<&Config> {
+        self.current().await?;
+        Ok(&self.config)
+    }
+
+    /// Another process can recreate this index with a different definition. Do not reject
+    /// a request until it is certain that the definition checked here still applies.
+    pub async fn confirm<T>(&self, result: Result<T>) -> Result<T> {
+        if result.as_ref().is_err_and(Error::is_rejection)
+            && let Err(e) = self.current().await
+            && self.stale.load(Ordering::Acquire)
+        {
+            return Err(e);
+        }
+        result
     }
 
     pub async fn snapshot(&self) -> Result<Table> {
