@@ -113,6 +113,8 @@ async fn all_mode_requires_a_term_that_only_the_body_skips() {
     assert_all(&app, "? theory graph", both.clone(), &["c", "d", "f"]).await;
     assert_all(&app, "graph ?", json!(["content"]), &["c", "d"]).await;
     assert_all(&app, "graph ?", json!(["title"]), &["b"]).await;
+    // A matching number says nothing about the body either.
+    assert_all(&app, "3 ?", json!(["number", "content"]), &[]).await;
     assert_all(&app, "graph theory", both, &["c", "d", "f"]).await;
     // Everything a plain search finds is still included.
     assert_finds(&app, "graph ?", &["b", "c", "d"]).await;

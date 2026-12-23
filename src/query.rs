@@ -153,7 +153,7 @@ impl Fields {
         self.mask & (1 << index) != 0
     }
 
-    /// The same selection without its full-text fields, if any other field is left.
+    /// The same selection without its full-text fields, if a substring field is left.
     fn substrings(mut self, config: &Config) -> Option<Self> {
         let mut found = false;
         for (i, attribute) in config.searchable_attributes.iter().enumerate() {
@@ -304,12 +304,12 @@ impl Compiler {
             .map(|word| self.term(word, fields, score))
             .collect::<Result<Vec<_>>>()?;
         let matched = (first..self.scans.len()).fold(0, |bits, i| bits | 1 << i);
-        // Without a substring field, a match of the other words is always such a match.
-        if let Some(fields) = fields.substrings(config) {
-            for word in skipped {
-                let found = self.term(word, fields, score)?;
-                terms.push(Condition::Any(vec![found, Condition::Fulltext(matched)]));
+        for word in skipped {
+            let mut found = vec![Condition::Fulltext(matched)];
+            if let Some(fields) = fields.substrings(config) {
+                found.push(self.term(word, fields, score)?);
             }
+            terms.push(Condition::Any(found));
         }
         Ok(Condition::All(terms))
     }
