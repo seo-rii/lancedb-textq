@@ -9,7 +9,10 @@ use std::{
 };
 
 use arrow_array::{RecordBatch, RecordBatchIterator, StringArray};
-use futures::TryStreamExt;
+use futures::{
+    TryStreamExt,
+    future::{Either, ready, select},
+};
 use lance::Dataset;
 use lance_core::cache::CacheBackend;
 use lancedb::{
@@ -88,6 +91,7 @@ pub struct Store {
     open: RwLock<HashMap<String, Arc<Collection>>>,
     caches: IndexCaches,
     storage: Storage,
+    remote: bool,
 }
 
 pub struct Collection {
@@ -106,6 +110,10 @@ pub struct Collection {
     ready: OnceCell<()>,
     identity: HashMap<String, String>,
     stale: AtomicBool,
+    /// Asking storage for the latest revision takes about as long as a search.
+    remote: bool,
+    /// The last check found the revision that we knew.
+    steady: AtomicBool,
 }
 
 /// What became of a request to optimize an index.
@@ -163,6 +171,7 @@ impl Store {
             caches,
             profiles,
             open: RwLock::new(HashMap::new()),
+            remote: !storage.is_local(),
             storage,
         })
     }
@@ -313,7 +322,14 @@ impl Store {
                 "embedding profile unusable"
             );
         }
-        let collection = Arc::new(Collection::new(config, table, cache, profile, identity)?);
+        let collection = Arc::new(Collection::new(
+            config,
+            table,
+            cache,
+            profile,
+            identity,
+            self.remote,
+        )?);
         let mut open = self.open.write().await;
         Ok(open.entry(name.to_owned()).or_insert(collection).clone())
     }
@@ -326,6 +342,7 @@ impl Collection {
         cache: Arc<IndexCache>,
         profile: Arc<Profile>,
         identity: HashMap<String, String>,
+        remote: bool,
     ) -> Result<Self> {
         Ok(Self {
             layout: Layout::new(&config)?,
@@ -341,6 +358,8 @@ impl Collection {
             ready: OnceCell::new(),
             identity,
             stale: AtomicBool::new(false),
+            remote,
+            steady: AtomicBool::new(false),
         })
     }
 
@@ -357,6 +376,7 @@ impl Collection {
             .dataset()
             .ok_or_else(|| Error::internal("native table required"))?;
         let mut dataset = Dataset::clone(&*handle.get().await?);
+        let known = dataset.manifest().version;
         if let Err(e) = dataset.checkout_latest().await {
             let e = lancedb::Error::from(e);
             if error::table_missing(&e) {
@@ -370,6 +390,8 @@ impl Collection {
         }
         let followed = self.cache.follow(&dataset).await;
         followed.map_err(lancedb::Error::from)?;
+        let steady = dataset.manifest().version == known;
+        self.steady.store(steady, Ordering::Release);
         handle.update(dataset);
         Ok(&self.table)
     }
@@ -404,6 +426,40 @@ impl Collection {
             }
         }
         Ok(operation().await?)
+    }
+
+    /// Read from the latest revision. The read can start `early`, on the revision that we
+    /// know, while storage looks for a newer one. If there is one, it runs again on that.
+    pub async fn read<T, F: Future<Output = Result<T>>>(
+        &self,
+        early: bool,
+        read: impl Fn(Table) -> F,
+    ) -> Result<T> {
+        let Some(known) = (if early { self.known().await } else { None }) else {
+            return read(self.snapshot().await?).await;
+        };
+        let (table, result) =
+            match select(Box::pin(self.snapshot()), Box::pin(read(known.clone()))).await {
+                Either::Left((table, result)) => (table?, Either::Left(result)),
+                Either::Right((result, table)) => (table.await?, Either::Right(ready(result))),
+            };
+        if same_revision(&known, &table).await? {
+            return result.await;
+        }
+        // Others can wait for the same page in the cache. Let one of them take over.
+        drop(result);
+        read(table).await
+    }
+
+    /// The revision for an early read. There is none if that is hardly worth it: storage
+    /// is local or another server just wrote.
+    async fn known(&self) -> Option<Table> {
+        let likely = self.remote && self.ready.initialized() && self.steady.load(Ordering::Acquire);
+        if likely {
+            self.table.checkout_current().await.ok()
+        } else {
+            None
+        }
     }
 
     pub async fn snapshot(&self) -> Result<Table> {
@@ -824,10 +880,25 @@ impl Collection {
     }
 }
 
+/// A recreated index can reach the same version number again.
+async fn same_revision(left: &Table, right: &Table) -> Result<bool> {
+    let native = || Error::internal("native table required");
+    let left = left.dataset().ok_or_else(native)?.get().await?;
+    let right = right.dataset().ok_or_else(native)?.get().await?;
+    let (left, right) = (left.manifest(), right.manifest());
+    Ok(left.version == right.version
+        && left.timestamp_nanos == right.timestamp_nanos
+        && left.transaction_file == right.transaction_file)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{auth::Principal, filter};
+    use crate::{
+        auth::Principal,
+        cache::{CacheConfig, SearchCache},
+        filter,
+    };
     use arrow_array::Int64Array;
     use arrow_schema::{DataType, Field, Schema};
     use axum::{http::StatusCode, response::IntoResponse};
@@ -1420,6 +1491,79 @@ mod tests {
         collection.latest().await.unwrap();
         let applied = collection.merge_group(&group, stored).await.unwrap();
         assert_eq!(applied, [1, 1]);
+    }
+
+    #[tokio::test]
+    async fn an_early_read_counts_only_for_the_latest_revision() {
+        let dir = TempDir::new().unwrap();
+        let mut store = connect(&dir).await;
+        items(&store).await;
+        let writer = connect(&dir).await.get("items").await.unwrap();
+        writer.upsert(docs(&[("a", 1)], "graph")).await.unwrap();
+
+        let local = store.get("items").await.unwrap();
+        local.snapshot().await.unwrap();
+        local.snapshot().await.unwrap();
+        assert!(local.known().await.is_none());
+
+        store.remote = true;
+        store.open.write().await.clear();
+        let reader = store.get("items").await.unwrap();
+        // The first check finds the indexes, and any check can find a new revision.
+        assert!(reader.known().await.is_none());
+        reader.snapshot().await.unwrap();
+        let version = async || {
+            let read = async |table: Table| Ok(table.version().await?);
+            reader.read(true, read).await.unwrap()
+        };
+        let known = reader.known().await.unwrap().version().await.unwrap();
+        assert_eq!(version().await, known);
+        writer.upsert(docs(&[("b", 1)], "graph")).await.unwrap();
+        assert_eq!(version().await, known + 1);
+        // Another server is writing. Wait until a check finds nothing new.
+        assert!(reader.known().await.is_none());
+        reader.snapshot().await.unwrap();
+        assert!(reader.known().await.is_some());
+    }
+
+    #[tokio::test]
+    async fn early_searches_return_and_cache_the_latest_documents() {
+        let dir = TempDir::new().unwrap();
+        let mut store = connect(&dir).await;
+        store.remote = true;
+        let reader = items(&store).await;
+        let writer = connect(&dir).await.get("items").await.unwrap();
+        let cache = SearchCache::new(CacheConfig::default(), b"master").unwrap();
+        let search = async || {
+            let request = serde_json::from_value(json!({"q":"graph"})).unwrap();
+            let page = reader.search(&Principal::Admin, request, &cache).await;
+            let page = page.unwrap();
+            let body: serde_json::Value = serde_json::from_str(page.body.get()).unwrap();
+            (
+                body["hits"][0]["body"].as_str().unwrap().to_owned(),
+                page.status,
+            )
+        };
+        let read = async || {
+            let found = reader.document(&Principal::Admin, "a").await.unwrap();
+            serde_json::from_str::<serde_json::Value>(found.get()).unwrap()["_version"].clone()
+        };
+        for version in 1..4 {
+            let body = format!("graph {version}");
+            let change = docs(&[("a", version)], &body);
+            writer.upsert(change).await.unwrap();
+            // The reader starts on the revision before this one.
+            assert_eq!(reader.known().await.is_some(), version > 1);
+            if version % 2 == 0 {
+                assert_eq!(read().await, version);
+            }
+            assert_eq!(search().await, (body.clone(), "miss"));
+            assert_eq!(search().await, (body, "memory"));
+            assert_eq!(read().await, version);
+        }
+        assert!(reader.known().await.is_some());
+        store.drop_index("items").await.unwrap();
+        assert!(reader.document(&Principal::Admin, "a").await.is_err());
     }
 
     #[tokio::test]

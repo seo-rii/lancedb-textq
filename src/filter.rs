@@ -527,7 +527,7 @@ pub(crate) fn sort_values(
         .collect()
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Sort(Vec<(usize, bool)>);
 
 impl Sort {

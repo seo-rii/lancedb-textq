@@ -126,9 +126,9 @@ Use the same database URI, Redis endpoint and effective cache secret across repl
 
 #### File cache
 
-The result cache helps only if somebody repeats a search on an unchanged index. For all other searches, TextQ keeps the parts of index files that it has read from GCS, S3 or another object store in memory. These files never change, so entries stay valid after a write and do not expire. Each search still looks up the latest version. TextQ does not use this cache for a local directory, because the operating system already caches those files.
+The result cache helps only if somebody repeats a search on an unchanged index. For all other searches, TextQ keeps the parts of index files that it has read from GCS, S3 or another object store in memory. These files never change, so entries stay valid after a write and do not expire. Each search still looks up the latest version. Meanwhile, it already runs on the version that it knows. It starts again if the index has changed. TextQ does not use this cache for a local directory, because the operating system already caches those files.
 
-In a local test with 10,000 documents and 30 ms per storage request, searches for one new word took 108 ms instead of 204 ms. Adjust `TEXTQ_FILE_CACHE_MEMORY_MIB` to your indexes and to the memory of the server. If the `storage` count of `textq_file_reads_total` keeps growing as fast as the `memory` count while nobody writes, a larger cache can help. With storage encryption, the cache holds decrypted data in the memory of the process.
+In a local test with 10,000 documents and 30 ms per storage request, searches for one new word took 77 ms with this cache and 138 ms without it. Adjust `TEXTQ_FILE_CACHE_MEMORY_MIB` to your indexes and to the memory of the server. If the `storage` count of `textq_file_reads_total` keeps growing as fast as the `memory` count while nobody writes, a larger cache can help. With storage encryption, the cache holds decrypted data in the memory of the process.
 
 #### Connecting Redis or Valkey
 

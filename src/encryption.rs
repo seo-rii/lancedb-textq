@@ -230,10 +230,14 @@ impl Storage {
         Ok(storage)
     }
 
+    pub fn is_local(&self) -> bool {
+        self.raw.is_local()
+    }
+
     /// Keep parts of table files in memory, after decryption. Lance reads local files
     /// directly, but only without a wrapper, so leave those to the operating system.
     pub fn cache_files(&mut self, mib: u32) {
-        if mib == 0 || self.raw.is_local() {
+        if mib == 0 || self.is_local() {
             return;
         }
         let files = Arc::new(FileCache::new(self.base.clone(), mib));

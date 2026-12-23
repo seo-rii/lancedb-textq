@@ -1,13 +1,14 @@
 //! Run one query over the pinned revision and hand every match to its collector.
 use std::collections::HashMap;
 
-use arrow_array::{Float32Array, StringArray, UInt64Array};
-use futures::TryStreamExt;
+use arrow_array::{Float32Array, RecordBatch, StringArray, UInt64Array};
+use futures::{TryStreamExt, future::try_join_all};
 use lance_index::scalar::{
     FullTextSearchQuery,
     inverted::query::{MatchQuery, Operator},
 };
 use lancedb::{
+    arrow::SendableRecordBatchStream,
     expr::{DfExpr, col, contains, expr_to_sql_string, lit},
     query::{ExecutableQuery, HasQuery, Query, QueryBase, QueryExecutionOptions, Select},
 };
@@ -35,6 +36,26 @@ pub(super) enum Source<'a> {
     Unscored(Rank),
     Fulltext,
     ScopedSpelling(&'a Plan<'a>, &'a str),
+}
+
+impl<'a> Source<'a> {
+    /// Text to compare with the query after the scan.
+    fn columns(self) -> &'a [String] {
+        match self {
+            Self::Substring(plan) | Self::ScopedSpelling(plan, _) => &plan.substrings,
+            _ => &[],
+        }
+    }
+
+    fn numbered(self) -> bool {
+        matches!(self, Self::Substring(plan) if plan.number)
+    }
+}
+
+struct Started<'a> {
+    source: Source<'a>,
+    first: Option<RecordBatch>,
+    rest: SendableRecordBatchStream,
 }
 
 fn fulltext(q: &str, columns: &[String], distance: u32) -> Result<FullTextSearchQuery> {
@@ -106,25 +127,33 @@ impl Collector<'_> {
         }
     }
 
-    pub async fn scan(&mut self, mut query: Query, source: Source<'_>) -> Result<()> {
-        let (mut names, sorted, counting, options) = match self {
-            Self::Page(w) => (
-                w.columns(),
-                w.sorted,
-                w.facets.columns().len() != 0,
-                w.options(),
-            ),
-            Self::Leaf { .. } | Self::Concept(_) => {
-                (Vec::new(), false, false, QueryExecutionOptions::default())
-            }
+    pub async fn scan(&mut self, query: Query, source: Source<'_>) -> Result<()> {
+        self.scan_all(vec![(query, source)]).await
+    }
+
+    /// Start all scans at the same time, but collect their matches in this order.
+    async fn scan_all(&mut self, scans: Vec<(Query, Source<'_>)>) -> Result<()> {
+        let started = scans
+            .into_iter()
+            .map(|(query, source)| self.start(query, source));
+        for scan in try_join_all(started).await? {
+            self.finish(scan).await?;
+        }
+        Ok(())
+    }
+
+    /// Run a scan up to its first batch. Later batches wait until someone asks for them.
+    fn start<'a>(
+        &self,
+        mut query: Query,
+        source: Source<'a>,
+    ) -> impl Future<Output = Result<Started<'a>>> + use<'a> {
+        let (mut names, options) = match self {
+            Self::Page(w) => (w.columns(), w.options()),
+            Self::Leaf { .. } | Self::Concept(_) => (Vec::new(), QueryExecutionOptions::default()),
         };
-        let columns = match source {
-            Source::Substring(plan) | Source::ScopedSpelling(plan, _) => plan.substrings.as_slice(),
-            _ => &[],
-        };
-        names.extend(columns.iter().map(String::as_str));
-        let numbered = matches!(source, Source::Substring(plan) if plan.number);
-        if numbered {
+        names.extend(source.columns().iter().map(String::as_str));
+        if source.numbered() {
             names.push(columns::NUMBER);
         }
         if matches!(source, Source::Fulltext | Source::ScopedSpelling(..)) {
@@ -133,13 +162,32 @@ impl Collector<'_> {
             // score to compute exact totals, custom sorts and stable tie breaks.
             query.mut_query().limit = None;
         }
-        let mut batches = query
-            .select(Select::columns(&names))
-            .with_row_id()
-            .execute_with_options(options)
-            .await?;
+        let query = query.select(Select::columns(&names)).with_row_id();
+        async move {
+            let mut rest = query.execute_with_options(options).await?;
+            let first = rest.try_next().await?;
+            Ok(Started {
+                source,
+                first,
+                rest,
+            })
+        }
+    }
+
+    async fn finish(&mut self, scan: Started<'_>) -> Result<()> {
+        let Started {
+            source,
+            first: mut next,
+            rest: mut batches,
+        } = scan;
+        let (sorted, counting) = match self {
+            Self::Page(w) => (w.sorted, w.facets.columns().len() != 0),
+            Self::Leaf { .. } | Self::Concept(_) => (false, false),
+        };
+        let columns = source.columns();
+        let numbered = source.numbered();
         let mut accepted = Vec::new();
-        while let Some(batch) = batches.try_next().await? {
+        while let Some(batch) = next {
             accepted.clear();
             // Intermediate scans need only row IDs. Resolve keys just once
             // for the authorized union before pagination.
@@ -200,22 +248,26 @@ impl Collector<'_> {
             if let Self::Page(window) = self {
                 window.facets.count(&batch, &accepted)?;
             }
+            next = batches.try_next().await?;
         }
         Ok(())
     }
 
     pub async fn term(&mut self, base: &Query, plan: &Plan<'_>) -> Result<()> {
+        let mut scans = Vec::new();
         if let Some(substring_match) = &plan.substring_match {
             let substrings = base.clone().only_if(expr_to_sql_string(substring_match)?);
-            self.scan(substrings, Source::Substring(plan)).await?;
+            scans.push((substrings, Source::Substring(plan)));
         }
-        self.bodies(base, plan).await
+        scans.extend(Self::bodies(base, plan)?);
+        self.scan_all(scans).await
     }
 
     // Every term must occur in the same full-text field.
-    async fn bodies(&mut self, base: &Query, plan: &Plan<'_>) -> Result<()> {
+    fn bodies<'a>(base: &Query, plan: &Plan<'_>) -> Result<Vec<(Query, Source<'a>)>> {
+        let mut scans = Vec::new();
         if plan.bodies.is_empty() {
-            return Ok(());
+            return Ok(scans);
         }
         let words = plan.words.join(" ");
         if plan.symbols.is_empty() {
@@ -223,7 +275,8 @@ impl Collector<'_> {
             let query = base
                 .clone()
                 .full_text_search(fulltext(&words, &columns, 0)?);
-            return self.scan(query, Source::Fulltext).await;
+            scans.push((query, Source::Fulltext));
+            return Ok(scans);
         }
         let mut literal = Vec::new();
         for body in &plan.bodies {
@@ -249,16 +302,15 @@ impl Collector<'_> {
                 .only_if(expr_to_sql_string(&symbols)?)
                 .full_text_search(fulltext(&words, column, 0)?);
             // A row that matches in several fields keeps its first score.
-            self.scan(query, Source::Fulltext).await?;
+            scans.push((query, Source::Fulltext));
         }
         if let Some(condition) = any(literal) {
-            self.scan(
+            scans.push((
                 base.clone().only_if(expr_to_sql_string(&condition)?),
                 Source::Unscored(Rank::Fulltext),
-            )
-            .await?;
+            ));
         }
-        Ok(())
+        Ok(scans)
     }
 
     /// Compare whole field values instead of words.
@@ -303,18 +355,18 @@ impl Collector<'_> {
         if plan.all_substrings && !plan.substrings.is_empty() {
             fields.push(spelling.clone());
         }
+        let mut scans = Vec::new();
         if !fields.is_empty() {
             let correction = base.clone().full_text_search(fulltext(word, &fields, 1)?);
-            self.scan(correction, Source::Fulltext).await?;
+            scans.push((correction, Source::Fulltext));
         }
         if !plan.all_substrings && !plan.substrings.is_empty() {
             // The one spelling column is shared by all substring fields. Verify
             // restricted candidates against selected words and never rank by the
             // shared score.
             let candidates = base.full_text_search(fulltext(word, &[spelling], 1)?);
-            self.scan(candidates, Source::ScopedSpelling(plan, word))
-                .await?;
+            scans.push((candidates, Source::ScopedSpelling(plan, word)));
         }
-        Ok(())
+        self.scan_all(scans).await
     }
 }

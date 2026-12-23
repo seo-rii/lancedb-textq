@@ -299,7 +299,7 @@ impl Analyzed<'_> {
     }
 
     pub(super) async fn run(
-        self,
+        &self,
         collection: &Collection,
         table: &Table,
         base: &Query,
