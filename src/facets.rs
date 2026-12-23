@@ -25,12 +25,14 @@ pub(crate) struct Bucket {
     count: usize,
 }
 
+#[derive(Clone)]
 struct Field {
     name: String,
     column: String,
     counts: HashMap<String, usize>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Facets {
     fields: Vec<Field>,
     max_values: usize,

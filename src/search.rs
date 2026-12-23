@@ -102,44 +102,49 @@ impl Collection {
             &self.config.filterable_attributes,
         )?;
         request.facets.sort_unstable();
-        let window = Window {
-            keep: request.offset + request.limit,
-            sorted: !request.sort.is_empty(),
-            sort: Sort::parse(&request.sort, &self.config.sortable_attributes)
-                .map_err(Error::bad)?,
-            hits: Vec::new(),
-            seen: HashSet::new(),
-            facets,
+        let sort =
+            Sort::parse(&request.sort, &self.config.sortable_attributes).map_err(Error::bad)?;
+        let (q, gate, sort, facets) = (&q, &gate, &sort, &facets);
+        let (request, input) = (&request, &input);
+        let run = |table: Table| async move {
+            // The gate contains both the effective visibility predicate and the typed filter.
+            // Only a validated query against this exact pinned revision may reuse a page.
+            let profile = &self.profile.revision;
+            let key = cache
+                .key(&table, &self.config, q, gate, request, profile)
+                .await;
+            let window = Window {
+                keep: request.offset + request.limit,
+                sorted: !request.sort.is_empty(),
+                sort: sort.clone(),
+                hits: Vec::new(),
+                seen: HashSet::new(),
+                facets: facets.clone(),
+            };
+            // Keep the full query plan off the handler stack while the cache
+            // coalesces misses, including the nested embedding-cache operation.
+            let run = Box::pin(self.execute(&table, gate, window, request, input, cache));
+            cache.resolve(key, run).await
         };
-        let table = self.snapshot().await?;
-        // The gate contains both the effective visibility predicate and the typed filter.
-        // Only a validated query against this exact pinned revision may reuse a page.
-        let key = cache
-            .key(
-                &table,
-                &self.config,
-                &q,
-                &gate,
-                &request,
-                &self.profile.revision,
-            )
-            .await;
-        // Keep the full query plan off the handler stack while the cache
-        // coalesces misses, including the nested embedding-cache operation.
-        let run = Box::pin(self.execute(&table, gate, window, request, input, cache));
-        cache.resolve(key, run).await
+        // Nobody should pay for an embedding that belongs to an outdated search.
+        let hybrid = request.natural.as_ref().and_then(|n| n.initial_status());
+        self.read(hybrid.is_none(), run).await
     }
 
     /// One document by ID, under the same visibility rules as a search.
     pub async fn document(&self, who: &Principal, id: &str) -> Result<Box<RawValue>> {
         model::check_id(id)?;
-        let table = self.snapshot().await?;
+        let key = expr_to_sql_string(&col(columns::DOC_KEY).eq(lit(id.to_owned())))?;
+        let visible = plan::visibility(who)?;
+        self.read(true, |table| Self::lookup(table, &visible, &key))
+            .await
+    }
+
+    async fn lookup(table: Table, visible: &str, key: &str) -> Result<Box<RawValue>> {
         let mut stream = table
             .query()
-            .only_if(plan::visibility(who)?)
-            .only_if(expr_to_sql_string(
-                &col(columns::DOC_KEY).eq(lit(id.to_owned())),
-            )?)
+            .only_if(visible)
+            .only_if(key)
             .select(Select::columns(&[columns::PAYLOAD]))
             .execute()
             .await?;
@@ -156,10 +161,10 @@ impl Collection {
     async fn execute(
         &self,
         table: &Table,
-        gate: String,
+        gate: &str,
         mut window: Window,
-        request: Search,
-        input: Input<'_>,
+        request: &Search,
+        input: &Input<'_>,
         cache: &SearchCache,
     ) -> Result<Results> {
         let base = table.query().only_if(gate);
@@ -176,7 +181,7 @@ impl Collection {
                 semantic = plan.run(self, table, &base, &mut window, cache).await?;
             }
             Input::Simple(q, fields) => {
-                let plan = Plan::new(q, &self.config, fields);
+                let plan = Plan::new(q, &self.config, *fields);
                 Collector::Page(&mut window).term(&base, &plan).await?;
                 if request.fuzzy.unwrap_or(true) && window.seen.is_empty() {
                     Collector::Page(&mut window).fuzzy(base, &plan).await?;
@@ -211,10 +216,10 @@ impl Collection {
                         }
                     }
                 }
-                window.resolve(table, &base, Some(&program), rows).await?;
+                window.resolve(table, &base, Some(program), rows).await?;
             }
         }
-        let hits = window.documents(table, &request).await?;
+        let hits = window.documents(table, request).await?;
         let facets = window.facets.finish()?;
         Ok(Results {
             hits,
