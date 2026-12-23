@@ -64,11 +64,9 @@ impl Lease {
             match lease.write(PutMode::Update(found)).await {
                 Ok(true) => return Ok(Some(lease)),
                 Ok(false) => return Ok(None),
-                // Local file systems have no conditional updates.
-                Err(object_store::Error::NotImplemented { .. }) => {
-                    remove(&lease.store, &lease.path).await?;
-                }
-                Err(e) => return Err(Error::internal(e)),
+                // Local file systems have no conditional updates. Other stores need not
+                // support them either, and reject them with an error of their own.
+                Err(_) => remove(&lease.store, &lease.path).await?,
             }
         }
         Ok(None)
@@ -98,9 +96,6 @@ impl Lease {
     /// creating the lease again after the release, and from taking it from a new holder.
     async fn renew(&self) -> object_store::Result<()> {
         match self.write(PutMode::Update(self.last())).await {
-            Err(object_store::Error::NotImplemented { .. }) => {
-                self.write(PutMode::Overwrite).await.map(|_| ())
-            }
             Ok(true) => Ok(()),
             Ok(false) => {
                 // The answer to an earlier renewal may have been lost.
@@ -111,7 +106,14 @@ impl Lease {
                 }
                 Ok(())
             }
-            Err(e) => Err(e),
+            // See above. Without the condition, look first whose lease it is.
+            Err(e) => match self.read().await {
+                Ok(Some((_, _, owner))) if owner == self.owner => {
+                    self.write(PutMode::Overwrite).await.map(|_| ())
+                }
+                Ok(_) => Ok(()),
+                Err(_) => Err(e),
+            },
         }
     }
 
@@ -180,16 +182,108 @@ async fn remove(store: &ObjectStore, path: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::fs::File;
+    use std::{fmt, fs::File};
+
+    use futures::stream::BoxStream;
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+        ObjectStore as Store, PutMultipartOptions, PutPayload, PutResult,
+    };
 
     use super::*;
+
+    /// Creates objects conditionally but does not know any other condition.
+    #[derive(Debug)]
+    struct CreateOnly(Arc<dyn Store>);
+
+    impl fmt::Display for CreateOnly {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            self.0.fmt(f)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Store for CreateOnly {
+        async fn put_opts(
+            &self,
+            path: &Path,
+            data: PutPayload,
+            options: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            if matches!(options.mode, PutMode::Update(_)) {
+                return Err(object_store::Error::Generic {
+                    store: "test",
+                    source: "HTTP 501".into(),
+                });
+            }
+            self.0.put_opts(path, data, options).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            path: &Path,
+            options: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.0.put_multipart_opts(path, options).await
+        }
+
+        async fn get_opts(
+            &self,
+            path: &Path,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            self.0.get_opts(path, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            paths: BoxStream<'static, object_store::Result<Path>>,
+        ) -> BoxStream<'static, object_store::Result<Path>> {
+            self.0.delete_stream(paths)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.0.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<ListResult> {
+            self.0.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: CopyOptions,
+        ) -> object_store::Result<()> {
+            self.0.copy_opts(from, to, options).await
+        }
+    }
+
+    fn create_only(store: &ObjectStore) -> Arc<ObjectStore> {
+        let mut store = store.clone();
+        store.inner = Arc::new(CreateOnly(store.inner));
+        Arc::new(store)
+    }
 
     #[tokio::test]
     async fn one_holder_at_a_time_until_release_or_expiry() {
         let dir = tempfile::tempdir().unwrap();
-        let (store, base) = ObjectStore::from_uri(dir.path().to_str().unwrap())
+        let (local, base) = ObjectStore::from_uri(dir.path().to_str().unwrap())
             .await
             .unwrap();
+        for store in [create_only(&local), local] {
+            expire(&dir, store, &base).await;
+        }
+    }
+
+    async fn expire(dir: &tempfile::TempDir, store: Arc<ObjectStore>, base: &Path) {
         let claim = || Lease::claim(store.clone(), base.clone().join("lease"));
         let first = claim().await.unwrap().unwrap();
         assert!(claim().await.unwrap().is_none());
@@ -205,8 +299,9 @@ mod tests {
         file.set_modified(SystemTime::now() - LIFETIME / 2).unwrap();
         assert!(claim().await.unwrap().is_none());
         file.set_modified(SystemTime::now() - LIFETIME).unwrap();
-        assert!(claim().await.unwrap().is_some());
+        let last = claim().await.unwrap().unwrap();
         assert!(claim().await.unwrap().is_none());
+        last.release().await.unwrap();
     }
 
     #[tokio::test]
@@ -214,8 +309,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let local = ObjectStore::from_uri(dir.path().to_str().unwrap()).await;
         let (local, base) = local.unwrap();
-        // The first store has no conditional updates.
+        // Only the last store has conditional updates.
         for (store, base) in [
+            (create_only(&local), base.clone()),
             (local, base),
             (Arc::new(ObjectStore::memory()), Path::default()),
         ] {
@@ -235,16 +331,13 @@ mod tests {
             first.release().await.unwrap();
             let other = claim("b").await.unwrap().unwrap();
             same.release().await.unwrap();
-            if !store.is_local() {
-                same.renew().await.unwrap();
-            }
+            same.renew().await.unwrap();
             assert_eq!(other.read().await.unwrap().unwrap().2, "b");
             other.release().await.unwrap();
             // A renewal that arrives after the release must not bring the lease back.
-            if !store.is_local() {
-                other.renew().await.unwrap();
-            }
-            assert!(claim("c").await.unwrap().is_some());
+            other.renew().await.unwrap();
+            let last = claim("c").await.unwrap().unwrap();
+            last.release().await.unwrap();
         }
     }
 }
