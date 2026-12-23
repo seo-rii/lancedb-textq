@@ -11,6 +11,7 @@ mod encryption;
 mod env;
 mod error;
 mod facets;
+mod file_cache;
 mod filter;
 mod index_cache;
 mod ingest;

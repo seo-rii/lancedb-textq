@@ -1322,6 +1322,7 @@ async fn shared_redis_dedicated_key_is_independent_of_http_master_rotation() {
             redis_url: Some(url.clone()),
             ttl_seconds: 15,
             redis_timeout_ms: 2000,
+            ..Default::default()
         };
         let encryption = EncryptionConfig::new(Some(&storage_key), key).unwrap();
         let reader = app_with_encryption(

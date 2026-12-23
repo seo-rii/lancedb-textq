@@ -116,8 +116,9 @@ impl AppBuilder {
         let maintenance = Maintenance::new(self.maintenance, optimizer)?;
         let keys = Keys::new(&self.master_key, self.readers, self.writers, optimizer)?;
         let secret = self.encryption.cache_key(&self.master_key);
+        let files = self.cache.file_memory_mib;
         let cache = SearchCache::new(self.cache, secret)?;
-        let store = Store::connect(&self.uri, &self.encryption, self.profiles).await?;
+        let store = Store::connect(&self.uri, &self.encryption, self.profiles, files).await?;
         Ok(App {
             service: Arc::new(Service::new(store, cache, keys, maintenance)),
         })

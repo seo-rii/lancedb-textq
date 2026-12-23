@@ -134,7 +134,11 @@ pub(crate) async fn metrics(
 ) -> Result<Response> {
     who.admin()?;
     let content_type = [(header::CONTENT_TYPE, "text/plain; version=0.0.4")];
-    Ok((content_type, app.metrics.render(&app.lanes)).into_response())
+    Ok((
+        content_type,
+        app.metrics.render(&app.lanes, app.store.file_reads()),
+    )
+        .into_response())
 }
 
 pub(crate) async fn list(

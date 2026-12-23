@@ -31,6 +31,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Redis is optional and the URL may contain credentials. Never log this struct.
 pub struct CacheConfig {
     pub memory_mib: u32,
+    /// Memory for parts of table files in remote storage. Zero disables it.
+    pub file_memory_mib: u32,
     pub ttl_seconds: u64,
     pub redis_url: Option<String>,
     pub redis_timeout_ms: u64,
@@ -40,6 +42,7 @@ impl Default for CacheConfig {
     fn default() -> Self {
         Self {
             memory_mib: 16,
+            file_memory_mib: 64,
             ttl_seconds: 60,
             redis_url: None,
             redis_timeout_ms: 100,
@@ -52,6 +55,8 @@ impl CacheConfig {
         let default = Self::default();
         let config = Self {
             memory_mib: env::parsed("TEXTQ_CACHE_MEMORY_MIB")?.unwrap_or(default.memory_mib),
+            file_memory_mib: env::parsed("TEXTQ_FILE_CACHE_MEMORY_MIB")?
+                .unwrap_or(default.file_memory_mib),
             ttl_seconds: env::parsed("TEXTQ_CACHE_TTL_SECONDS")?.unwrap_or(default.ttl_seconds),
             redis_timeout_ms: env::parsed("TEXTQ_REDIS_TIMEOUT_MS")?
                 .unwrap_or(default.redis_timeout_ms),
@@ -83,6 +88,10 @@ impl SearchCache {
         ensure!(
             config.memory_mib <= 4096,
             "TEXTQ_CACHE_MEMORY_MIB must be 0..4096"
+        );
+        ensure!(
+            config.file_memory_mib <= 4096,
+            "TEXTQ_FILE_CACHE_MEMORY_MIB must be 0..4096"
         );
         ensure!(
             (1..=86400).contains(&config.ttl_seconds),
@@ -478,6 +487,10 @@ mod tests {
         for config in [
             CacheConfig {
                 memory_mib: 4097,
+                ..Default::default()
+            },
+            CacheConfig {
+                file_memory_mib: 4097,
                 ..Default::default()
             },
             CacheConfig {
