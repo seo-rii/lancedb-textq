@@ -698,6 +698,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pruning_frees_old_versions_and_keeps_the_current_one() {
+        let dir = TempDir::new().unwrap();
+        let store = connect(&dir).await;
+        let config = json!({
+            "name":"items", "searchableAttributes":[{"field":"body","type":"fulltext"}]
+        });
+        store
+            .create(serde_json::from_value(config).unwrap())
+            .await
+            .unwrap();
+        let collection = store.get("items").await.unwrap();
+        let write = async |version: i64| {
+            let body = format!("revision{version}");
+            let doc = json!({"id":"a","_version":version,"body":body}).to_string();
+            let doc = serde_json::from_str(&doc).unwrap();
+            collection.upsert(vec![doc]).await.unwrap()
+        };
+        for version in 1..=3 {
+            assert_eq!(write(version).await.applied, 1);
+        }
+        let version = async || {
+            collection
+                .snapshot()
+                .await
+                .unwrap()
+                .version()
+                .await
+                .unwrap()
+        };
+        // A negative age makes every version old enough, whatever the clock's precision.
+        let age = Age::seconds(-1);
+        let pruned = collection.optimize(Some(age)).await.unwrap().unwrap();
+        assert!(pruned.versions >= 3 && pruned.bytes > 0);
+        let current = version().await;
+        assert_eq!(collection.table.list_versions().await.unwrap().len(), 1);
+        let again = collection.optimize(Some(age)).await.unwrap().unwrap();
+        assert_eq!((again.versions, version().await), (0, current));
+
+        // A new process can open the rest, and still ignores stale revisions.
+        let store = connect(&dir).await;
+        let collection = store.get("items").await.unwrap();
+        let body = collection
+            .document(&crate::auth::Principal::Admin, "a")
+            .await;
+        assert!(body.unwrap().get().contains("revision3"));
+        let stats = serde_json::to_value(collection.stats().await.unwrap()).unwrap();
+        assert_eq!(
+            (&stats["documents"], &stats["ready"]),
+            (&json!(1), &json!(true))
+        );
+        let stale = json!({"id":"a","_version":2,"body":"old"}).to_string();
+        let stale = serde_json::from_str(&stale).unwrap();
+        assert_eq!(collection.upsert(vec![stale]).await.unwrap().ignored, 1);
+    }
+
+    #[tokio::test]
     async fn retries_only_replannable_conflicts() {
         let mut calls = 0;
         retry_conflicts(|| {
