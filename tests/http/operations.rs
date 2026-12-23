@@ -484,6 +484,40 @@ async fn accumulated_writes_start_an_optimization_in_the_background() {
 
 const OPTIMIZER: &str = "optimizer-key-0123456789";
 
+#[tokio::test]
+async fn the_optimization_key_never_blocks_writers_and_administrators() {
+    let dir = TempDir::new().unwrap();
+    let app = AppBuilder::new(dir.path().to_str().unwrap(), ADMIN)
+        .optimize_key(OPTIMIZER)
+        .build()
+        .await
+        .unwrap()
+        .router();
+    request(&app, "POST", "/indexes", ADMIN, config(), 201).await;
+    let bearer = format!("Bearer {OPTIMIZER}");
+    let calls: Vec<_> = (0..40)
+        .map(|_| {
+            tokio::spawn(
+                app.clone()
+                    .oneshot(json_request(OPTIMIZE, &bearer, stalled())),
+            )
+        })
+        .collect();
+    while calls.iter().filter(|call| call.is_finished()).count() < 40 - 32 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let busy = request(&app, "POST", OPTIMIZE, OPTIMIZER, Value::Null, 503).await;
+    assert_eq!(busy["code"], "busy");
+    let batch = json!({"documents":[doc("a", 1, "graph", "")]});
+    post(&app, DOCUMENTS, ADMIN, batch).await;
+    post(&app, OPTIMIZE, ADMIN, Value::Null).await;
+    for call in &calls {
+        call.abort();
+    }
+    join_all(calls).await;
+    post(&app, OPTIMIZE, OPTIMIZER, Value::Null).await;
+}
+
 /// A stand-in for Cloud Tasks and the metadata server.
 #[derive(Default)]
 struct Tasks {

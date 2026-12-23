@@ -435,6 +435,6 @@ Every 503 includes `Retry-After: 1`. Use bounded retries with backoff. Keep vers
 
 ### Concurrency and timeouts
 
-Each process works on up to 16 reader requests and, separately, up to 16 writer and administrator requests. Heavy search traffic therefore cannot block ingestion or management. Receiving a body does not take one of these slots. A process receives up to 128 reader bodies for up to 10 seconds each, and 32 writer and administrator bodies for up to 60 seconds each. Above these limits it answers `busy` at once.
+Each process works on up to 16 reader requests and, separately, up to 16 writer and administrator requests. Heavy search traffic therefore cannot block ingestion or management. The optimization key has 4 slots of its own. Receiving a body does not take one of these slots. A process receives up to 128 reader bodies for up to 10 seconds each, 32 writer and administrator bodies for up to 60 seconds each, and 32 bodies with the optimization key for up to 10 seconds each. Above these limits it answers `busy` at once.
 
 A write, a deletion or an optimization continues after the client disconnects. If you did not receive the response, retry with the same versions.
