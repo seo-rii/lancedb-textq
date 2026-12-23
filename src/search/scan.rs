@@ -77,9 +77,9 @@ impl Collector<'_> {
                 row,
                 sort,
                 Evidence {
-                    mask: 0,
                     rank,
                     score,
+                    ..Default::default()
                 },
             ),
             Self::Leaf {
@@ -89,6 +89,9 @@ impl Collector<'_> {
             } => {
                 check_candidate_limit(rows, row)?;
                 let item = rows.entry(row).or_default();
+                if rank == Rank::Fulltext {
+                    item.fulltext |= *bit;
+                }
                 // An indexed term may match through both substring and full-text
                 // scans. The higher-priority substring scan always runs first.
                 if item.mask & *bit == 0 {

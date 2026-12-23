@@ -83,6 +83,46 @@ async fn punctuation_and_symbols_do_not_hide_full_text_matches() {
     assert_eq!(page["total"], 4);
 }
 
+async fn assert_all(app: &Router, q: &str, fields: Value, expected: &[&str]) {
+    let query = json!({"q":q,"mode":"all","fields":fields});
+    let body = json!({"query":query,"sort":["number:asc"]});
+    let page = post(app, SEARCH, PUBLIC, body).await;
+    assert_eq!(page["total"], expected.len(), "{q} in {fields}: {page}");
+    assert_hits(&page, expected.len(), expected);
+}
+
+#[tokio::test]
+async fn all_mode_requires_a_term_that_only_the_body_skips() {
+    let dir = TempDir::new().unwrap();
+    let app = library(
+        &dir,
+        "simple",
+        vec![
+            doc("a", 1, "graph", "about trees"),
+            doc("b", 2, "graph ?", "about trees"),
+            doc("c", 3, "notes", "graph theory"),
+            doc("d", 4, "graph", "graph theory"),
+            doc("e", 5, "what ?", "about trees"),
+            doc("f", 6, "graph", "theory ?"),
+        ],
+    )
+    .await;
+    // The title of a contains one of the two terms and its body neither.
+    let both = json!(["title", "content"]);
+    assert_all(&app, "graph ?", both.clone(), &["b", "c", "d"]).await;
+    assert_all(&app, "? theory graph", both.clone(), &["c", "d", "f"]).await;
+    assert_all(&app, "graph ?", json!(["content"]), &["c", "d"]).await;
+    assert_all(&app, "graph ?", json!(["title"]), &["b"]).await;
+    assert_all(&app, "graph theory", both, &["c", "d", "f"]).await;
+    // Everything a plain search finds is still included.
+    assert_finds(&app, "graph ?", &["b", "c", "d"]).await;
+    let terms = format!("graph {}", ["?"; 15].join(" "));
+    assert_all(&app, &terms, json!(["title", "content"]), &["b", "c", "d"]).await;
+    let not = json!({"query":{"not":{"q":"graph ?"}},"sort":["number:asc"]});
+    let page = post(&app, SEARCH, PUBLIC, not).await;
+    assert_hits(&page, 3, &["a", "e", "f"]);
+}
+
 #[tokio::test]
 async fn full_width_text_and_combined_initials_match() {
     let dir = TempDir::new().unwrap();
@@ -113,13 +153,15 @@ async fn korean_words_without_tokens_do_not_empty_the_result() {
         vec![
             doc("a", 1, "", "C++ 그래프에서 최단 경로를 구한다."),
             doc("b", 2, "", "그래프에서 최단 경로를 구한다."),
+            doc("c", 3, "그래프", "관련 없는 글"),
+            doc("d", 4, "그래프 에서", "관련 없는 글"),
         ],
     )
     .await;
-    assert_finds(&app, "그래프 에서", &["a", "b"]).await;
+    assert_finds(&app, "그래프 에서", &["a", "b", "d"]).await;
     assert_finds(&app, "C++ 에서", &["a"]).await;
-    let all = json!({"query":{"q":"그래프 에서","mode":"all"},"sort":["number:asc"]});
-    assert_hits(&post(&app, SEARCH, PUBLIC, all).await, 2, &["a", "b"]);
+    let both = json!(["title", "content"]);
+    assert_all(&app, "그래프 에서", both, &["a", "b", "d"]).await;
     let natural = json!({"q":"그래프 에서 최단 경로?","natural":{},"sort":["number:asc"]});
     assert_hits(&post(&app, SEARCH, PUBLIC, natural).await, 2, &["a", "b"]);
 }

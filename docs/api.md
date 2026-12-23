@@ -275,7 +275,7 @@ Each node has one form. Use a nonempty `and` or `or` array, a single child under
 
 | Mode | Meaning after text normalization |
 | --- | --- |
-| `all` (default) | Every whitespace-separated term must match. Each term can match a different selected field using its configured search type. A term that every selected full-text field would [skip](#matching-and-ranking) is not required. |
+| `all` (default) | Every whitespace-separated term must match. Each term can match a different selected field using its configured search type. A term that every selected full-text field would [skip](#matching-and-ranking) must occur in a selected substring field, or a full-text field must match another term of the query. |
 | `any` | At least one such term must match. |
 | `phrase` | One field contains the whole text as a contiguous substring, including spaces and punctuation. |
 | `prefix` | One field starts with the whole text. This tests the beginning of the field. |

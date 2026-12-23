@@ -153,8 +153,19 @@ impl Fields {
         self.mask & (1 << index) != 0
     }
 
-    /// Whether the selected full-text fields all skip this term. Plain search drops
-    /// it inside each field. A Boolean query has to drop it before combining terms.
+    /// The same selection without its full-text fields, if any other field is left.
+    fn substrings(mut self, config: &Config) -> Option<Self> {
+        let mut found = false;
+        for (i, attribute) in config.searchable_attributes.iter().enumerate() {
+            match attribute {
+                Attribute::Fulltext { .. } => self.mask &= !(1 << i),
+                Attribute::Substring { .. } => found |= self.includes(i),
+            }
+        }
+        found.then_some(self)
+    }
+
+    /// Whether the selected full-text fields all skip this term.
     pub fn ignore(self, config: &Config, term: &str) -> bool {
         let term = text::classify(term);
         let mut fulltext = false;
@@ -222,15 +233,17 @@ enum Condition {
     Any(Vec<Condition>),
     Not(Box<Condition>),
     Leaf(u16),
+    Fulltext(u16),
 }
 
 impl Condition {
-    fn matches(&self, mask: u16) -> bool {
+    fn matches(&self, mask: u16, fulltext: u16) -> bool {
         match self {
-            Self::All(nodes) => nodes.iter().all(|n| n.matches(mask)),
-            Self::Any(nodes) => nodes.iter().any(|n| n.matches(mask)),
-            Self::Not(node) => !node.matches(mask),
+            Self::All(nodes) => nodes.iter().all(|n| n.matches(mask, fulltext)),
+            Self::Any(nodes) => nodes.iter().any(|n| n.matches(mask, fulltext)),
+            Self::Not(node) => !node.matches(mask, fulltext),
             Self::Leaf(bit) => mask & bit != 0,
+            Self::Fulltext(bits) => fulltext & bits != 0,
         }
     }
 }
@@ -242,8 +255,9 @@ pub(crate) struct Program {
 }
 
 impl Program {
-    pub fn matches(&self, mask: u16) -> bool {
-        self.condition.matches(mask)
+    /// `fulltext` holds the clauses that matched in a full-text field.
+    pub fn matches(&self, mask: u16, fulltext: u16) -> bool {
+        self.condition.matches(mask, fulltext)
     }
 }
 
@@ -267,6 +281,37 @@ impl Compiler {
         }
         self.scans.push(scan);
         Ok(Condition::Leaf(bit))
+    }
+
+    fn term(&mut self, term: &str, fields: Fields, score: bool) -> Result<Condition> {
+        self.scan(Scan::Term(term.to_owned(), fields), score)
+    }
+
+    // Plain search skips a word inside each full-text field that has no tokens for it.
+    // Here such a word needs another field that contains it, or a full-text field that
+    // matches one of the other words and would have skipped this one.
+    fn all(&mut self, config: &Config, q: &str, fields: Fields, score: bool) -> Result<Condition> {
+        let (skipped, words): (Vec<_>, Vec<_>) = q
+            .split_whitespace()
+            .partition(|word| fields.ignore(config, word));
+        if words.is_empty() {
+            let terms = skipped.iter().map(|word| self.term(word, fields, score));
+            return Ok(Condition::All(terms.collect::<Result<_>>()?));
+        }
+        let first = self.scans.len();
+        let mut terms = words
+            .iter()
+            .map(|word| self.term(word, fields, score))
+            .collect::<Result<Vec<_>>>()?;
+        let matched = (first..self.scans.len()).fold(0, |bits, i| bits | 1 << i);
+        // Without a substring field, a match of the other words is always such a match.
+        if let Some(fields) = fields.substrings(config) {
+            for word in skipped {
+                let found = self.term(word, fields, score)?;
+                terms.push(Condition::Any(vec![found, Condition::Fulltext(matched)]));
+            }
+        }
+        Ok(Condition::All(terms))
     }
 
     fn visit(
@@ -320,23 +365,11 @@ impl Compiler {
                 }
                 let fields = Fields::select(config, fields.as_deref_mut())?;
                 match mode {
-                    Mode::All | Mode::Any => {
-                        let mut words: Vec<_> = q.split_whitespace().collect();
-                        if matches!(mode, Mode::All)
-                            && words.len() > 1
-                            && !words.iter().all(|word| fields.ignore(config, word))
-                        {
-                            words.retain(|word| !fields.ignore(config, word));
-                        }
-                        let terms = words
-                            .into_iter()
-                            .map(|term| self.scan(Scan::Term(term.to_owned(), fields), positive))
-                            .collect::<Result<_>>()?;
-                        Ok(if matches!(mode, Mode::All) {
-                            Condition::All(terms)
-                        } else {
-                            Condition::Any(terms)
-                        })
+                    Mode::All => self.all(config, q, fields, positive),
+                    Mode::Any => {
+                        let terms = q.split_whitespace();
+                        let terms = terms.map(|term| self.term(term, fields, positive));
+                        Ok(Condition::Any(terms.collect::<Result<_>>()?))
                     }
                     _ => self.scan(Scan::Literal(q.clone(), fields, *mode), positive),
                 }
@@ -382,7 +415,7 @@ mod tests {
         assert_eq!(plan.positive_text, 0b0101);
         for mask in 0..16 {
             let expected = mask & 3 == 1 || mask & 12 == 12;
-            assert_eq!(plan.matches(mask), expected, "mask {mask:04b}");
+            assert_eq!(plan.matches(mask, 0), expected, "mask {mask:04b}");
         }
     }
 
@@ -411,8 +444,8 @@ mod tests {
         let text = json!({"q":"x ".repeat(16)});
         let exact = compile(text).unwrap();
         assert_eq!(exact.positive_text, u16::MAX);
-        assert!(exact.matches(u16::MAX));
-        assert!(!exact.matches(u16::MAX >> 1));
+        assert!(exact.matches(u16::MAX, 0));
+        assert!(!exact.matches(u16::MAX >> 1, 0));
 
         let mut group = json!({"q":"x"});
         for _ in 0..3 {

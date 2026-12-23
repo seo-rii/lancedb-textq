@@ -131,14 +131,14 @@ impl Window {
         let counting = self.facets.columns().len() != 0;
         let mut accepted = Vec::new();
         // Natural and hybrid candidates already have their final membership.
-        let matches = |mask| program.is_none_or(|p| p.matches(mask));
-        let complement = program.is_some_and(|p| p.matches(0));
+        let matches = |item: &Evidence| program.is_none_or(|p| p.matches(item.mask, item.fulltext));
+        let complement = program.is_some_and(|p| p.matches(0, 0));
         let mut rows = Vec::new();
         if !complement {
             rows.extend(
                 evidence
                     .iter()
-                    .filter_map(|(&row, item)| matches(item.mask).then_some(row)),
+                    .filter_map(|(&row, item)| matches(item).then_some(row)),
             );
             rows.sort_unstable();
         }
@@ -170,7 +170,7 @@ impl Window {
                 for i in 0..batch.num_rows() {
                     let row = row_ids.value(i);
                     let mut item = evidence.remove(&row).unwrap_or_default();
-                    if !matches(item.mask) {
+                    if !matches(&item) {
                         continue;
                     }
                     if let Some(program) = program {
@@ -229,7 +229,9 @@ impl Window {
 // One entry per distinct row across all Boolean leaves. No payloads or text
 // survive a scan. The ordinary q path keeps the original bounded shortlist.
 pub(super) struct Evidence {
+    /// The clauses that matched, and those that did so in a full-text field.
     pub mask: u16,
+    pub fulltext: u16,
     pub rank: Rank,
     pub score: f32,
 }
@@ -238,6 +240,7 @@ impl Default for Evidence {
     fn default() -> Self {
         Self {
             mask: 0,
+            fulltext: 0,
             rank: Rank::Fulltext,
             score: 0.,
         }
