@@ -15,7 +15,7 @@ use crate::{
     vector::VectorConfig,
 };
 
-const MAX_BATCH: usize = 1000;
+pub(crate) const MAX_BATCH: usize = 1000;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -348,7 +348,7 @@ pub struct Results {
     pub semantic: Option<Semantic>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct WriteStats {
     pub applied: u64,
     pub ignored: u64,

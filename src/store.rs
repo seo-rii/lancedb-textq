@@ -27,6 +27,7 @@ use crate::{
     encryption::{EncryptionConfig, Storage},
     error::{self, Error, Result},
     file_cache::FileCache,
+    group::{self, Plan, Queue},
     index_cache::{IndexCache, IndexCaches},
     maintenance::Schedule,
     model::{self, Config, Tombstone, WriteStats},
@@ -98,6 +99,7 @@ pub struct Collection {
     table: Table,
     cache: Arc<IndexCache>,
     writer: Mutex<()>,
+    waiting: Queue,
     maintenance: Mutex<()>,
     pub schedule: Schedule,
     keyed: OnceCell<()>,
@@ -332,6 +334,7 @@ impl Collection {
             table,
             cache,
             writer: Mutex::new(()),
+            waiting: Queue::default(),
             maintenance: Mutex::new(()),
             schedule: Schedule::default(),
             keyed: OnceCell::new(),
@@ -376,6 +379,15 @@ impl Collection {
         Ok(self.latest().await?.checkout_current().await?)
     }
 
+    /// Run a change on the latest revision.
+    async fn change<T, F: Future<Output = lancedb::Result<T>>>(
+        &self,
+        operation: impl FnMut() -> F,
+    ) -> Result<T> {
+        self.latest().await?;
+        self.retry_conflicts(operation).await
+    }
+
     // Lance retries row conflicts itself. A concurrent schema/index change can
     // instead require planning the entire operation again on a fresh snapshot.
     async fn retry_conflicts<T, F: Future<Output = lancedb::Result<T>>>(
@@ -383,15 +395,14 @@ impl Collection {
         mut operation: impl FnMut() -> F,
     ) -> Result<T> {
         for delay in [15, 40, 100, 250] {
-            self.latest().await?;
             match operation().await {
                 Err(e) if error::can_replan(&e) => {
                     tokio::time::sleep(jitter(Duration::from_millis(delay))).await;
+                    self.latest().await?;
                 }
                 result => return Ok(result?),
             }
         }
-        self.latest().await?;
         Ok(operation().await?)
     }
 
@@ -500,7 +511,6 @@ impl Collection {
                 return Err(Error::bad("duplicate primary key in batch").within(document::at(i)));
             }
         }
-        let total = rows.len() as u64;
         let upsert = rows.iter().any(|row| row.body.is_some());
         let mut batch = self.layout.batch(&self.config, &rows)?;
         drop(rows);
@@ -510,39 +520,97 @@ impl Collection {
             // writer lock while waiting for it. The merge below still arbitrates versions.
             Box::pin(encoder.complete(&snapshot, &self.config, &mut batch)).await?;
         }
-        let applied = self.commit(batch).await?;
-        Ok(WriteStats {
-            applied,
-            ignored: total.saturating_sub(applied),
-        })
+        self.submit(batch).await
     }
 
-    /// Merge prepared rows and count those that were newer than the stored ones.
-    async fn commit(&self, batch: RecordBatch) -> Result<u64> {
-        let _guard = self.writer.lock().await;
+    /// Wait for the writer. Whoever gets it also commits for all others that wait.
+    async fn submit(&self, batch: RecordBatch) -> Result<WriteStats> {
+        let interrupted = |_| Error::internal("write was interrupted");
+        let mut result = self.waiting.push(batch);
+        let _guard = tokio::select! {
+            biased;
+            result = &mut result => return result.map_err(interrupted)?,
+            guard = self.writer.lock() => guard,
+        };
+        // Older requests go first and can fill a commit without this one.
+        while result.is_empty() {
+            let (group, replies) = self.waiting.take();
+            if group.is_empty() {
+                // Another writer took this request and never answered.
+                break;
+            }
+            let results = match self.commit(&group).await {
+                Ok(stats) => stats.into_iter().map(Ok).collect(),
+                Err(e) => vec![Err(e); group.len()],
+            };
+            for (reply, result) in replies.into_iter().zip(results) {
+                let _ = reply.send(result);
+            }
+        }
+        result.await.map_err(interrupted)?
+    }
+
+    /// Merge prepared requests as if they ran one after another. Rows that are not
+    /// newer than the stored ones are left out, and without any other there is no commit.
+    async fn commit(&self, group: &[RecordBatch]) -> Result<Vec<WriteStats>> {
         if self.is_stale() {
             // This index was dropped while the write waited for the lock.
             return Err(Error::replaced());
         }
         self.ensure_document_key().await?;
-        let stats = self
-            .retry_conflicts(|| {
-                let reader =
-                    RecordBatchIterator::new(std::iter::once(Ok(batch.clone())), batch.schema());
-                let mut merge = self.table.merge_insert(&[DOC_KEY]);
-                merge
-                    .when_matched_update_all(Some("source.revision > target.revision".into()))
-                    .when_not_matched_insert_all();
-                merge.execute(Box::new(reader))
-            })
-            .await?;
+        // Look up the stored versions in the revision that we know while we ask for the
+        // latest one. Versions never move backwards, so an older revision can only
+        // understate them, and the merge compares them again.
+        let known = self.table.checkout_current().await?;
+        let (latest, stored) = tokio::join!(self.latest(), group::stored(&known, group));
+        let latest = latest?.checkout_current().await?;
+        let same = known.version().await? == latest.version().await?;
+        let mut stored = match stored {
+            Ok(stored) if same || group.len() == 1 => stored,
+            // The counts of several requests need exact versions.
+            _ => group::stored(&latest, group).await?,
+        };
+        let plan = Plan::new(group, &stored)?;
+        let rows = plan.rows(group)?;
+        let mut applied = plan.applied;
+        if let Some(first) = rows.first() {
+            let schema = first.schema();
+            let stats = self
+                .retry_conflicts(|| {
+                    let rows = rows.clone().into_iter().map(Ok);
+                    let mut merge = self.table.merge_insert(&[DOC_KEY]);
+                    merge
+                        .when_matched_update_all(Some("source.revision > target.revision".into()))
+                        .when_not_matched_insert_all();
+                    merge.execute(Box::new(RecordBatchIterator::new(rows, schema.clone())))
+                })
+                .await?;
+            let written = stats.num_inserted_rows + stats.num_updated_rows;
+            if group.len() == 1 {
+                applied = vec![written];
+            } else if written < plan.versions.len() as u64 {
+                // Another server wrote newer versions first. Count again with those.
+                let table = self.table.checkout_current().await?;
+                let newer = group::stored(&table, group).await?.into_iter();
+                stored
+                    .extend(newer.filter(|(key, version)| plan.versions.get(key) < Some(version)));
+                applied = Plan::new(group, &stored)?.applied;
+            }
+        }
         self.ensure_indexes().await?;
-        Ok(stats.num_inserted_rows + stats.num_updated_rows)
+        let stats = group
+            .iter()
+            .zip(applied)
+            .map(|(batch, applied)| WriteStats {
+                applied,
+                ignored: batch.num_rows() as u64 - applied,
+            });
+        Ok(stats.collect())
     }
 
     async fn build_index(&self, column: &str, index: &Index, replace: bool) -> Result<()> {
         let result = self
-            .retry_conflicts(|| {
+            .change(|| {
                 self.table
                     .create_index(&[column], index.clone())
                     .replace(replace)
@@ -587,9 +655,7 @@ impl Collection {
             if found.index_type != IndexType::LabelList || found.num_unindexed_rows == Some(0) {
                 continue;
             }
-            let dropped = self
-                .retry_conflicts(|| self.table.drop_index(&found.name))
-                .await;
+            let dropped = self.change(|| self.table.drop_index(&found.name)).await;
             if let Err(e) = dropped {
                 // A peer that optimizes the same index can drop it first.
                 let current = self.latest().await?.list_indices().await?;
@@ -631,7 +697,7 @@ impl Collection {
     async fn compact(&self) -> Result<()> {
         let rows = self.latest().await?.count_rows(None).await?;
         let mut deletions = true;
-        self.retry_conflicts(|| {
+        self.change(|| {
             let options = CompactionOptions {
                 target_rows_per_fragment: (rows / 8).clamp(1_000, 1 << 20),
                 // After a conflict, settle for the small files.
@@ -667,7 +733,7 @@ impl Collection {
         self.rebuild_outdated().await?;
         self.build_missing(self.layout.filter_indexes(&self.config))
             .await?;
-        self.retry_conflicts(|| {
+        self.change(|| {
             self.table
                 .optimize(OptimizeAction::Index(Default::default()))
         })
@@ -750,7 +816,7 @@ impl Collection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::filter;
+    use crate::{auth::Principal, filter};
     use arrow_array::Int64Array;
     use arrow_schema::{DataType, Field, Schema};
     use axum::{http::StatusCode, response::IntoResponse};
@@ -1181,9 +1247,8 @@ mod tests {
                 (base as u32 + 3, base + 2),
                 (base as u32 + 4, base + 1),
             ];
-            let rows = document::parse_batch(docs(&ours), &collection.config).unwrap();
-            let batch = collection.layout.batch(&collection.config, &rows).unwrap();
-            assert_eq!(collection.commit(batch).await.unwrap(), 3);
+            let stats = collection.upsert(docs(&ours)).await.unwrap();
+            assert_eq!((stats.applied, stats.ignored), (3, 1));
 
             let mut stored = HashMap::new();
             let columns = Select::columns(&[DOC_KEY, columns::REVISION]);
@@ -1202,6 +1267,131 @@ mod tests {
             assert_eq!(stored["2"], base + 2);
             assert_eq!(stored[&(base + 3).to_string()], base + 2);
         }
+    }
+
+    async fn items(store: &Store) -> Arc<Collection> {
+        let config = json!({
+            "name":"items", "searchableAttributes":[{"field":"body","type":"fulltext"}]
+        });
+        store
+            .create(serde_json::from_value(config).unwrap())
+            .await
+            .unwrap();
+        store.get("items").await.unwrap()
+    }
+
+    fn docs(versions: &[(&str, i64)], body: &str) -> Vec<RawDocument> {
+        let doc = |&(id, version): &(&str, i64)| {
+            let doc = json!({"id":id, "_version":version, "body":body}).to_string();
+            serde_json::from_str(&doc).unwrap()
+        };
+        versions.iter().map(doc).collect()
+    }
+
+    #[tokio::test]
+    async fn waiting_writes_share_a_commit_and_get_their_own_counts() {
+        let dir = TempDir::new().unwrap();
+        let store = connect(&dir).await;
+        let collection = items(&store).await;
+        collection
+            .upsert(docs(&[("a", 1), ("b", 5)], "start"))
+            .await
+            .unwrap();
+        let version = async || collection.table.version().await.unwrap();
+        let before = version().await;
+
+        let writer = collection.writer.lock().await;
+        let mut writes = tokio::task::JoinSet::new();
+        let requests = [
+            docs(&[("a", 2), ("b", 5), ("c", 1)], "first"),
+            docs(&[("a", 4), ("c", 1)], "second"),
+            docs(&[("a", 3), ("d", 1)], "third"),
+        ];
+        for (i, docs) in requests.into_iter().enumerate() {
+            let index = collection.clone();
+            writes.spawn(async move { (i, index.upsert(docs).await.unwrap()) });
+            tokio::task::yield_now().await;
+        }
+        let index = collection.clone();
+        writes.spawn(async move { (3, index.delete("d".into(), 2).await.unwrap()) });
+        tokio::task::yield_now().await;
+        // A caller that gives up takes its request along.
+        let given_up = collection.upsert(docs(&[("x", 1)], "never"));
+        let given_up = tokio::time::timeout(Duration::from_millis(5), given_up);
+        assert!(given_up.await.is_err());
+        drop(writer);
+
+        let mut counts = writes.join_all().await;
+        counts.sort_by_key(|(i, _)| *i);
+        let counts: Vec<_> = counts.iter().map(|(_, s)| (s.applied, s.ignored)).collect();
+        assert_eq!(counts, [(2, 1), (1, 1), (1, 1), (1, 0)]);
+        assert_eq!(version().await, before + 1);
+        for (id, version, body) in [("a", 4, "second"), ("b", 5, "start"), ("c", 1, "first")] {
+            let found = collection.document(&Principal::Admin, id).await.unwrap();
+            let found: serde_json::Value = serde_json::from_str(found.get()).unwrap();
+            assert_eq!(found, json!({"id":id, "_version":version, "body":body}));
+        }
+        assert!(collection.document(&Principal::Admin, "d").await.is_err());
+        assert_eq!(collection.table.count_rows(None).await.unwrap(), 4);
+
+        // Nothing newer, nothing to commit.
+        let stats = collection.upsert(docs(&[("a", 4), ("b", 4), ("d", 2)], "late"));
+        assert_eq!(
+            stats.await.unwrap(),
+            WriteStats {
+                applied: 0,
+                ignored: 3
+            }
+        );
+        assert_eq!(version().await, before + 1);
+    }
+
+    #[tokio::test]
+    async fn waiting_writes_share_an_error() {
+        let dir = TempDir::new().unwrap();
+        let store = connect(&dir).await;
+        let collection = items(&store).await;
+        let writer = collection.writer.lock().await;
+        let mut writes = tokio::task::JoinSet::new();
+        for id in ["a", "b"] {
+            let index = collection.clone();
+            writes.spawn(async move { index.upsert(docs(&[(id, 1)], "graph")).await });
+            tokio::task::yield_now().await;
+        }
+        collection.stale.store(true, Ordering::Release);
+        drop(writer);
+        for result in writes.join_all().await {
+            assert_eq!(result.unwrap_err().message(), Error::replaced().message());
+        }
+    }
+
+    #[tokio::test]
+    async fn waiting_writes_count_versions_of_other_servers() {
+        let dir = TempDir::new().unwrap();
+        let store = connect(&dir).await;
+        let collection = items(&store).await;
+        collection.upsert(docs(&[("a", 1)], "graph")).await.unwrap();
+        let peer = connect(&dir).await.get("items").await.unwrap();
+        peer.upsert(docs(&[("a", 7), ("b", 7)], "graph"))
+            .await
+            .unwrap();
+
+        let writer = collection.writer.lock().await;
+        let mut writes = tokio::task::JoinSet::new();
+        for docs in [
+            docs(&[("a", 5), ("b", 8)], "graph"),
+            docs(&[("a", 8), ("b", 6)], "graph"),
+        ] {
+            let index = collection.clone();
+            writes.spawn(async move { index.upsert(docs).await.unwrap() });
+            tokio::task::yield_now().await;
+        }
+        drop(writer);
+        let half = WriteStats {
+            applied: 1,
+            ignored: 1,
+        };
+        assert_eq!(writes.join_all().await, [half.clone(), half]);
     }
 
     #[tokio::test]
@@ -1255,7 +1445,7 @@ mod tests {
 
         let mut calls = 0;
         let version = collection
-            .retry_conflicts(|| {
+            .change(|| {
                 calls += 1;
                 let first = calls == 1;
                 let table = &collection.table;
@@ -1276,7 +1466,7 @@ mod tests {
 
         let mut calls = 0;
         let exhausted = collection
-            .retry_conflicts(|| {
+            .change(|| {
                 calls += 1;
                 std::future::ready(Err::<(), _>(
                     lance_core::Error::too_much_write_contention("busy").into(),

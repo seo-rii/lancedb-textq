@@ -13,6 +13,7 @@ mod error;
 mod facets;
 mod file_cache;
 mod filter;
+mod group;
 mod index_cache;
 mod ingest;
 mod lease;
