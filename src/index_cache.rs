@@ -20,7 +20,8 @@ use lance::{
 use lance_core::{
     Result,
     cache::{
-        CacheBackend, CacheCodec, CacheEntry, CacheLoader, InternalCacheKey, QuickCacheBackend,
+        CacheBackend, CacheCodec, CacheEntry, CacheLoader, ImmediateCacheRead, InternalCacheKey,
+        QuickCacheBackend,
     },
     error::CloneableError,
 };
@@ -63,18 +64,105 @@ impl IndexCaches {
     }
 
     pub fn open(&self) -> (Arc<IndexCache>, Arc<Session>) {
+        let id = self.opened.fetch_add(1, Ordering::Relaxed);
         let index = Arc::new(IndexCache {
             entries: self.entries.clone(),
-            id: self.opened.fetch_add(1, Ordering::Relaxed),
+            id,
             version: AtomicU64::new(0),
             segments: Mutex::default(),
         });
         let session = Session::with_cache_backends(
             CacheSpec::Backend(index.clone()),
-            CacheSpec::Backend(self.files.clone()),
+            CacheSpec::Backend(Arc::new(Files {
+                entries: self.files.clone(),
+                id,
+            })),
             self.stores.clone(),
         );
         (index, Arc::new(session))
+    }
+}
+
+/// The file metadata of one opened index. Lance identifies a cached transaction only by
+/// the path and version of the table. After an index was recreated, it would compare a
+/// write with a transaction of the old one, find no conflict and store a document twice.
+#[derive(Debug)]
+struct Files {
+    entries: Arc<QuickCacheBackend>,
+    id: u64,
+}
+
+impl Files {
+    /// Keys are hashes, so combined with different numbers they stay distinct.
+    fn own(&self, key: &InternalCacheKey) -> InternalCacheKey {
+        let id = u128::from(self.id).to_le_bytes();
+        let key = key.as_bytes();
+        InternalCacheKey::from_bytes(std::array::from_fn(|i| key[i] ^ id[i]))
+    }
+}
+
+#[async_trait]
+impl CacheBackend for Files {
+    fn get_immediate(
+        &self,
+        key: &InternalCacheKey,
+        codec: Option<CacheCodec>,
+    ) -> ImmediateCacheRead {
+        self.entries.get_immediate(&self.own(key), codec)
+    }
+
+    async fn get_resident(&self, key: &InternalCacheKey) -> Option<CacheEntry> {
+        self.entries.get_resident(&self.own(key)).await
+    }
+
+    async fn peek_resident(&self, key: &InternalCacheKey) -> bool {
+        self.entries.peek_resident(&self.own(key)).await
+    }
+
+    async fn get(&self, key: &InternalCacheKey, codec: Option<CacheCodec>) -> Option<CacheEntry> {
+        self.entries.get(&self.own(key), codec).await
+    }
+
+    async fn insert(
+        &self,
+        key: &InternalCacheKey,
+        value: CacheEntry,
+        bytes: usize,
+        codec: Option<CacheCodec>,
+    ) {
+        let key = self.own(key);
+        self.entries.insert(&key, value, bytes, codec).await;
+    }
+
+    async fn get_or_insert<'a>(
+        &self,
+        key: &InternalCacheKey,
+        load: CacheLoader<'a>,
+        codec: Option<CacheCodec>,
+    ) -> Result<(CacheEntry, bool)> {
+        self.entries
+            .get_or_insert(&self.own(key), load, codec)
+            .await
+    }
+
+    fn capacity_bytes(&self) -> Option<usize> {
+        self.entries.capacity_bytes()
+    }
+
+    fn max_entry_bytes(&self) -> Option<u64> {
+        self.entries.max_entry_bytes()
+    }
+
+    async fn clear(&self) {
+        self.entries.clear().await;
+    }
+
+    async fn num_entries(&self) -> usize {
+        self.entries.num_entries().await
+    }
+
+    async fn size_bytes(&self) -> usize {
+        self.entries.size_bytes().await
     }
 }
 

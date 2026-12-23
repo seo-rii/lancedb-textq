@@ -383,7 +383,7 @@ printf 'Authorization: Bearer %s\n' "$TEXTQ_MASTER_KEY" |
 | `textq_file_reads_total` | 객체 저장소의 인덱스 파일을 읽은 횟수입니다. `source`가 `memory`면 [파일 캐시](#파일-캐시), `storage`면 저장소에서 읽었습니다. |
 | `textq_automatic_optimizations_total` | `outcome`별 백그라운드 [최적화](#인덱스-최적화) 횟수입니다. 값은 `ok` 또는 `failed`입니다. |
 | `textq_optimization_tasks_total` | `outcome`별 [Cloud Tasks](#cloud-tasks로-최적화-시작하기) 요청 횟수입니다. 값은 `ok` 또는 `failed`입니다. |
-| `textq_active_requests` | `lane`별로 처리 중인 요청 수입니다. `reader`는 검색 키, `trusted`는 쓰기 키와 관리자 키입니다. 각각 [슬롯 16개](api.ko.md#동시-처리와-시간-제한)를 사용합니다. |
+| `textq_active_requests` | `lane`별로 처리 중인 요청 수입니다. `reader`는 검색 키, `trusted`는 쓰기 키와 관리자 키, `optimizer`는 최적화 키입니다. 각각 [별도의 슬롯](api.ko.md#동시-처리와-시간-제한)을 사용합니다. |
 
 지표와 요청 로그에는 `/indexes/{index}/search` 같은 경로 형식만 기록합니다. 인덱스 이름, 문서 ID, 검색어와 키는 포함하지 않습니다. 상태 코드가 500 이상인 요청은 경고로 기록합니다. 모든 요청을 기록하려면 `RUST_LOG=lancedb_textq=debug`를 설정하세요.
 
