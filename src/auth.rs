@@ -10,6 +10,9 @@ use crate::{
     model,
 };
 
+/// Holds the key where a platform needs the `Authorization` header for its own token.
+pub(crate) const KEY_HEADER: &str = "x-textq-key";
+
 /// A read-only key. Its immutable scope is assigned by the server operator.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -37,11 +40,21 @@ pub enum Principal {
     Writer {
         indexes: Arc<[String]>,
     },
+    /// May only optimize, which changes no document. Task queues and schedulers store it.
+    Optimizer,
 }
 
 impl Principal {
     pub fn admin(&self) -> Result<()> {
         if matches!(self, Self::Admin) {
+            Ok(())
+        } else {
+            Err(Error::forbidden())
+        }
+    }
+
+    pub fn optimize(&self) -> Result<()> {
+        if matches!(self, Self::Admin | Self::Optimizer) {
             Ok(())
         } else {
             Err(Error::forbidden())
@@ -72,6 +85,7 @@ impl Keys {
         master: &str,
         readers: Vec<SearchKey>,
         writers: Vec<WriteKey>,
+        optimizer: Option<&str>,
     ) -> anyhow::Result<Self> {
         validate(master)?;
         let mut keys = vec![(master.to_owned(), Principal::Admin)];
@@ -92,17 +106,25 @@ impl Keys {
             let indexes = scoped(&key, indexes, &mut unique)?;
             keys.push((key, Principal::Writer { indexes }));
         }
+        if let Some(key) = optimizer {
+            validate(key)?;
+            anyhow::ensure!(unique.insert(key.to_owned()), "duplicate key");
+            keys.push((key.to_owned(), Principal::Optimizer));
+        }
         Ok(Self(keys))
     }
 
     pub fn authenticate(&self, headers: &HeaderMap) -> Result<Principal> {
-        let key = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok()?.split_once(' '))
-            // RFC 9110 makes the scheme name case-insensitive.
-            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
-            .map(|(_, key)| key.trim_matches(' '))
-            .ok_or_else(Error::unauthorized)?;
+        let key = match headers.get(KEY_HEADER) {
+            Some(key) => key.to_str().ok(),
+            None => headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok()?.split_once(' '))
+                // RFC 9110 makes the scheme name case-insensitive.
+                .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+                .map(|(_, key)| key.trim_matches(' ')),
+        }
+        .ok_or_else(Error::unauthorized)?;
         let mut principal = None;
         for (secret, value) in &self.0 {
             if bool::from(secret.as_bytes().ct_eq(key.as_bytes())) {

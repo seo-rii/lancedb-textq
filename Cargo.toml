@@ -23,6 +23,7 @@ aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sy
 axum = "0.8"
 blake3 = "1"
 bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 futures = "0.3"
 hex = "0.4"
 indexmap = { version = "2", features = ["serde"] }

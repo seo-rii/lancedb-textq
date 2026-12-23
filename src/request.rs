@@ -71,7 +71,7 @@ impl Lanes {
     fn of(&self, who: &Principal) -> &Lane {
         match who {
             Principal::Reader { .. } => &self.readers,
-            Principal::Admin | Principal::Writer { .. } => &self.trusted,
+            Principal::Admin | Principal::Writer { .. } | Principal::Optimizer => &self.trusted,
         }
     }
 

@@ -1,19 +1,16 @@
 //! Only the operator configures the remote endpoint and credentials.
-use std::{
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
-    time::Duration,
-};
+use std::time::Duration;
 
 use anyhow::{anyhow, ensure};
 use reqwest::{
     Client, Url,
     header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, RETRY_AFTER},
-    redirect::Policy,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::{
     error::{Error, Result},
+    outbound,
     store::jitter,
     vector::normalize,
 };
@@ -91,21 +88,7 @@ struct Item {
 
 impl Provider {
     pub fn new(url: &str, key: Option<&str>, timeout_ms: u64) -> anyhow::Result<Self> {
-        let url = Url::parse(url).map_err(|_| anyhow!("invalid embedding endpoint"))?;
-        let host = url.host_str().unwrap_or_default();
-        let loopback = matches!(host, "localhost" | "[::1]")
-            || host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback());
-        ensure!(
-            url.scheme() == "https" || (url.scheme() == "http" && loopback),
-            "embedding endpoint requires HTTPS or loopback HTTP"
-        );
-        ensure!(
-            url.username().is_empty()
-                && url.password().is_none()
-                && url.query().is_none()
-                && url.fragment().is_none(),
-            "embedding endpoint must omit credentials, query and fragment"
-        );
+        let url = outbound::endpoint("embedding endpoint", url)?;
         ensure!(
             (1..=120_000).contains(&timeout_ms),
             "embedding timeout must be 1..120000 ms"
@@ -123,22 +106,7 @@ impl Provider {
             headers.insert(AUTHORIZATION, auth);
         }
 
-        // LanceDB brings both ring and AWS-LC. Respect any existing provider.
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let client = Client::builder()
-            .no_proxy()
-            .redirect(Policy::none())
-            // Keep localhost on loopback even with a custom resolver.
-            .resolve_to_addrs(
-                "localhost",
-                &[
-                    SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-                    SocketAddr::from((Ipv6Addr::LOCALHOST, 0)),
-                ],
-            )
-            .default_headers(headers)
-            .timeout(Duration::from_millis(timeout_ms))
-            .build()
+        let client = outbound::client(headers, Duration::from_millis(timeout_ms))
             .map_err(|_| anyhow!("could not initialize embedding client"))?;
         Ok(Self { client, url })
     }

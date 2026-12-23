@@ -17,6 +17,7 @@ use crate::{
     cache::{CacheConfig, SearchCache},
     env,
     error::Error,
+    maintenance::Maintenance,
     metrics, request,
     store::Store,
 };
@@ -33,6 +34,7 @@ pub struct AppBuilder {
     master_key: String,
     readers: Vec<SearchKey>,
     writers: Vec<WriteKey>,
+    optimizer: Option<String>,
     cache: CacheConfig,
     encryption: EncryptionConfig,
     profiles: SearchProfiles,
@@ -46,6 +48,7 @@ impl AppBuilder {
             master_key: master_key.into(),
             readers: Vec::new(),
             writers: Vec::new(),
+            optimizer: None,
             cache: CacheConfig::default(),
             encryption: EncryptionConfig::default(),
             profiles: SearchProfiles::default(),
@@ -58,7 +61,9 @@ impl AppBuilder {
         let uri = env::optional("TEXTQ_URI")?.unwrap_or_else(|| "./data".into());
         let master = env::optional("TEXTQ_MASTER_KEY")?
             .context("set TEXTQ_MASTER_KEY to a strong random value")?;
-        Ok(Self::new(uri, master)
+        let mut builder = Self::new(uri, master);
+        builder.optimizer = env::optional("TEXTQ_OPTIMIZE_KEY")?;
+        Ok(builder
             .readers(scoped_keys("TEXTQ_SEARCH_KEYS")?)
             .writers(scoped_keys("TEXTQ_WRITE_KEYS")?)
             .cache(CacheConfig::from_env()?)
@@ -74,6 +79,12 @@ impl AppBuilder {
 
     pub fn writers(mut self, keys: Vec<WriteKey>) -> Self {
         self.writers = keys;
+        self
+    }
+
+    /// A key that may only optimize indexes, for task queues and schedulers.
+    pub fn optimize_key(mut self, key: impl Into<String>) -> Self {
+        self.optimizer = Some(key.into());
         self
     }
 
@@ -101,12 +112,14 @@ impl AppBuilder {
     }
 
     pub async fn build(self) -> anyhow::Result<App> {
-        let keys = Keys::new(&self.master_key, self.readers, self.writers)?;
+        let optimizer = self.optimizer.as_deref();
+        let maintenance = Maintenance::new(self.maintenance, optimizer)?;
+        let keys = Keys::new(&self.master_key, self.readers, self.writers, optimizer)?;
         let secret = self.encryption.cache_key(&self.master_key);
         let cache = SearchCache::new(self.cache, secret)?;
         let store = Store::connect(&self.uri, &self.encryption, self.profiles).await?;
         Ok(App {
-            service: Arc::new(Service::new(store, cache, keys, self.maintenance)),
+            service: Arc::new(Service::new(store, cache, keys, maintenance)),
         })
     }
 }

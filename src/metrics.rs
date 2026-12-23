@@ -25,6 +25,7 @@ pub(crate) struct Metrics {
     requests: Mutex<BTreeMap<Labels, Histogram>>,
     pages: Mutex<BTreeMap<&'static str, u64>>,
     optimizations: Mutex<BTreeMap<&'static str, u64>>,
+    optimization_tasks: Mutex<BTreeMap<&'static str, u64>>,
 }
 
 #[derive(Default)]
@@ -59,6 +60,11 @@ impl Metrics {
     /// Count a finished background optimization.
     pub fn optimization(&self, outcome: &'static str) {
         *lock(&self.optimizations).entry(outcome).or_default() += 1;
+    }
+
+    /// Count a request to the queue that starts optimizations.
+    pub fn optimization_task(&self, outcome: &'static str) {
+        *lock(&self.optimization_tasks).entry(outcome).or_default() += 1;
     }
 
     pub fn render(&self, lanes: &Lanes) -> String {
@@ -96,6 +102,16 @@ impl Metrics {
             let _ = writeln!(
                 out,
                 "textq_automatic_optimizations_total{{outcome=\"{outcome}\"}} {count}"
+            );
+        }
+        out.push_str(
+            "# HELP textq_optimization_tasks_total Requests to queue an optimization by outcome.\n\
+             # TYPE textq_optimization_tasks_total counter\n",
+        );
+        for (outcome, count) in &*lock(&self.optimization_tasks) {
+            let _ = writeln!(
+                out,
+                "textq_optimization_tasks_total{{outcome=\"{outcome}\"}} {count}"
             );
         }
         out.push_str(
