@@ -188,5 +188,6 @@ mod tests {
         assert!(text.contains("textq_result_pages_total{cache=\"miss\"} 1\n"));
         assert!(text.contains("textq_file_reads_total{source=\"memory\"} 7\n"));
         assert!(text.contains("textq_active_requests{lane=\"trusted\"} 0\n"));
+        assert!(text.contains("textq_active_requests{lane=\"optimizer\"} 0\n"));
     }
 }

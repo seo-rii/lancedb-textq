@@ -382,7 +382,7 @@ For a storage-level backup, pause all writers and maintenance, then snapshot the
 | `textq_file_reads_total` | Reads of index files in an object store by `source`, `memory` for the [file cache](#file-cache) or `storage`. |
 | `textq_automatic_optimizations_total` | Background [optimizations](#optimizing-indexes) by `outcome`, `ok` or `failed`. |
 | `textq_optimization_tasks_total` | Requests to [Cloud Tasks](#starting-optimization-from-cloud-tasks) by `outcome`, `ok` or `failed`. |
-| `textq_active_requests` | Requests in progress by `lane`, `reader` or `trusted`. Each lane has [16 slots](api.md#concurrency-and-timeouts). |
+| `textq_active_requests` | Requests in progress by `lane`: `reader`, `trusted` for writer and administrator keys, or `optimizer`. Each lane has its own [slots](api.md#concurrency-and-timeouts). |
 
 Metrics and access logs contain route templates such as `/indexes/{index}/search`. They never contain index names, document IDs, queries or keys. TextQ logs requests that end with a status of 500 or higher as warnings. To log every request, set `RUST_LOG=lancedb_textq=debug`.
 
