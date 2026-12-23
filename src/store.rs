@@ -565,11 +565,30 @@ impl Collection {
         let (latest, stored) = tokio::join!(self.latest(), group::stored(&known, group));
         let latest = latest?.checkout_current().await?;
         let same = known.version().await? == latest.version().await?;
-        let mut stored = match stored {
+        let stored = match stored {
             Ok(stored) if same || group.len() == 1 => stored,
             // The counts of several requests need exact versions.
             _ => group::stored(&latest, group).await?,
         };
+        let applied = self.merge_group(group, stored).await?;
+        self.ensure_indexes().await?;
+        let stats = group
+            .iter()
+            .zip(applied)
+            .map(|(batch, applied)| WriteStats {
+                applied,
+                ignored: batch.num_rows() as u64 - applied,
+            });
+        Ok(stats.collect())
+    }
+
+    /// Count the changed documents per request. Another server can write newer versions
+    /// than the `stored` ones before this merge commits.
+    async fn merge_group(
+        &self,
+        group: &[RecordBatch],
+        mut stored: HashMap<String, i64>,
+    ) -> Result<Vec<u64>> {
         let plan = Plan::new(group, &stored)?;
         let rows = plan.rows(group)?;
         let mut applied = plan.applied;
@@ -597,15 +616,7 @@ impl Collection {
                 applied = Plan::new(group, &stored)?.applied;
             }
         }
-        self.ensure_indexes().await?;
-        let stats = group
-            .iter()
-            .zip(applied)
-            .map(|(batch, applied)| WriteStats {
-                applied,
-                ignored: batch.num_rows() as u64 - applied,
-            });
-        Ok(stats.collect())
+        Ok(applied)
     }
 
     async fn build_index(&self, column: &str, index: &Index, replace: bool) -> Result<()> {
@@ -1392,6 +1403,23 @@ mod tests {
             ignored: 1,
         };
         assert_eq!(writes.join_all().await, [half.clone(), half]);
+
+        // The peer writes after this process looked up the versions.
+        let batch = |docs| {
+            let rows = document::parse_batch(docs, &collection.config).unwrap();
+            collection.layout.batch(&collection.config, &rows).unwrap()
+        };
+        let group = [
+            batch(docs(&[("a", 9), ("b", 9)], "graph")),
+            batch(docs(&[("a", 10), ("c", 1)], "graph")),
+        ];
+        let stored = group::stored(&collection.table, &group).await.unwrap();
+        let before = [("a", 8), ("b", 8)].map(|(key, version)| (key.to_owned(), version));
+        assert_eq!(stored, HashMap::from(before));
+        peer.upsert(docs(&[("a", 11)], "graph")).await.unwrap();
+        collection.latest().await.unwrap();
+        let applied = collection.merge_group(&group, stored).await.unwrap();
+        assert_eq!(applied, [1, 1]);
     }
 
     #[tokio::test]
