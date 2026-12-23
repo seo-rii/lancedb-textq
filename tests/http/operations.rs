@@ -217,6 +217,18 @@ async fn administrators_can_list_inspect_and_drop_indexes() {
         indexes.iter().all(|i| i["unindexedRows"] == 0),
         "{optimized}"
     );
+    let on = |indexes: &[Value], column: &str| indexes.iter().any(|i| i["column"] == column);
+    let before = full["indexes"].as_array().unwrap();
+    for column in [
+        "deleted",
+        "doc_public",
+        "doc_owner",
+        "f0",
+        "f0_num",
+        "f0_dec",
+    ] {
+        assert!(on(indexes, column) && !on(before, column), "{column}");
+    }
 
     for (method, path) in [
         ("GET", "/indexes"),

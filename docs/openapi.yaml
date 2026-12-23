@@ -462,8 +462,9 @@ paths:
       operationId: optimizeIndex
       summary: Compact data files and refresh search indexes
       description: >-
-        Requires the admin key. Also rebuilds full-text indexes from earlier releases
-        that omit long words. Previous table versions are retained.
+        Requires the admin key. Also builds indexes for filters and rebuilds full-text
+        indexes from earlier releases that omit long words. Previous table versions are
+        retained.
       parameters:
         - $ref: '#/components/parameters/Index'
       responses:
@@ -870,7 +871,9 @@ components:
           description: Format 2 adds decimal filters and full-width matching.
         ready:
           type: boolean
-          description: Whether every search index exists. An empty index is ready.
+          description: >-
+            Whether every index that searches need exists. An empty index is ready.
+            Indexes for filters are optional and appear after optimization.
         indexes:
           type: array
           items:
@@ -878,7 +881,7 @@ components:
             required: [column, type, indexedRows, unindexedRows, outdated]
             properties:
               column: {type: string, description: Internal column name.}
-              type: {type: string, examples: [FTS]}
+              type: {type: string, examples: [FTS, LABEL_LIST]}
               indexedRows: {type: [integer, 'null'], minimum: 0}
               unindexedRows:
                 type: [integer, 'null']

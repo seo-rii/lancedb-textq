@@ -205,6 +205,28 @@ impl Layout {
         indexes
     }
 
+    /// Indexes that only speed up filters. A search never waits for them, and tables
+    /// from earlier versions have none until `optimize` builds them.
+    pub fn filter_indexes(&self, config: &Config) -> Vec<(String, Index)> {
+        // Almost every row passes, but reading one bitmap beats reading a column.
+        let mut indexes = vec![(columns::DELETED.into(), Index::Bitmap(Default::default()))];
+        if let Some(access) = &config.access {
+            indexes.push((columns::PUBLIC.into(), Index::Bitmap(Default::default())));
+            if access.owner_field.is_some() {
+                indexes.push((columns::OWNER.into(), Index::BTree(Default::default())));
+            }
+        }
+        for i in 0..config.filterable_attributes.len() {
+            indexes.push((columns::labels(i), Index::LabelList(Default::default())));
+            // A range tests both number columns. Lance ignores an index on just one.
+            indexes.push((columns::integer(i), Index::BTree(Default::default())));
+            if config.format.decimals() {
+                indexes.push((columns::decimal(i), Index::BTree(Default::default())));
+            }
+        }
+        indexes
+    }
+
     pub fn batch(&self, config: &Config, rows: &[Row]) -> Result<RecordBatch> {
         let empty = Fields::new();
         let docs: Vec<_> = rows

@@ -163,30 +163,6 @@ impl Number {
             Self::Decimal(x) => (x.floor() as i64, x),
         }
     }
-
-    /// One row fills either the integer or the decimal column, never both.
-    fn compare_sql(self, i: usize, op: Op, format: Format) -> String {
-        let (comparison, upper) = match op {
-            Op::Gt => (">", false),
-            Op::Gte => (">=", false),
-            Op::Lt => ("<", true),
-            _ => ("<=", true),
-        };
-        let integers = columns::integer(i);
-        let decimals = columns::decimal(i);
-        match self {
-            Self::Integer(n) if !format.decimals() => format!("{integers} {comparison} {n}"),
-            Self::Integer(n) => format!(
-                "({integers} {comparison} {n} OR {decimals} {comparison} {:?})",
-                n as f64
-            ),
-            Self::Decimal(x) => format!(
-                "({integers} {} {} OR {decimals} {comparison} {x:?})",
-                if upper { "<=" } else { ">" },
-                x.floor() as i64
-            ),
-        }
-    }
 }
 
 impl Ord for Number {
@@ -316,6 +292,73 @@ pub(crate) fn arrays(
     Ok(arrays)
 }
 
+/// Bounds on one field. A row fills either its integer or its decimal column, never
+/// both, so `(a OR x) AND (b OR y)` equals `(a AND b) OR (x AND y)`. Only the second
+/// form lets an index read the narrow part between two bounds.
+#[derive(Default)]
+struct Range {
+    integers: Vec<String>,
+    decimals: Vec<String>,
+}
+
+impl Range {
+    fn add(&mut self, i: usize, op: Op, value: &Value, format: Format) -> Result<(), String> {
+        if !matches!(op, Op::Between) {
+            let n = Number::parse(value, format)
+                .ok_or_else(|| format!("range comparisons require a {}", number_name(format)))?;
+            self.bound(i, op, n);
+            return Ok(());
+        }
+        let Some([lo, hi]) = value.as_array().map(Vec::as_slice) else {
+            return Err("between requires exactly two bounds".into());
+        };
+        let (Some(lo), Some(hi)) = (Number::parse(lo, format), Number::parse(hi, format)) else {
+            return Err(format!("between requires a {}", number_name(format)));
+        };
+        if lo > hi {
+            return Err("between bounds must be in ascending order".into());
+        }
+        self.bound(i, Op::Gte, lo);
+        self.bound(i, Op::Lte, hi);
+        Ok(())
+    }
+
+    fn bound(&mut self, i: usize, op: Op, n: Number) {
+        let (comparison, upper) = match op {
+            Op::Gt => (">", false),
+            Op::Gte => (">=", false),
+            Op::Lt => ("<", true),
+            _ => ("<=", true),
+        };
+        let (integer, decimal) = match n {
+            Number::Integer(n) => (format!("{comparison} {n}"), n as f64),
+            Number::Decimal(x) => {
+                let comparison = if upper { "<=" } else { ">" };
+                (format!("{comparison} {}", x.floor() as i64), x)
+            }
+        };
+        self.integers
+            .push(format!("{} {integer}", columns::integer(i)));
+        self.decimals
+            .push(format!("{} {comparison} {decimal:?}", columns::decimal(i)));
+    }
+
+    fn sql(&self, format: Format) -> String {
+        if format.decimals() {
+            format!("({} OR {})", all(&self.integers), all(&self.decimals))
+        } else {
+            all(&self.integers)
+        }
+    }
+}
+
+fn all(conditions: &[String]) -> String {
+    match conditions {
+        [condition] => condition.clone(),
+        _ => format!("({})", conditions.join(" AND ")),
+    }
+}
+
 struct Compiler<'a> {
     allowed: &'a [String],
     format: Format,
@@ -350,45 +393,81 @@ fn presence(i: usize, present: bool) -> String {
 }
 
 impl Compiler<'_> {
-    fn clause(&mut self, clause: &Clause, depth: usize) -> Result<String, String> {
+    fn enter(&mut self, depth: usize) -> Result<(), String> {
         self.nodes += 1;
         if depth > MAX_DEPTH || self.nodes > MAX_NODES {
             return Err(format!(
                 "filter exceeds depth {MAX_DEPTH} or {MAX_NODES} nodes"
             ));
         }
+        Ok(())
+    }
+
+    fn field(&mut self, field: &str, value: &Value) -> Result<usize, String> {
+        let i = self
+            .allowed
+            .iter()
+            .position(|f| f == field)
+            .ok_or("unknown filterable attribute")?;
+        self.values += value.as_array().map_or(1, Vec::len);
+        if self.values > MAX_VALUES {
+            return Err(format!("filter exceeds {MAX_VALUES} values"));
+        }
+        Ok(i)
+    }
+
+    fn clause(&mut self, clause: &Clause, depth: usize) -> Result<String, String> {
+        self.enter(depth)?;
         match clause {
-            Clause::And { and } => self.group(and, " AND ", depth),
-            Clause::Or { or } => self.group(or, " OR ", depth),
+            Clause::And { and } => self.group(and, true, depth),
+            Clause::Or { or } => self.group(or, false, depth),
             Clause::Not { not } => self.clause(not, depth + 1).map(complement),
             Clause::Test { field, op, value } => {
-                let i = self
-                    .allowed
-                    .iter()
-                    .position(|f| f == field)
-                    .ok_or("unknown filterable attribute")?;
-                self.values += value.as_array().map_or(1, Vec::len);
-                if self.values > MAX_VALUES {
-                    return Err(format!("filter exceeds {MAX_VALUES} values"));
-                }
+                let i = self.field(field, value)?;
                 op.compile(i, value, self.format)
             }
         }
     }
 
-    fn group(&mut self, clauses: &[Clause], joiner: &str, depth: usize) -> Result<String, String> {
+    fn group(&mut self, clauses: &[Clause], and: bool, depth: usize) -> Result<String, String> {
         if clauses.is_empty() {
             return Err("filter groups cannot be empty".into());
         }
-        let clauses = clauses
-            .iter()
-            .map(|c| self.clause(c, depth + 1))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(format!("({})", clauses.join(joiner)))
+        let mut parts = Vec::with_capacity(clauses.len());
+        // Clients often send two bounds as separate conditions. Join them.
+        let mut ranges: Vec<(usize, usize, Range)> = Vec::new();
+        for clause in clauses {
+            match clause {
+                Clause::Test { field, op, value } if and && op.is_range() => {
+                    self.enter(depth + 1)?;
+                    let i = self.field(field, value)?;
+                    let known = ranges.iter().position(|(_, field, _)| *field == i);
+                    let known = known.unwrap_or_else(|| {
+                        ranges.push((parts.len(), i, Range::default()));
+                        parts.push(String::new());
+                        ranges.len() - 1
+                    });
+                    ranges[known].2.add(i, *op, value, self.format)?;
+                }
+                clause => parts.push(self.clause(clause, depth + 1)?),
+            }
+        }
+        for (part, _, range) in ranges {
+            parts[part] = range.sql(self.format);
+        }
+        let joiner = if and { " AND " } else { " OR " };
+        Ok(format!("({})", parts.join(joiner)))
     }
 }
 
 impl Op {
+    fn is_range(self) -> bool {
+        matches!(
+            self,
+            Self::Between | Self::Gt | Self::Gte | Self::Lt | Self::Lte
+        )
+    }
+
     fn compile(self, i: usize, value: &Value, format: Format) -> Result<String, String> {
         let labels = columns::labels(i);
         match self {
@@ -419,28 +498,10 @@ impl Op {
                     items.join(", ")
                 ))
             }
-            Self::Between => {
-                let Some([lo, hi]) = value.as_array().map(Vec::as_slice) else {
-                    return Err("between requires exactly two bounds".into());
-                };
-                let (Some(lo), Some(hi)) = (Number::parse(lo, format), Number::parse(hi, format))
-                else {
-                    return Err(format!("between requires a {}", number_name(format)));
-                };
-                if lo > hi {
-                    return Err("between bounds must be in ascending order".into());
-                }
-                Ok(format!(
-                    "({} AND {})",
-                    lo.compare_sql(i, Self::Gte, format),
-                    hi.compare_sql(i, Self::Lte, format)
-                ))
-            }
-            Self::Gt | Self::Gte | Self::Lt | Self::Lte => {
-                let n = Number::parse(value, format).ok_or_else(|| {
-                    format!("range comparisons require a {}", number_name(format))
-                })?;
-                Ok(n.compare_sql(i, self, format))
+            Self::Between | Self::Gt | Self::Gte | Self::Lt | Self::Lte => {
+                let mut range = Range::default();
+                range.add(i, self, value, format)?;
+                Ok(range.sql(format))
             }
         }
     }
@@ -692,6 +753,10 @@ mod tests {
         let between = json!({"field":"level","op":"between","value":[0,1]});
         let almost = json!({"field":"tags","op":"nin","value":vec![0;MAX_VALUES-1]});
         assert!(compile(json!({"or":[almost, {"not":between}]})).is_err());
+        assert!(compile(json!({"and":[almost, between]})).is_err());
+        let bound = json!({"field":"level","op":"gt","value":0});
+        assert!(compile(json!({"and":vec![bound.clone(); MAX_NODES-1]})).is_ok());
+        assert!(compile(json!({"and":vec![bound; MAX_NODES]})).is_err());
         assert!(compile(json!({"not":{"and": vec![leaf.clone(); MAX_NODES-1]}})).is_err());
         let mut nested = leaf;
         for _ in 1..MAX_DEPTH {
@@ -743,7 +808,7 @@ mod tests {
         }
         assert_eq!(
             decimal(json!({"field":"level","op":"between","value":[0.5,3]})).unwrap(),
-            "((f1_num > 0 OR f1_dec >= 0.5) AND (f1_num <= 3 OR f1_dec <= 3.0))"
+            "((f1_num > 0 AND f1_num <= 3) OR (f1_dec >= 0.5 AND f1_dec <= 3.0))"
         );
         assert_eq!(
             decimal(json!({"field":"level","op":"lt","value":2.5})).unwrap(),
@@ -778,6 +843,37 @@ mod tests {
             .map(|v| Number::parse(v, Format::V2).unwrap())
             .collect();
         assert!(numbers.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
+    fn bounds_on_one_field_form_a_single_range() {
+        let bounds = json!({"and":[
+            {"field":"level","op":"gte","value":2},
+            {"field":"tags","op":"eq","value":7},
+            {"field":"level","op":"lt","value":8.5},
+            {"field":"level","op":"between","value":[-1,9]}
+        ]});
+        assert_eq!(
+            compile(json!({"and":[bounds["and"][0], bounds["and"][1]]})).unwrap(),
+            "(f1_num >= 2 AND array_has(f0, 'i7'))"
+        );
+        assert_eq!(
+            decimal(bounds.clone()).unwrap(),
+            "(((f1_num >= 2 AND f1_num <= 8 AND f1_num >= -1 AND f1_num <= 9) OR \
+              (f1_dec >= 2.0 AND f1_dec < 8.5 AND f1_dec >= -1.0 AND f1_dec <= 9.0)) \
+              AND array_has(f0, 'i7'))"
+        );
+        // Either bound alone is enough here, and each negation covers one bound.
+        let either = json!({"or":[bounds["and"][0], bounds["and"][2]]});
+        assert_eq!(
+            decimal(either).unwrap(),
+            "((f1_num >= 2 OR f1_dec >= 2.0) OR (f1_num <= 8 OR f1_dec < 8.5))"
+        );
+        let negated = json!({"and":[bounds["and"][0], {"not":bounds["and"][2]}]});
+        assert_eq!(
+            decimal(negated).unwrap(),
+            "((f1_num >= 2 OR f1_dec >= 2.0) AND ((f1_num <= 8 OR f1_dec < 8.5)) IS NOT TRUE)"
+        );
     }
 
     #[test]
