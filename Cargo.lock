@@ -4087,6 +4087,7 @@ dependencies = [
  "futures",
  "hex",
  "indexmap 2.15.0",
+ "lance",
  "lance-core",
  "lance-index",
  "lance-io",

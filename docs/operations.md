@@ -186,6 +186,8 @@ cargo run --release --locked
 
 The [installer](../scripts/install-ko-dic.sh) uses Python 3, verifies download checksums and records an absolute dictionary path. Install at the final runtime path. If the installer refuses to overwrite a directory, select a fresh model root and reinstall. Use the same dictionary on each replica. The image already includes it. Substring matching, Hangul initials and `simple` full-text search work without it.
 
+Plan memory for the dictionary. Every full-text field with `ko-dic` loads its own copy, about 115 MiB, on each server that searches or optimizes the index. An optimization needs more copies while it runs. In a local test with 200 short documents, a server with one such field used about 300 MiB and up to 600 MiB while optimizing. With three fields it used about 560 MiB and up to 1,020 MiB.
+
 The default build includes GCS and S3 support. For local storage only, use `cargo run --release --locked --no-default-features`.
 
 ### Stopping a server
