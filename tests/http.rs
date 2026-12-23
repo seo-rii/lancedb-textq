@@ -36,6 +36,7 @@ const SEARCH: &str = "/indexes/problems/search";
 const DOCUMENTS: &str = "/indexes/problems/documents";
 const DELETE_BATCH: &str = "/indexes/problems/documents/delete";
 const OPTIMIZE: &str = "/indexes/problems/optimize";
+const PRUNE: &str = "/indexes/problems/prune";
 
 fn keys() -> Vec<SearchKey> {
     [(PUBLIC, None), (ALICE, Some("alice")), (BOB, Some("bob"))]
@@ -358,6 +359,8 @@ async fn authentication_and_index_scope_apply_to_every_operation() {
     let batch = json!({"documents": [doc("x", 1, "Isolated", "abc")]});
     request(&app, "POST", DOCUMENTS, ALICE, batch.clone(), 403).await;
     request(&app, "POST", OPTIMIZE, PUBLIC, json!({}), 403).await;
+    let prune = format!("{PRUNE}?olderThanHours=1");
+    request(&app, "POST", &prune, PUBLIC, Value::Null, 403).await;
     request(
         &app,
         "DELETE",
@@ -424,6 +427,7 @@ async fn writers_can_only_mutate_documents_in_allowed_indexes() {
         ("POST", "/indexes", config()),
         ("GET", "/indexes/problems", Value::Null),
         ("POST", OPTIMIZE, json!({})),
+        ("POST", &format!("{PRUNE}?olderThanHours=1"), Value::Null),
         ("POST", SEARCH, json!({})),
         (
             "POST",

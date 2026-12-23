@@ -139,6 +139,7 @@ impl App {
             )
             .route("/indexes/{index}/search", post(api::search))
             .route("/indexes/{index}/optimize", post(api::optimize))
+            .route("/indexes/{index}/prune", post(api::prune))
             .route("/multi-search", post(api::multi_search))
             .route("/metrics", get(api::metrics))
             .route_layer(middleware::from_fn_with_state(

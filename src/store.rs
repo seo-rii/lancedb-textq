@@ -5,7 +5,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use arrow_array::{RecordBatchIterator, StringArray};
@@ -14,7 +14,7 @@ use lancedb::{
     Connection, Table,
     index::{Index, IndexConfig, IndexType},
     query::{ExecutableQuery, QueryBase, Select},
-    table::{Duration as Age, OptimizeAction},
+    table::OptimizeAction,
 };
 use serde::Serialize;
 use tokio::sync::{Mutex, OnceCell, RwLock};
@@ -105,8 +105,7 @@ pub struct Collection {
     stale: AtomicBool,
 }
 
-/// What optimize removed. Absent unless the caller asked to prune old versions.
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 pub struct Pruned {
     pub versions: u64,
     pub bytes: u64,
@@ -490,47 +489,60 @@ impl Collection {
         Ok(())
     }
 
-    /// `keep` also removes versions older than that age, which frees their files.
-    pub async fn optimize(&self, keep: Option<Age>) -> Result<Option<Pruned>> {
+    pub async fn optimize(&self) -> Result<()> {
         let _guard = self.writer.lock().await;
         self.current().await?;
-        if self.table.count_rows(None).await? != 0 {
-            self.ensure_document_key().await?;
-            self.ensure_indexes().await?;
-            retry_conflicts(|| {
-                self.table.optimize(OptimizeAction::Compact {
-                    options: Default::default(),
-                    remap_options: None,
-                })
-            })
-            .await?;
-            self.rebuild_outdated().await?;
-            retry_conflicts(|| {
-                self.table
-                    .optimize(OptimizeAction::Index(Default::default()))
-            })
-            .await?;
+        if self.table.count_rows(None).await? == 0 {
+            return Ok(());
         }
-        let Some(keep) = keep else {
-            return Ok(None);
-        };
-        let stats = retry_conflicts(|| {
-            self.table.optimize(OptimizeAction::Prune {
-                older_than: Some(keep),
-                // Lance keeps unreferenced files under 7 days old. They can belong
-                // to a transaction that another process has not committed yet.
-                delete_unverified: Some(false),
-                error_if_tagged_old_versions: None,
+        self.ensure_document_key().await?;
+        self.ensure_indexes().await?;
+        retry_conflicts(|| {
+            self.table.optimize(OptimizeAction::Compact {
+                options: Default::default(),
+                remap_options: None,
             })
         })
         .await?;
-        let removed = stats
+        self.rebuild_outdated().await?;
+        retry_conflicts(|| {
+            self.table
+                .optimize(OptimizeAction::Index(Default::default()))
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Remove every version that a later one had already replaced at `since`. This
+    /// commits nothing, so it never waits for a writer.
+    pub async fn prune(&self, since: SystemTime) -> Result<Pruned> {
+        self.current().await?;
+        let since = since
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |age| age.as_micros() as i64);
+        // Lance dates a version by its commit and would remove one that was current
+        // until a moment ago if it had been written long before. Searches can still
+        // read that version, so start at the one that was current at `since`.
+        let versions = self.table.list_versions().await?;
+        let Some(first) = versions
+            .iter()
+            .filter(|v| v.timestamp.timestamp_micros() <= since)
+            .max_by_key(|v| v.version)
+        else {
+            return Ok(Pruned::default());
+        };
+        // Lance keeps unreferenced files under 7 days old. They can belong to a
+        // transaction that another process has not committed yet.
+        let removed = self
+            .table
+            .optimize_prune_before(first.timestamp, Some(false), None)
+            .await?
             .prune
             .ok_or_else(|| Error::internal("prune returned no statistics"))?;
-        Ok(Some(Pruned {
+        Ok(Pruned {
             versions: removed.old_versions,
             bytes: removed.bytes_removed,
-        }))
+        })
     }
 
     pub async fn stats(&self) -> Result<Stats> {
@@ -692,13 +704,13 @@ mod tests {
         };
         assert_eq!(stats().await["outdated"], true);
         assert_eq!(find().await, 0);
-        assert!(collection.optimize(None).await.unwrap().is_none());
+        collection.optimize().await.unwrap();
         assert_eq!(stats().await["outdated"], false);
         assert_eq!(find().await, 1);
     }
 
     #[tokio::test]
-    async fn pruning_frees_old_versions_and_keeps_the_current_one() {
+    async fn pruning_keeps_every_version_that_was_current_in_the_period() {
         let dir = TempDir::new().unwrap();
         let store = connect(&dir).await;
         let config = json!({
@@ -718,23 +730,30 @@ mod tests {
         for version in 1..=3 {
             assert_eq!(write(version).await.applied, 1);
         }
-        let version = async || {
-            collection
-                .snapshot()
-                .await
-                .unwrap()
-                .version()
-                .await
-                .unwrap()
-        };
-        // A negative age makes every version old enough, whatever the clock's precision.
-        let age = Age::seconds(-1);
-        let pruned = collection.optimize(Some(age)).await.unwrap().unwrap();
+        // This version stays current for a while. A search opens it just before the
+        // next write replaces it and its only data file.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let since = SystemTime::now();
+        let search = collection.snapshot().await.unwrap();
+        assert_eq!(write(4).await.applied, 1);
+        let pruned = collection.prune(since).await.unwrap();
         assert!(pruned.versions >= 3 && pruned.bytes > 0);
-        let current = version().await;
-        assert_eq!(collection.table.list_versions().await.unwrap().len(), 1);
-        let again = collection.optimize(Some(age)).await.unwrap().unwrap();
-        assert_eq!((again.versions, version().await), (0, current));
+        let rows = search.query().only_if("deleted = false").execute().await;
+        let rows: Vec<_> = rows.unwrap().try_collect().await.unwrap();
+        assert_eq!(rows.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
+        let kept = search.version().await.unwrap();
+        let versions = collection.table.list_versions().await.unwrap();
+        assert_eq!(versions.iter().map(|v| v.version).min(), Some(kept));
+        // Nothing is old enough, not even when the period covers the whole history.
+        assert_eq!(collection.prune(since).await.unwrap().versions, 0);
+        assert_eq!(collection.prune(UNIX_EPOCH).await.unwrap().versions, 0);
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let current = collection.snapshot().await.unwrap();
+        collection.prune(SystemTime::now()).await.unwrap();
+        let versions = collection.table.list_versions().await.unwrap();
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].version, current.version().await.unwrap());
 
         // A new process can open the rest, and still ignores stale revisions.
         let store = connect(&dir).await;
@@ -742,13 +761,13 @@ mod tests {
         let body = collection
             .document(&crate::auth::Principal::Admin, "a")
             .await;
-        assert!(body.unwrap().get().contains("revision3"));
+        assert!(body.unwrap().get().contains("revision4"));
         let stats = serde_json::to_value(collection.stats().await.unwrap()).unwrap();
         assert_eq!(
             (&stats["documents"], &stats["ready"]),
             (&json!(1), &json!(true))
         );
-        let stale = json!({"id":"a","_version":2,"body":"old"}).to_string();
+        let stale = json!({"id":"a","_version":3,"body":"old"}).to_string();
         let stale = serde_json::from_str(&stale).unwrap();
         assert_eq!(collection.upsert(vec![stale]).await.unwrap().ignored, 1);
     }

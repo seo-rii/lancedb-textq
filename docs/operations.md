@@ -264,14 +264,14 @@ printf 'Authorization: Bearer %s\n' "$TEXTQ_MASTER_KEY" |
 
 ### Removing old versions
 
-Every committed change adds a table version. Older versions keep replaced and deleted documents, and the files they use are never freed on their own. Remove them during optimization.
+Every committed change adds a table version. Older versions keep replaced and deleted documents, and the files they use are never freed on their own. Remove them on a schedule of your own, separately from optimization.
 
 ```sh
 printf 'Authorization: Bearer %s\n' "$TEXTQ_MASTER_KEY" |
-  curl -fsS -X POST -H @- "$URL/indexes/problems/optimize?olderThanHours=168"
+  curl -fsS -X POST -H @- "$URL/indexes/problems/prune?olderThanHours=168"
 ```
 
-This removes every version older than seven days and reports the number of versions and bytes. The current version always stays. Choose an age longer than your slowest search and longer than the time you may want to go back, because a removed version cannot be restored. Files that belong to no version stay for at least seven days, since another server could still be committing them.
+This removes every version that had already been replaced seven days ago and reports the number of versions and bytes. A version that was current at any time since then stays, so a search that started before the last write can finish. Choose an age longer than your slowest search and longer than the time you may want to go back, because a removed version cannot be restored. Removal reads the metadata of every version, so the first run on an index with thousands of them can take a while. It does not hold up writes. Files that belong to no version stay for at least seven days, since another server could still be committing them.
 
 Deletion records a versioned tombstone, which optimization keeps. A deleted document's content disappears from the storage once every version that contained it is gone. Include backups in your retention plan. Deleting individual Lance files yourself can break active tables.
 

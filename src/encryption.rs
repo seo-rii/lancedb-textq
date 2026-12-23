@@ -442,7 +442,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        index.optimize(None).await.unwrap();
+        index.optimize().await.unwrap();
         drop(index);
         drop(store);
         let db = Storage::open(uri, &config).await.unwrap();

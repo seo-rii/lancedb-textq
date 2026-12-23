@@ -22,6 +22,7 @@
 | DELETE | [`/indexes/{index}/documents/{id}?version={version}`](#문서-삭제) | 쓰기 또는 관리자 | 200 |
 | POST | [`/indexes/{index}/documents/delete`](#문서-일괄-삭제) | 쓰기 또는 관리자 | 200 |
 | POST | [`/indexes/{index}/optimize`](#인덱스-최적화) | 관리자 | 200 |
+| POST | [`/indexes/{index}/prune`](#이전-버전-제거) | 관리자 | 200 |
 
 [검색 방식과 결과 순서](#검색-방식과-결과-순서), [필터와 정렬](#필터와-정렬), [오류와 재시도](#오류와-재시도)도 참고하세요.
 
@@ -391,14 +392,16 @@ printf 'Authorization: Bearer %s\n' "$TEXTQ_MASTER_KEY" |
 
 본문 없이 요청합니다. 성공하면 `{"status":"ok"}`를 반환합니다. 이 작업은 파일을 병합하고 검색 색인을 갱신하며, [`stats`](#인덱스-목록-통계-삭제)에서 `outdated`로 표시된 색인을 다시 만듭니다. 변경분은 최적화 전에도 검색할 수 있습니다. 대량 적재 후 또는 변경분이 쌓여 성능이 떨어질 때 실행하세요.
 
-변경할 때마다 이전 테이블 버전이 남고 해당 파일이 저장 공간을 계속 차지합니다. 최적화는 기본적으로 이전 버전을 보존합니다. `N`시간보다 오래된 버전을 제거하려면 `?olderThanHours=N`을 추가하세요. 최솟값은 1입니다.
+변경할 때마다 이전 테이블 버전이 남고 해당 파일이 저장 공간을 계속 차지합니다. 최적화는 이전 버전을 보존합니다.
+
+## 이전 버전 제거
 
 ```sh
 printf 'Authorization: Bearer %s\n' "$TEXTQ_MASTER_KEY" |
-  curl -fsS -H @- -X POST "$URL/indexes/problems/optimize?olderThanHours=168"
+  curl -fsS -H @- -X POST "$URL/indexes/problems/prune?olderThanHours=168"
 ```
 
-응답에는 `{"status":"ok","pruned":{"versions":12,"bytes":48213}}`처럼 제거한 버전 수와 바이트 수가 추가됩니다. 기간을 정하기 전에 [이전 버전 제거](operations.ko.md#이전-버전-제거)를 확인하세요.
+본문 없이 요청합니다. `olderThanHours`는 필수이며 최솟값은 1입니다. 이 기간에 한 번이라도 최신이었던 버전은 훨씬 전에 기록됐더라도 모두 남습니다. 응답은 `{"versions":12,"bytes":48213}`처럼 제거한 버전 수와 바이트 수를 알려 줍니다. 기간을 정하기 전에 [이전 버전 제거 안내](operations.ko.md#이전-버전-제거)를 확인하세요.
 
 ## 오류와 재시도
 

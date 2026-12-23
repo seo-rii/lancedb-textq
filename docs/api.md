@@ -22,6 +22,7 @@ Run the examples from the repository root against an empty test instance. Use th
 | DELETE | [`/indexes/{index}/documents/{id}?version={version}`](#delete-a-document) | Writer or admin | 200 |
 | POST | [`/indexes/{index}/documents/delete`](#delete-a-batch) | Writer or admin | 200 |
 | POST | [`/indexes/{index}/optimize`](#optimize-an-index) | Admin | 200 |
+| POST | [`/indexes/{index}/prune`](#remove-old-versions) | Admin | 200 |
 
 See also [matching and ranking](#matching-and-ranking), [filters and sorting](#filters-and-sorting) and [errors and retries](#errors-and-retries).
 
@@ -391,14 +392,16 @@ printf 'Authorization: Bearer %s\n' "$TEXTQ_MASTER_KEY" |
 
 Send an empty body. A successful call returns `{"status":"ok"}`. This operation compacts files, updates search indexes and rebuilds any that [`stats`](#list-inspect-and-drop-indexes) reports as `outdated`. Changes are searchable before optimization. Run it after bulk loads or when accumulated updates affect performance.
 
-Every change leaves an older table version behind, and its files keep using storage. Optimization preserves them by default. Add `?olderThanHours=N` to remove versions older than `N` hours, at least 1.
+Every change leaves an older table version behind, and its files keep using storage. Optimization preserves them.
+
+## Remove old versions
 
 ```sh
 printf 'Authorization: Bearer %s\n' "$TEXTQ_MASTER_KEY" |
-  curl -fsS -H @- -X POST "$URL/indexes/problems/optimize?olderThanHours=168"
+  curl -fsS -H @- -X POST "$URL/indexes/problems/prune?olderThanHours=168"
 ```
 
-The response adds what was removed, for example `{"status":"ok","pruned":{"versions":12,"bytes":48213}}`. See [removing old versions](operations.md#removing-old-versions) before choosing an age.
+Send an empty body. `olderThanHours` is required and at least 1. Every version that was current at some point in this period stays, even if it was written much earlier. The response counts what was removed, for example `{"versions":12,"bytes":48213}`. See [removing old versions](operations.md#removing-old-versions) before choosing an age.
 
 ## Errors and retries
 

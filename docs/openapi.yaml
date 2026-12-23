@@ -463,35 +463,56 @@ paths:
       summary: Compact data files and refresh search indexes
       description: >-
         Requires the admin key. Also rebuilds full-text indexes from earlier releases
-        that omit long words. Previous table versions are retained unless
-        olderThanHours is set.
+        that omit long words. Previous table versions are retained.
+      parameters:
+        - $ref: '#/components/parameters/Index'
+      responses:
+        '200':
+          $ref: '#/components/responses/Ok'
+        '400':
+          $ref: '#/components/responses/Invalid'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '501':
+          $ref: '#/components/responses/UnsupportedStorage'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /indexes/{index}/prune:
+    post:
+      tags: [Indexes]
+      operationId: pruneIndex
+      summary: Remove old table versions and free their files
+      description: >-
+        Requires the admin key. Every version that was current at some point in the
+        period stays. Removed versions cannot be restored.
       parameters:
         - $ref: '#/components/parameters/Index'
         - name: olderThanHours
           in: query
-          description: >-
-            Also remove table versions older than this many hours. The current version
-            always stays. Removed versions cannot be restored.
+          required: true
+          description: Length of the period in hours.
           schema: {type: integer, minimum: 1, maximum: 4294967295}
           example: 168
       responses:
         '200':
-          description: Optimization finished
+          description: Old versions removed
           content:
             application/json:
               schema:
                 type: object
-                required: [status]
+                required: [versions, bytes]
                 properties:
-                  status: {type: string, const: ok}
-                  pruned:
-                    type: object
-                    description: Only present with olderThanHours.
-                    required: [versions, bytes]
-                    properties:
-                      versions: {type: integer, minimum: 0}
-                      bytes: {type: integer, minimum: 0}
-              example: {status: ok, pruned: {versions: 12, bytes: 48213}}
+                  versions: {type: integer, minimum: 0}
+                  bytes: {type: integer, minimum: 0}
+              example: {versions: 12, bytes: 48213}
         '400':
           $ref: '#/components/responses/Invalid'
         '401':

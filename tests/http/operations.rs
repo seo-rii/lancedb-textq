@@ -87,8 +87,8 @@ async fn malformed_requests_get_json_errors_with_stable_codes() {
     }
     let filter = json!({"filter":nested});
     let query = "/indexes/problems/documents/x?version=soon";
-    let prune = format!("{OPTIMIZE}?olderThanHours=0");
-    let typo = format!("{OPTIMIZE}?olderThan=5");
+    let recent = format!("{PRUNE}?olderThanHours=0");
+    let typo = format!("{PRUNE}?olderThan=5");
     let misspelled = json!({"queries":[{"index":"problems","filterr":{}}]});
     let position = json!({"queries":[{"index":"problems"},{"index":"problems","limit":0}]});
     for (method, path, body, status, code) in [
@@ -98,7 +98,8 @@ async fn malformed_requests_get_json_errors_with_stable_codes() {
         ("POST", "/multi-search", misspelled, 400, "invalid_request"),
         ("POST", "/multi-search", position, 400, "invalid_request"),
         ("DELETE", query, Value::Null, 400, "invalid_request"),
-        ("POST", &prune, Value::Null, 400, "invalid_request"),
+        ("POST", PRUNE, Value::Null, 400, "invalid_request"),
+        ("POST", &recent, Value::Null, 400, "invalid_request"),
         ("POST", &typo, Value::Null, 400, "invalid_request"),
         ("GET", "/indexes/none", Value::Null, 404, "index_not_found"),
         (
@@ -258,7 +259,7 @@ async fn other_instances_notice_a_dropped_and_recreated_index() {
 }
 
 #[tokio::test]
-async fn optimize_prunes_only_on_request_and_keeps_recent_versions() {
+async fn pruning_keeps_recent_versions() {
     let dir = TempDir::new().unwrap();
     let app = setup(&dir).await;
     for version in 1..=3 {
@@ -266,11 +267,9 @@ async fn optimize_prunes_only_on_request_and_keeps_recent_versions() {
         row["_version"] = json!(version);
         post(&app, DOCUMENTS, ADMIN, json!({"documents":[row]})).await;
     }
-    let plain = post(&app, OPTIMIZE, ADMIN, Value::Null).await;
-    assert_eq!(plain, json!({"status":"ok"}));
-    let path = format!("{OPTIMIZE}?olderThanHours=1");
+    let path = format!("{PRUNE}?olderThanHours=1");
     let pruned = post(&app, &path, ADMIN, Value::Null).await;
-    assert_eq!(pruned["pruned"], json!({"versions":0,"bytes":0}));
+    assert_eq!(pruned, json!({"versions":0,"bytes":0}));
     assert_hits(
         &post(&app, SEARCH, PUBLIC, json!({"q":"graph"})).await,
         1,

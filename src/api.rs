@@ -1,7 +1,7 @@
 //! HTTP handlers. [`crate::request`] has already authenticated and admitted them.
 use std::{
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
@@ -21,7 +21,7 @@ use crate::{
     metrics::Metrics,
     model::{Config, Deletion, Documents, MultiSearch, Search, Tombstone, WriteStats},
     request::Lanes,
-    store::{Stats, Store},
+    store::{Pruned, Stats, Store},
 };
 
 const READY_TTL: Duration = Duration::from_secs(5);
@@ -253,30 +253,37 @@ pub(crate) async fn remove_batch(
     Ok(Json(collection.delete_many(documents).await?))
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct Maintenance {
-    older_than_hours: Option<u32>,
-}
-
 pub(crate) async fn optimize(
     State(app): State<Shared>,
     Extension(who): Extension<Principal>,
     Route(index): Route<String>,
-    Options(options): Options<Maintenance>,
 ) -> Result<Json<Value>> {
     who.admin()?;
-    let keep = match options.older_than_hours {
-        // A search pins a version. Never remove one that can still be in use.
-        Some(0) => return Err(Error::bad("olderThanHours must be at least 1")),
-        hours => hours.map(|hours| lancedb::table::Duration::hours(hours.into())),
-    };
-    let collection = app.store.writable(&index).await?;
-    let mut body = json!({"status": "ok"});
-    if let Some(pruned) = collection.optimize(keep).await? {
-        body["pruned"] = json!(pruned);
+    app.store.writable(&index).await?.optimize().await?;
+    Ok(Json(json!({"status": "ok"})))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Retention {
+    older_than_hours: u32,
+}
+
+pub(crate) async fn prune(
+    State(app): State<Shared>,
+    Extension(who): Extension<Principal>,
+    Route(index): Route<String>,
+    Options(options): Options<Retention>,
+) -> Result<Json<Pruned>> {
+    who.admin()?;
+    // A search pins a version. Never remove one that can still be in use.
+    if options.older_than_hours == 0 {
+        return Err(Error::bad("olderThanHours must be at least 1"));
     }
-    Ok(Json(body))
+    let age = Duration::from_secs(3600 * u64::from(options.older_than_hours));
+    let since = SystemTime::now().checked_sub(age).unwrap_or(UNIX_EPOCH);
+    let collection = app.store.writable(&index).await?;
+    Ok(Json(collection.prune(since).await?))
 }
 
 pub(crate) async fn search(
