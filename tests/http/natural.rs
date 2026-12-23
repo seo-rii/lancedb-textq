@@ -690,6 +690,48 @@ async fn korean_morphology_with_natural_rules_preserves_symbols_and_inflected_te
 }
 
 #[tokio::test]
+async fn a_profile_filter_that_no_longer_fits_blames_the_server() {
+    let dir = TempDir::new().unwrap();
+    let profile = json!({"rules":{"filters":[
+        {"phrase":"cheap","filter":{"field":"price","op":"lt","value":10}}
+    ]}});
+    let app = profiled(&dir, profile, None, CacheConfig::default()).await;
+    request(&app, "POST", "/indexes", ADMIN, config(), 201).await;
+    let body = json!({"q":"cheap oak","natural":{}});
+    let error = request(&app, "POST", SEARCH, PUBLIC, body, 503).await;
+    assert_eq!(error["code"], "server_misconfigured");
+    post(&app, SEARCH, PUBLIC, json!({"q":"oak","natural":{}})).await;
+}
+
+#[tokio::test]
+async fn auto_recognizes_words_and_initials_despite_punctuation() {
+    let dir = TempDir::new().unwrap();
+    let (url, _, handle) = provider().await;
+    let app = profiled(&dir, provider_profile(), Some(&url), CacheConfig::default()).await;
+    request(&app, "POST", "/indexes", ADMIN, vector_config(), 201).await;
+    post(
+        &app,
+        DOCUMENTS,
+        WRITER,
+        json!({"documents":[vdoc("a", 1, "river", [1., 0.])]}),
+    )
+    .await;
+    for (q, expected) in [
+        ("forest", "used"),
+        ("forest?", "used"),
+        ("\"forest\"", "used"),
+        ("ㄳ", "skipped"),
+        ("404?", "skipped"),
+        ("node.js", "skipped"),
+    ] {
+        let body = json!({"q":q,"natural":{"hybrid":{"when":"auto"}}});
+        let page = post(&app, SEARCH, PUBLIC, body).await;
+        assert_eq!(page["semantic"], expected, "{q}");
+    }
+    handle.abort();
+}
+
+#[tokio::test]
 async fn auto_pins_the_original_title_and_no_provider_call_discloses_hidden_rows() {
     let dir = TempDir::new().unwrap();
     let (url, state, handle) = provider().await;

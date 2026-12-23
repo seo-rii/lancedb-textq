@@ -30,7 +30,7 @@ fn number<T: std::str::FromStr>(name: &str, default: T) -> anyhow::Result<T> {
 fn main() -> anyhow::Result<()> {
     let mut args = env::args().skip(1);
     match (args.next().as_deref(), args.next()) {
-        (None, _) => serve(),
+        (None, _) => runtime()?.block_on(serve()),
         (Some("healthcheck"), None) => healthcheck(),
         _ => bail!("usage: lancedb-textq [healthcheck]"),
     }
@@ -50,7 +50,17 @@ fn healthcheck() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[tokio::main]
+/// Planning a long query recurses deeply, most of all in a debug build. The memory is only
+/// reserved until a thread uses it.
+const THREAD_STACK: usize = 8 << 20;
+
+fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(THREAD_STACK)
+        .enable_all()
+        .build()
+}
+
 async fn serve() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(

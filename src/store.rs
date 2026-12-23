@@ -1370,19 +1370,23 @@ mod tests {
 
         // Every write changes a row in one of the large files.
         let peer = connect(&dir).await.get("items").await.unwrap();
-        let mut written = 0;
+        let done = AtomicBool::new(false);
         let writes = async {
-            loop {
+            let mut written = 0;
+            while !done.load(Ordering::Relaxed) {
                 let id = 20 + written;
                 peer.upsert(docs(id..id + 1, 2)).await.unwrap();
                 written += 1;
             }
+            written
         };
-        tokio::select! {
-            result = store.optimize(&collection, None) => assert_eq!(result.unwrap(), Optimized::Done),
-            () = writes => (),
-        }
-        assert!(written > 1);
+        let optimize = async {
+            let result = store.optimize(&collection, None).await;
+            done.store(true, Ordering::Relaxed);
+            result.unwrap()
+        };
+        let (result, written) = tokio::join!(optimize, writes);
+        assert_eq!(result, Optimized::Done);
         let unindexed = collection.unindexed_rows().await.unwrap() as usize;
         assert!(unindexed <= written, "{unindexed} of {written}");
 

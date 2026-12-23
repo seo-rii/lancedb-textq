@@ -232,7 +232,7 @@ For a simple `q`, explicit sort terms take precedence. Ties use the following or
 2. An entire `substring` field equal to the normalized query.
 3. A `substring` field containing every whitespace-separated term in any order. The terms must occur in the same field.
 4. A match using Korean spacing or initials, when enabled.
-5. A `fulltext` match in descending BM25 score. One field must match every term.
+5. A `fulltext` match in descending BM25 score. One field must match every term. If several do, the highest score counts.
 
 Remaining ties use the string form of the primary key in ascending order. An empty query also uses this order unless you supply a sort.
 
@@ -245,7 +245,7 @@ Full-text fields treat each query term in one of these ways.
 
 - **Words** go through the field's tokenizer.
 - **Terms with symbols inside**, such as `C++`, `A+B` or `node.js`, must appear unchanged in the field. `C++ search` requires both the literal `c++` and the word `search`. A query without any plain word has no BM25 score.
-- **Quotes, surrounding brackets and sentence punctuation** at the ends of a term are ignored, so `"graph" search?` finds `graph search`. A term made only of punctuation is skipped unless the whole query is punctuation.
+- **Quotes, surrounding brackets and sentence punctuation** at the ends of a term are ignored, so `"graph" search?` finds `graph search`. A term made only of punctuation is skipped, and so is a lone symbol that joins words, such as the `-` in `cats - dogs`, or `&`, `/` or `·`. If the whole query consists of such terms, TextQ searches for them as typed. Operators such as `+` and `==` count as terms with symbols.
 - **Words without tokens** are skipped. `ko-dic` removes particles such as `에서` when they stand alone.
 - **A query of Korean initials** is matched as literal text.
 
@@ -277,8 +277,8 @@ Each node has one form. Use a nonempty `and` or `or` array, a single child under
 
 | Mode | Meaning after text normalization |
 | --- | --- |
-| `all` (default) | Every whitespace-separated term must match. Each term can match a different selected field using its configured search type. A term that every selected full-text field would [skip](#matching-and-ranking) must occur in a selected substring field, or a full-text field must match another term of the query. |
-| `any` | At least one such term must match. |
+| `all` (default) | Every whitespace-separated term must match. Each term can match a different selected field using its configured search type. A term that every selected full-text field would [skip](#matching-and-ranking) must occur in a selected substring field, or a full-text field must match another term of the query. `ko-dic` can split a word differently next to other words. A `ko-dic` field that matches the whole text therefore counts too. |
+| `any` | At least one such term must match. Full-text fields skip the same terms as above, unless nothing else is left. |
 | `phrase` | One field contains the whole text as a contiguous substring, including spaces and punctuation. |
 | `prefix` | One field starts with the whole text. This tests the beginning of the field. |
 | `exact` | One field equals the whole text. |

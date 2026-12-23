@@ -15,9 +15,9 @@ use lancedb::{
 
 use super::{
     column,
-    plan::{Plan, any},
+    plan::{Plan, join},
     spelling::word_matches,
-    window::{Evidence, Rank, Window, check_candidate_limit},
+    window::{Evidence, Last, Rank, Window, check_candidate_limit},
 };
 use crate::{
     columns,
@@ -35,10 +35,20 @@ pub(super) enum Source<'a> {
     Substring(&'a Plan<'a>),
     Unscored(Rank),
     Fulltext,
+    /// Another full-text field of the same term. A row keeps its best score.
+    FulltextAgain,
     ScopedSpelling(&'a Plan<'a>, &'a str),
 }
 
 impl<'a> Source<'a> {
+    fn fulltext(first: bool) -> Self {
+        if first {
+            Self::Fulltext
+        } else {
+            Self::FulltextAgain
+        }
+    }
+
     /// Text to compare with the query after the scan.
     fn columns(self) -> &'a [String] {
         match self {
@@ -58,13 +68,15 @@ struct Started<'a> {
     rest: SendableRecordBatchStream,
 }
 
-fn fulltext(q: &str, columns: &[String], distance: u32) -> Result<FullTextSearchQuery> {
+// One field per query. If a query names several, Lance scores rows that are not indexed
+// yet on a scale of their own.
+fn fulltext(q: &str, column: &str, distance: u32) -> Result<FullTextSearchQuery> {
     let terms = MatchQuery::new(q.to_owned())
         .with_operator(Operator::And)
         .with_fuzziness(Some(distance))
         .with_max_expansions(MAX_EXPANSIONS);
     FullTextSearchQuery::new_query(terms.into())
-        .with_columns(columns)
+        .with_column(column.to_owned())
         .map_err(Error::internal)
 }
 
@@ -73,7 +85,9 @@ pub(super) enum Collector<'a> {
     Concept(&'a mut (dyn FnMut(u64, Rank, f32) -> Result<()> + Send)),
     Leaf {
         rows: &'a mut HashMap<u64, Evidence>,
-        bit: u16,
+        scan: usize,
+        /// The clauses that a match satisfies.
+        bits: u16,
         score: bool,
     },
 }
@@ -105,22 +119,37 @@ impl Collector<'_> {
             ),
             Self::Leaf {
                 rows,
-                bit,
+                scan,
+                bits,
                 score: scoring,
             } => {
                 check_candidate_limit(rows, row)?;
                 let item = rows.entry(row).or_default();
-                if rank == Rank::Fulltext {
-                    item.fulltext |= *bit;
+                let fulltext = rank == Rank::Fulltext;
+                if fulltext {
+                    item.fulltext |= *bits;
                 }
                 // An indexed term may match through both substring and full-text
                 // scans. The higher-priority substring scan always runs first.
-                if item.mask & *bit == 0 {
-                    item.mask |= *bit;
-                    if *scoring {
-                        item.rank = item.rank.min(rank);
-                        item.score += score;
-                    }
+                let missing = *bits & !item.mask;
+                item.mask |= *bits;
+                if !*scoring {
+                    return Ok(false);
+                }
+                if missing != 0 {
+                    // Words that matched on their own already have their score.
+                    let share = missing.count_ones() as f32 / bits.count_ones() as f32;
+                    item.rank = item.rank.min(rank);
+                    item.last = fulltext.then_some(Last {
+                        scan: *scan,
+                        before: item.score,
+                        share,
+                    });
+                    item.score += score * share;
+                } else if let Some(last) = &item.last
+                    && last.scan == *scan
+                {
+                    item.score = item.score.max(last.before + score * last.share);
                 }
                 Ok(false)
             }
@@ -156,7 +185,10 @@ impl Collector<'_> {
         if source.numbered() {
             names.push(columns::NUMBER);
         }
-        if matches!(source, Source::Fulltext | Source::ScopedSpelling(..)) {
+        if matches!(
+            source,
+            Source::Fulltext | Source::FulltextAgain | Source::ScopedSpelling(..)
+        ) {
             names.push(columns::SCORE);
             // The SDK sets a top-10 default for FTS. We need every eligible
             // score to compute exact totals, custom sorts and stable tie breaks.
@@ -184,6 +216,9 @@ impl Collector<'_> {
             Self::Page(w) => (w.sorted, w.facets.columns().len() != 0),
             Self::Leaf { .. } | Self::Concept(_) => (false, false),
         };
+        if let (Self::Page(window), Source::FulltextAgain) = (&mut *self, source) {
+            window.repeats = true;
+        }
         let columns = source.columns();
         let numbered = source.numbered();
         let mut accepted = Vec::new();
@@ -198,7 +233,7 @@ impl Collector<'_> {
             let sort_data = sorted
                 .then(|| column::<StringArray>(&batch, columns::SORT))
                 .transpose()?;
-            let scores = matches!(source, Source::Fulltext)
+            let scores = matches!(source, Source::Fulltext | Source::FulltextAgain)
                 .then(|| column::<Float32Array>(&batch, columns::SCORE))
                 .transpose()?;
             let numbers = numbered
@@ -211,7 +246,7 @@ impl Collector<'_> {
             for i in 0..batch.num_rows() {
                 let rank = match source {
                     Source::Unscored(rank) => rank,
-                    Source::Fulltext => Rank::Fulltext,
+                    Source::Fulltext | Source::FulltextAgain => Rank::Fulltext,
                     Source::ScopedSpelling(_, word) => {
                         if !texts.iter().any(|t| word_matches(t.value(i), word)) {
                             continue;
@@ -270,41 +305,29 @@ impl Collector<'_> {
             return Ok(scans);
         }
         let words = plan.words.join(" ");
-        if plan.symbols.is_empty() {
-            let columns: Vec<_> = plan.bodies.iter().map(|b| b.column.clone()).collect();
-            let query = base
-                .clone()
-                .full_text_search(fulltext(&words, &columns, 0)?);
-            scans.push((query, Source::Fulltext));
-            return Ok(scans);
-        }
         let mut literal = Vec::new();
         for body in &plan.bodies {
             let symbols = plan
                 .symbols
                 .iter()
                 .map(|symbol| contains(col(&body.column), lit((*symbol).to_owned())))
-                .reduce(DfExpr::and)
-                .expect("symbols checked");
-            // The tokenizer drops a particle on its own. Requiring it would discard
-            // every row that contains the symbols.
-            if !plan
-                .words
-                .iter()
-                .any(|word| text::has_tokens(body.tokenizer, word))
-            {
-                literal.push(symbols);
-                continue;
+                .collect();
+            let symbols = join(symbols, DfExpr::and);
+            let mut query = base.clone();
+            if let Some(symbols) = symbols {
+                // The tokenizer drops a particle on its own. Requiring it would discard
+                // every row that contains the symbols.
+                let tokens = |word: &&str| text::has_tokens(body.tokenizer, word);
+                if !plan.words.iter().any(tokens) {
+                    literal.push(symbols);
+                    continue;
+                }
+                query = query.only_if(expr_to_sql_string(&symbols)?);
             }
-            let column = std::slice::from_ref(&body.column);
-            let query = base
-                .clone()
-                .only_if(expr_to_sql_string(&symbols)?)
-                .full_text_search(fulltext(&words, column, 0)?);
-            // A row that matches in several fields keeps its first score.
-            scans.push((query, Source::Fulltext));
+            let query = query.full_text_search(fulltext(&words, &body.column, 0)?);
+            scans.push((query, Source::fulltext(scans.is_empty())));
         }
-        if let Some(condition) = any(literal) {
+        if let Some(condition) = join(literal, DfExpr::or) {
             scans.push((
                 base.clone().only_if(expr_to_sql_string(&condition)?),
                 Source::Unscored(Rank::Fulltext),
@@ -350,21 +373,20 @@ impl Collector<'_> {
         let Some(word) = plan.correctable else {
             return Ok(());
         };
-        let spelling = columns::SPELLING.to_owned();
-        let mut fields: Vec<_> = plan.bodies.iter().map(|b| b.column.clone()).collect();
+        let mut fields: Vec<_> = plan.bodies.iter().map(|b| b.column.as_str()).collect();
         if plan.all_substrings && !plan.substrings.is_empty() {
-            fields.push(spelling.clone());
+            fields.push(columns::SPELLING);
         }
         let mut scans = Vec::new();
-        if !fields.is_empty() {
-            let correction = base.clone().full_text_search(fulltext(word, &fields, 1)?);
-            scans.push((correction, Source::Fulltext));
+        for field in fields {
+            let correction = base.clone().full_text_search(fulltext(word, field, 1)?);
+            scans.push((correction, Source::fulltext(scans.is_empty())));
         }
         if !plan.all_substrings && !plan.substrings.is_empty() {
             // The one spelling column is shared by all substring fields. Verify
             // restricted candidates against selected words and never rank by the
             // shared score.
-            let candidates = base.full_text_search(fulltext(word, &[spelling], 1)?);
+            let candidates = base.full_text_search(fulltext(word, columns::SPELLING, 1)?);
             scans.push((candidates, Source::ScopedSpelling(plan, word)));
         }
         self.scan_all(scans).await
