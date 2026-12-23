@@ -195,7 +195,8 @@ paths:
       summary: Permanently remove an index
       description: >-
         Requires the admin key. Removes documents, deletion records and history
-        without confirmation. It cannot be undone.
+        without confirmation. It cannot be undone. Fails with code busy while
+        another server is optimizing the index.
       parameters:
         - $ref: '#/components/parameters/Index'
       responses:

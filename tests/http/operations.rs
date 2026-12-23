@@ -383,6 +383,11 @@ async fn optimize_can_wait_for_enough_changes_and_for_other_servers() {
     assert_eq!(optimize("?minUnindexedRows=2").await, "skipped");
     assert_eq!(optimize("").await, "ok");
     assert_eq!(unindexed().await, 0);
+    // What it still commits must not reach an index that replaces this one.
+    let index = "/indexes/problems";
+    let error = request(&app, "DELETE", index, ADMIN, Value::Null, 503).await;
+    assert_eq!(error["code"], "busy");
+    request(&app, "GET", index, ADMIN, Value::Null, 200).await;
     assert!(lease.exists());
     fs::remove_file(&lease).unwrap();
 
@@ -395,6 +400,8 @@ async fn optimize_can_wait_for_enough_changes_and_for_other_servers() {
         let path = format!("{OPTIMIZE}{query}");
         request(&app, "POST", &path, ADMIN, Value::Null, 400).await;
     }
+    request(&app, "DELETE", index, ADMIN, Value::Null, 200).await;
+    assert!(!lease.exists());
 }
 
 #[tokio::test]

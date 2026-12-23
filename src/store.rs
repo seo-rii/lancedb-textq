@@ -215,9 +215,12 @@ impl Store {
             )),
             None => None,
         };
-        self.db
-            .drop_table(format!("{TABLE_PREFIX}{name}"), &[])
-            .await?;
+        // An optimization elsewhere would commit the old data into a new index.
+        let Some(lease) = self.storage.lease(name).await? else {
+            return Err(Error::optimizing());
+        };
+        let table = format!("{TABLE_PREFIX}{name}");
+        lease.hold(self.db.drop_table(table, &[])).await?;
         if let Some(collection) = &open {
             self.forget(name, collection).await;
         }

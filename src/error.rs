@@ -89,6 +89,14 @@ impl Error {
         )
     }
 
+    pub fn optimizing() -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "busy",
+            "another server is optimizing this index, retry later",
+        )
+    }
+
     pub fn initializing() -> Self {
         Self::new(
             StatusCode::SERVICE_UNAVAILABLE,
