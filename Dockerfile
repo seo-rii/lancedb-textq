@@ -12,10 +12,13 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY src src
 ARG CARGO_BUILD_JOBS=4
+# Both mounts stay out of the image. The second one keeps compiled dependencies. Cargo
+# compares file times, so touch the sources in case another checkout was built later.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    cargo build --locked --release --jobs "$CARGO_BUILD_JOBS" \
-    && install -m 755 target/release/lancedb-textq /usr/local/bin/lancedb-textq \
-    && rm -rf target
+    --mount=type=cache,target=/build/target,sharing=locked \
+    touch src/lib.rs src/main.rs \
+    && cargo build --locked --release --jobs "$CARGO_BUILD_JOBS" \
+    && install -m 755 target/release/lancedb-textq /usr/local/bin/lancedb-textq
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3 libstdc++6 \
@@ -29,4 +32,6 @@ LABEL org.opencontainers.image.licenses="MIT" \
 ENV TEXTQ_URI=/data LANCE_LANGUAGE_MODEL_HOME=/opt/textq/models PORT=8080
 USER 10001:10001
 EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --start-interval=1s \
+    CMD ["/usr/local/bin/lancedb-textq", "healthcheck"]
 ENTRYPOINT ["/usr/local/bin/lancedb-textq"]
