@@ -186,7 +186,7 @@ The default build includes GCS and S3 support. For local storage only, use `carg
 
 On Ctrl+C or `SIGTERM`, TextQ stops accepting connections and finishes the requests in progress. It then waits for writes whose clients have already disconnected. After `TEXTQ_SHUTDOWN_TIMEOUT_SECONDS`, 25 by default, it exits even if some work is unfinished and logs a warning.
 
-Give the platform more time than this setting before it kills the process. The Compose file allows 30 seconds, which is also the Kubernetes default. Cloud Run allows only 10 seconds, so set the variable to `8` there. A write that was cut off is safe to repeat with the same versions. A [background optimization](#optimizing-indexes) is cut off without harm and starts again later.
+Give the platform more time than this setting before it kills the process. The Compose file allows 30 seconds, which is also the Kubernetes default. Cloud Run allows only 10 seconds, so set the variable to `8` there. A write that was cut off is safe to repeat with the same versions. A [background optimization](#optimizing-indexes) can also be cut off without harm. It starts over after a later write.
 
 ### Embedding TextQ in a Rust application
 
