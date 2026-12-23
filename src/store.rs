@@ -886,6 +886,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_recreated_index_shares_no_cached_transactions_with_the_old_one() {
+        let dir = TempDir::new().unwrap();
+        let store = connect(&dir).await;
+        let peer = connect(&dir).await;
+        let create = async |store: &Store| {
+            let config = json!({
+                "name":"items", "searchableAttributes":[{"field":"body","type":"fulltext"}]
+            });
+            let config = serde_json::from_value(config).unwrap();
+            store.create(config).await.unwrap();
+            let index = store.get("items").await.unwrap();
+            for id in 0..20 {
+                index.delete(id.to_string(), 1).await.unwrap();
+            }
+            index
+        };
+        let last = async |index: &Collection| {
+            let table = index.current().await.unwrap();
+            let dataset = table.dataset().unwrap().get().await.unwrap();
+            let transaction = dataset.read_transaction().await.unwrap().unwrap();
+            (dataset.manifest().version, transaction.uuid)
+        };
+        let old = create(&store).await;
+        let before = last(&old).await;
+        peer.drop_index("items").await.unwrap();
+        let expected = last(&*create(&peer).await).await;
+        assert_eq!(before.0, expected.0);
+        assert!(old.current().await.is_err());
+        let new = store.get("items").await.unwrap();
+        assert_eq!(last(&new).await, expected);
+    }
+
+    #[tokio::test]
     async fn optimize_replaces_indexes_that_drop_long_words() {
         let dir = TempDir::new().unwrap();
         let collection = legacy_table(&dir, 1).await;
