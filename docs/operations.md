@@ -27,6 +27,7 @@ TextQ reads its configuration at startup. Apply changes by restarting the binary
 | `TEXTQ_ENCRYPTION_KEY` or `TEXTQ_ENCRYPTION_KEY_FILE` | Unset | Enable encryption of LanceDB object contents with a key supplied directly or in a file. |
 | `TEXTQ_REDIS_ENCRYPTION_KEY` or `TEXTQ_REDIS_ENCRYPTION_KEY_FILE` | Unset | Override the key used to derive Redis cache keys. Can be set independently of storage encryption. |
 | `TEXTQ_CACHE_MEMORY_MIB` | `16` | Per-process result cache budget in MiB (0–4096). Set to `0` to disable the memory cache. |
+| `TEXTQ_FILE_CACHE_MEMORY_MIB` | `64` | Per-process memory in MiB (0–4096) for [parts of index files](#file-cache) read from an object store. Set to `0` to disable it. |
 | `TEXTQ_REDIS_URL` | Unset | Optional shared Redis or Valkey endpoint. Use `rediss://` for TLS with certificate verification or `redis://` for plaintext. |
 | `TEXTQ_CACHE_TTL_SECONDS` | `60` | Entry lifetime in seconds (1–86400) from insertion into each cache. |
 | `TEXTQ_REDIS_TIMEOUT_MS` | `100` | Timeout in milliseconds per Redis operation (1–10000). |
@@ -122,6 +123,12 @@ Redis values are always encrypted. TextQ derives separate keys for hashing cache
 3. `TEXTQ_MASTER_KEY`.
 
 Use the same database URI, Redis endpoint and effective cache secret across replicas. Changing that secret starts a fresh cache namespace. Old entries remain until eviction or expiry. To rotate just the cache secret, change the Redis override on all replicas and restart them. Protect the connection and inject any URL containing credentials through a secret manager.
+
+#### File cache
+
+The result cache helps only if somebody repeats a search on an unchanged index. For all other searches, TextQ keeps the parts of index files that it has read from GCS, S3 or another object store in memory. These files never change, so entries stay valid after a write and do not expire. Each search still looks up the latest version. TextQ does not use this cache for a local directory, because the operating system already caches those files.
+
+In a local test with 10,000 documents and 30 ms per storage request, searches for one new word took 108 ms instead of 204 ms. Adjust `TEXTQ_FILE_CACHE_MEMORY_MIB` to your indexes and to the memory of the server. If the `storage` count of `textq_file_reads_total` keeps growing as fast as the `memory` count while nobody writes, a larger cache can help. With storage encryption, the cache holds decrypted data in the memory of the process.
 
 #### Connecting Redis or Valkey
 
@@ -372,6 +379,7 @@ For a storage-level backup, pause all writers and maintenance, then snapshot the
 | --- | --- |
 | `textq_request_duration_seconds` | Histogram by `method`, `route` and `status`. Its `_count` series gives the number of requests. |
 | `textq_result_pages_total` | Result pages by `cache` outcome, `memory`, `redis`, `miss` or `bypass`. |
+| `textq_file_reads_total` | Reads of index files in an object store by `source`, `memory` for the [file cache](#file-cache) or `storage`. |
 | `textq_automatic_optimizations_total` | Background [optimizations](#optimizing-indexes) by `outcome`, `ok` or `failed`. |
 | `textq_optimization_tasks_total` | Requests to [Cloud Tasks](#starting-optimization-from-cloud-tasks) by `outcome`, `ok` or `failed`. |
 | `textq_active_requests` | Requests in progress by `lane`, `reader` or `trusted`. Each lane has [16 slots](api.md#concurrency-and-timeouts). |

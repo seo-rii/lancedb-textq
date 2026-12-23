@@ -27,6 +27,7 @@ TextQ는 시작할 때 환경 설정을 읽습니다. 설정을 바꾸면 새 �
 | `TEXTQ_ENCRYPTION_KEY` 또는 `TEXTQ_ENCRYPTION_KEY_FILE` | 미설정 | 키를 직접 지정하거나 파일로 전달해 LanceDB 객체 내용의 암호화를 켭니다. |
 | `TEXTQ_REDIS_ENCRYPTION_KEY` 또는 `TEXTQ_REDIS_ENCRYPTION_KEY_FILE` | 미설정 | Redis 캐시에 사용할 키를 파생하는 전용 키입니다. 저장소 암호화와 별도로 설정할 수 있습니다. |
 | `TEXTQ_CACHE_MEMORY_MIB` | `16` | 프로세스별 검색 결과 캐시에 할당할 메모리(0~4096 MiB)입니다. `0`으로 설정하면 메모리 캐시를 끕니다. |
+| `TEXTQ_FILE_CACHE_MEMORY_MIB` | `64` | 객체 저장소에서 읽은 [인덱스 파일 일부](#파일-캐시)를 보관할 프로세스별 메모리(0~4096 MiB)입니다. `0`으로 설정하면 끕니다. |
 | `TEXTQ_REDIS_URL` | 미설정 | 선택 사항인 Redis 또는 Valkey 공유 캐시의 주소입니다. 인증서를 검증하는 TLS 연결에는 `rediss://`, 평문 연결에는 `redis://`를 사용합니다. |
 | `TEXTQ_CACHE_TTL_SECONDS` | `60` | 각 캐시에 결과를 저장한 시점부터 만료까지 걸리는 시간(1~86400초)입니다. |
 | `TEXTQ_REDIS_TIMEOUT_MS` | `100` | Redis 작업 한 번당 시간 제한(1~10000밀리초)입니다. |
@@ -122,6 +123,12 @@ Redis에 저장하는 값은 항상 암호화합니다. TextQ는 캐시 식별�
 3. `TEXTQ_MASTER_KEY`
 
 여러 서버에서 결과를 공유하려면 데이터베이스 URI, Redis 주소와 실제로 선택되는 키가 같아야 합니다. 선택된 키가 바뀌면 새 캐시 네임스페이스를 사용합니다. 기존 항목은 제거되거나 만료될 때까지 남습니다. 캐시 키만 교체하려면 모든 서버에서 Redis 전용 키를 바꾸고 재시작하세요. 연결을 보호하고 인증 정보가 포함된 URL은 비밀 관리 도구로 주입하세요.
+
+#### 파일 캐시
+
+검색 결과 캐시는 인덱스가 그대로일 때 같은 검색을 반복해야 효과가 있습니다. 그 밖의 검색을 위해 TextQ는 GCS, S3 등 객체 저장소에서 읽은 인덱스 파일의 일부를 메모리에 보관합니다. 이 파일들은 바뀌지 않으므로 문서를 저장한 뒤에도 그대로 쓸 수 있고 만료되지 않습니다. 검색할 때마다 최신 버전은 계속 확인합니다. 로컬 디렉터리는 운영체제가 이미 파일을 캐시하므로 이 캐시를 쓰지 않습니다.
+
+문서 10,000개를 넣고 저장소 요청마다 30ms가 걸리게 한 로컬 테스트에서, 처음 찾는 단어 하나를 검색하는 시간이 204ms에서 108ms로 줄었습니다. `TEXTQ_FILE_CACHE_MEMORY_MIB`는 인덱스 크기와 서버 메모리에 맞게 조정하세요. 문서를 저장하지 않는데도 `textq_file_reads_total`의 `storage` 값이 `memory` 값만큼 빠르게 늘면 캐시를 키우는 것이 도움이 될 수 있습니다. 저장 데이터를 암호화해도 이 캐시는 복호화한 데이터를 프로세스 메모리에 보관합니다.
 
 #### Redis 또는 Valkey 연결하기
 
@@ -372,6 +379,7 @@ printf 'Authorization: Bearer %s\n' "$TEXTQ_MASTER_KEY" |
 | --- | --- |
 | `textq_request_duration_seconds` | `method`, `route`, `status`별 처리 시간 히스토그램입니다. `_count` 값이 요청 수입니다. |
 | `textq_result_pages_total` | `cache`별 결과 페이지 수입니다. 값은 `memory`, `redis`, `miss`, `bypass` 중 하나입니다. |
+| `textq_file_reads_total` | 객체 저장소의 인덱스 파일을 읽은 횟수입니다. `source`가 `memory`면 [파일 캐시](#파일-캐시), `storage`면 저장소에서 읽었습니다. |
 | `textq_automatic_optimizations_total` | `outcome`별 백그라운드 [최적화](#인덱스-최적화) 횟수입니다. 값은 `ok` 또는 `failed`입니다. |
 | `textq_optimization_tasks_total` | `outcome`별 [Cloud Tasks](#cloud-tasks로-최적화-시작하기) 요청 횟수입니다. 값은 `ok` 또는 `failed`입니다. |
 | `textq_active_requests` | `lane`별로 처리 중인 요청 수입니다. `reader`는 검색 키, `trusted`는 쓰기 키와 관리자 키입니다. 각각 [슬롯 16개](api.ko.md#동시-처리와-시간-제한)를 사용합니다. |

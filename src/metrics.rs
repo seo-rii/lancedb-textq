@@ -67,7 +67,7 @@ impl Metrics {
         *lock(&self.optimization_tasks).entry(outcome).or_default() += 1;
     }
 
-    pub fn render(&self, lanes: &Lanes) -> String {
+    pub fn render(&self, lanes: &Lanes, file_reads: [(&'static str, u64); 2]) -> String {
         let mut out = String::from(
             "# HELP textq_request_duration_seconds Time from request headers to response headers.\n\
              # TYPE textq_request_duration_seconds histogram\n",
@@ -93,6 +93,13 @@ impl Metrics {
                 out,
                 "textq_result_pages_total{{cache=\"{status}\"}} {count}"
             );
+        }
+        out.push_str(
+            "# HELP textq_file_reads_total Reads of table files in remote storage by source.\n\
+             # TYPE textq_file_reads_total counter\n",
+        );
+        for (source, count) in file_reads {
+            let _ = writeln!(out, "textq_file_reads_total{{source=\"{source}\"}} {count}");
         }
         out.push_str(
             "# HELP textq_automatic_optimizations_total Background optimizations by outcome.\n\
@@ -165,7 +172,7 @@ mod tests {
             metrics.request(labels, Duration::from_millis(milliseconds));
         }
         metrics.page("miss");
-        let text = metrics.render(&Lanes::default());
+        let text = metrics.render(&Lanes::default(), [("memory", 7), ("storage", 2)]);
         let labels = r#"{method="POST",route="/multi-search",status="200""#;
         for (le, count) in [
             ("0.005", 1),
@@ -179,6 +186,7 @@ mod tests {
             assert!(text.contains(&line), "{line}{text}");
         }
         assert!(text.contains("textq_result_pages_total{cache=\"miss\"} 1\n"));
+        assert!(text.contains("textq_file_reads_total{source=\"memory\"} 7\n"));
         assert!(text.contains("textq_active_requests{lane=\"trusted\"} 0\n"));
     }
 }

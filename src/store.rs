@@ -8,8 +8,9 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use arrow_array::{RecordBatchIterator, StringArray};
+use arrow_array::{RecordBatch, RecordBatchIterator, StringArray};
 use futures::TryStreamExt;
+use lance::Dataset;
 use lance_core::cache::CacheBackend;
 use lancedb::{
     Connection, Session, Table,
@@ -25,6 +26,7 @@ use crate::{
     document::{self, RawDocument, Row},
     encryption::{EncryptionConfig, Storage},
     error::{self, Error, Result},
+    file_cache::FileCache,
     index_cache::{IndexCache, IndexCaches},
     maintenance::Schedule,
     model::{self, Config, Tombstone, WriteStats},
@@ -35,27 +37,7 @@ use crate::{
 const TABLE_PREFIX: &str = "textq_";
 
 async fn connect(uri: &str, session: Arc<Session>) -> lancedb::Result<Connection> {
-    lancedb::connect(uri)
-        .session(session)
-        .read_consistency_interval(Duration::ZERO)
-        .execute()
-        .await
-}
-
-// Lance retries row conflicts itself. A concurrent schema/index change can
-// instead require planning the entire operation again on a fresh snapshot.
-async fn retry_conflicts<T, F: Future<Output = lancedb::Result<T>>>(
-    mut operation: impl FnMut() -> F,
-) -> lancedb::Result<T> {
-    for delay in [15, 40, 100, 250] {
-        match operation().await {
-            Err(e) if error::can_replan(&e) => {
-                tokio::time::sleep(jitter(Duration::from_millis(delay))).await;
-            }
-            result => return result,
-        }
-    }
-    operation().await
+    lancedb::connect(uri).session(session).execute().await
 }
 
 /// Spread retries over 50% to 150% of the delay. Writers that collided once would
@@ -111,6 +93,8 @@ pub struct Collection {
     pub config: Config,
     pub profile: Arc<Profile>,
     layout: Layout,
+    /// Stays on the revision that it last saw. Each check for a newer one lists the
+    /// versions in storage, so ask for it with `latest` or `current` where it matters.
     table: Table,
     cache: Arc<IndexCache>,
     writer: Mutex<()>,
@@ -167,15 +151,25 @@ impl Store {
         uri: &str,
         encryption: &EncryptionConfig,
         profiles: SearchProfiles,
+        file_cache_mib: u32,
     ) -> anyhow::Result<Self> {
         let caches = IndexCaches::new();
+        let mut storage = Storage::open(uri, encryption).await?;
+        storage.cache_files(file_cache_mib);
         Ok(Self {
             db: connect(uri, caches.open().1).await?,
             caches,
             profiles,
             open: RwLock::new(HashMap::new()),
-            storage: Storage::open(uri, encryption).await?,
+            storage,
         })
+    }
+
+    /// How many reads of table files came from memory and from storage.
+    pub fn file_reads(&self) -> [(&'static str, u64); 2] {
+        self.storage
+            .files()
+            .map_or_else(FileCache::disabled, FileCache::reads)
     }
 
     pub async fn create(&self, mut config: Config) -> Result<()> {
@@ -351,28 +345,54 @@ impl Collection {
         self.stale.load(Ordering::Acquire)
     }
 
-    /// Pin the latest revision. Another process can drop this index and create a
-    /// different one under its name, so confirm that it is still the same table.
-    async fn current(&self) -> Result<Table> {
-        let snapshot = match self.table.checkout_current().await {
-            Ok(snapshot) => snapshot,
-            Err(e) => {
-                if error::table_missing(&e) {
-                    self.stale.store(true, Ordering::Release);
-                }
-                return Err(e.into());
+    /// Move the handle to the latest revision. Another process can drop this index and
+    /// create a different one under its name, so confirm that it is still the same table.
+    /// The handle ignores lower versions, so it would never notice by itself.
+    async fn latest(&self) -> Result<&Table> {
+        let handle = self
+            .table
+            .dataset()
+            .ok_or_else(|| Error::internal("native table required"))?;
+        let mut dataset = Dataset::clone(&*handle.get().await?);
+        if let Err(e) = dataset.checkout_latest().await {
+            let e = lancedb::Error::from(e);
+            if error::table_missing(&e) {
+                self.stale.store(true, Ordering::Release);
             }
-        };
-        if snapshot.schema().await?.metadata() != &self.identity {
+            return Err(e.into());
+        }
+        if dataset.schema().metadata != self.identity {
             self.stale.store(true, Ordering::Release);
             return Err(Error::replaced());
         }
-        if let Some(dataset) = snapshot.dataset() {
-            let dataset = dataset.get().await?;
-            let followed = self.cache.follow(&dataset).await;
-            followed.map_err(lancedb::Error::from)?;
+        let followed = self.cache.follow(&dataset).await;
+        followed.map_err(lancedb::Error::from)?;
+        handle.update(dataset);
+        Ok(&self.table)
+    }
+
+    /// Pin the latest revision.
+    async fn current(&self) -> Result<Table> {
+        Ok(self.latest().await?.checkout_current().await?)
+    }
+
+    // Lance retries row conflicts itself. A concurrent schema/index change can
+    // instead require planning the entire operation again on a fresh snapshot.
+    async fn retry_conflicts<T, F: Future<Output = lancedb::Result<T>>>(
+        &self,
+        mut operation: impl FnMut() -> F,
+    ) -> Result<T> {
+        for delay in [15, 40, 100, 250] {
+            self.latest().await?;
+            match operation().await {
+                Err(e) if error::can_replan(&e) => {
+                    tokio::time::sleep(jitter(Duration::from_millis(delay))).await;
+                }
+                result => return Ok(result?),
+            }
         }
-        Ok(snapshot)
+        self.latest().await?;
+        Ok(operation().await?)
     }
 
     pub async fn snapshot(&self) -> Result<Table> {
@@ -420,7 +440,8 @@ impl Collection {
 
     async fn has_document_key(&self) -> Result<bool> {
         let table = self
-            .table
+            .latest()
+            .await?
             .as_native()
             .ok_or_else(|| Error::internal("native table required"))?;
         let manifest = table.manifest().await?;
@@ -439,7 +460,7 @@ impl Collection {
                 if self.has_document_key().await? {
                     return Ok::<(), Error>(());
                 }
-                let snapshot = self.table.checkout_current().await?;
+                let snapshot = self.current().await?;
                 let mut batches = snapshot
                     .query()
                     .select(Select::columns(&[DOC_KEY]))
@@ -460,7 +481,8 @@ impl Collection {
                         }
                     }
                 }
-                if let Err(e) = self.table.set_unenforced_primary_key([DOC_KEY]).await
+                let table = self.latest().await?;
+                if let Err(e) = table.set_unenforced_primary_key([DOC_KEY]).await
                     && !self.has_document_key().await?
                 {
                     return Err(e.into());
@@ -482,50 +504,57 @@ impl Collection {
         let upsert = rows.iter().any(|row| row.body.is_some());
         let mut batch = self.layout.batch(&self.config, &rows)?;
         drop(rows);
-        self.current().await?;
         if upsert && let Some(encoder) = self.profile.encoder(&self.config)? {
+            let snapshot = self.current().await?;
             // Only fully validated documents reach the provider. Don't hold the
             // writer lock while waiting for it. The merge below still arbitrates versions.
-            Box::pin(encoder.complete(&self.table, &self.config, &mut batch)).await?;
+            Box::pin(encoder.complete(&snapshot, &self.config, &mut batch)).await?;
         }
-        let _guard = self.writer.lock().await;
-        if self.is_stale() {
-            // This index was dropped while the write waited for the lock.
-            return Err(Error::replaced());
-        }
-        self.ensure_document_key().await?;
-        let stats = retry_conflicts(|| {
-            let reader =
-                RecordBatchIterator::new(std::iter::once(Ok(batch.clone())), batch.schema());
-            let mut merge = self.table.merge_insert(&[DOC_KEY]);
-            merge
-                .when_matched_update_all(Some("source.revision > target.revision".into()))
-                .when_not_matched_insert_all();
-            merge.execute(Box::new(reader))
-        })
-        .await?;
-        self.ensure_indexes().await?;
-        let applied = stats.num_inserted_rows + stats.num_updated_rows;
+        let applied = self.commit(batch).await?;
         Ok(WriteStats {
             applied,
             ignored: total.saturating_sub(applied),
         })
     }
 
+    /// Merge prepared rows and count those that were newer than the stored ones.
+    async fn commit(&self, batch: RecordBatch) -> Result<u64> {
+        let _guard = self.writer.lock().await;
+        if self.is_stale() {
+            // This index was dropped while the write waited for the lock.
+            return Err(Error::replaced());
+        }
+        self.ensure_document_key().await?;
+        let stats = self
+            .retry_conflicts(|| {
+                let reader =
+                    RecordBatchIterator::new(std::iter::once(Ok(batch.clone())), batch.schema());
+                let mut merge = self.table.merge_insert(&[DOC_KEY]);
+                merge
+                    .when_matched_update_all(Some("source.revision > target.revision".into()))
+                    .when_not_matched_insert_all();
+                merge.execute(Box::new(reader))
+            })
+            .await?;
+        self.ensure_indexes().await?;
+        Ok(stats.num_inserted_rows + stats.num_updated_rows)
+    }
+
     async fn build_index(&self, column: &str, index: &Index, replace: bool) -> Result<()> {
-        let result = retry_conflicts(|| {
-            self.table
-                .create_index(&[column], index.clone())
-                .replace(replace)
-                .execute()
-        })
-        .await;
+        let result = self
+            .retry_conflicts(|| {
+                self.table
+                    .create_index(&[column], index.clone())
+                    .replace(replace)
+                    .execute()
+            })
+            .await;
         if let Err(e) = result {
             // A peer can finish any of the remaining indexes while this process
             // builds one. Confirm the type before reuse.
-            let current = self.table.list_indices().await?;
+            let current = self.latest().await?.list_indices().await?;
             if find(&current, column, index).is_none_or(|found| replace && outdated(found, index)) {
-                return Err(e.into());
+                return Err(e);
             }
         }
         Ok(())
@@ -542,7 +571,7 @@ impl Collection {
     }
 
     async fn build_missing(&self, indexes: Vec<(String, Index)>) -> Result<()> {
-        let current = self.table.list_indices().await?;
+        let current = self.latest().await?.list_indices().await?;
         for (column, index) in indexes {
             if find(&current, &column, &index).is_none() {
                 self.build_index(&column, &index, false).await?;
@@ -554,16 +583,18 @@ impl Collection {
     // Compaction moves rows. Lance then updates a label list one distinct value at a
     // time, which takes far longer than building it again.
     async fn drop_label_lists(&self) -> Result<()> {
-        for found in self.table.list_indices().await? {
+        for found in self.latest().await?.list_indices().await? {
             if found.index_type != IndexType::LabelList || found.num_unindexed_rows == Some(0) {
                 continue;
             }
-            let dropped = retry_conflicts(|| self.table.drop_index(&found.name)).await;
+            let dropped = self
+                .retry_conflicts(|| self.table.drop_index(&found.name))
+                .await;
             if let Err(e) = dropped {
                 // A peer that optimizes the same index can drop it first.
-                let current = self.table.list_indices().await?;
+                let current = self.latest().await?.list_indices().await?;
                 if current.iter().any(|index| index.name == found.name) {
-                    return Err(e.into());
+                    return Err(e);
                 }
             }
         }
@@ -571,7 +602,7 @@ impl Collection {
     }
 
     async fn rebuild_outdated(&self) -> Result<()> {
-        let current = self.table.list_indices().await?;
+        let current = self.latest().await?.list_indices().await?;
         for (column, index) in self.layout.indexes(&self.config) {
             if find(&current, &column, &index).is_some_and(|found| outdated(found, &index)) {
                 tracing::info!(index = %self.config.name, column, "rebuilding outdated index");
@@ -598,9 +629,9 @@ impl Collection {
     /// files has changed meanwhile, so one that includes the large files loses to every
     /// steady writer. Leave those alone until a tenth of their rows are deleted.
     async fn compact(&self) -> Result<()> {
-        let rows = self.table.count_rows(None).await?;
+        let rows = self.latest().await?.count_rows(None).await?;
         let mut deletions = true;
-        retry_conflicts(|| {
+        self.retry_conflicts(|| {
             let options = CompactionOptions {
                 target_rows_per_fragment: (rows / 8).clamp(1_000, 1 << 20),
                 // After a conflict, settle for the small files.
@@ -636,7 +667,7 @@ impl Collection {
         self.rebuild_outdated().await?;
         self.build_missing(self.layout.filter_indexes(&self.config))
             .await?;
-        retry_conflicts(|| {
+        self.retry_conflicts(|| {
             self.table
                 .optimize(OptimizeAction::Index(Default::default()))
         })
@@ -720,7 +751,7 @@ impl Collection {
 mod tests {
     use super::*;
     use crate::filter;
-    use arrow_array::RecordBatch;
+    use arrow_array::Int64Array;
     use arrow_schema::{DataType, Field, Schema};
     use axum::{http::StatusCode, response::IntoResponse};
     use lance_index::scalar::FullTextSearchQuery;
@@ -732,6 +763,7 @@ mod tests {
             dir.path().to_str().unwrap(),
             &EncryptionConfig::default(),
             SearchProfiles::default(),
+            0,
         )
         .await
         .unwrap()
@@ -1110,31 +1142,150 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retries_only_replannable_conflicts() {
-        let mut calls = 0;
-        retry_conflicts(|| {
-            calls += 1;
-            std::future::ready(if calls == 1 {
-                Err(lance_core::Error::retryable_commit_conflict_source(1, "race".into()).into())
+    async fn a_write_after_a_peer_starts_from_its_revision() {
+        let dir = TempDir::new().unwrap();
+        let store = connect(&dir).await;
+        let config = json!({
+            "name":"items", "searchableAttributes":[{"field":"body","type":"fulltext"}]
+        });
+        store
+            .create(serde_json::from_value(config).unwrap())
+            .await
+            .unwrap();
+        let docs = |versions: &[(u32, i64)]| {
+            let doc = |&(id, version)| {
+                let doc = json!({"id":id, "_version":version, "body":"graph"}).to_string();
+                serde_json::from_str(&doc).unwrap()
+            };
+            versions.iter().map(doc).collect::<Vec<RawDocument>>()
+        };
+        let collection = store.get("items").await.unwrap();
+        collection.upsert(docs(&[(1, 1), (2, 1)])).await.unwrap();
+
+        for optimize in [false, true] {
+            let peer = connect(&dir).await;
+            let writer = peer.get("items").await.unwrap();
+            let seen = collection.latest().await.unwrap().version().await.unwrap();
+            let base = if optimize { 10 } else { 0 };
+            let theirs = [(1, base + 3), (base as u32 + 3, base + 1)];
+            writer.upsert(docs(&theirs)).await.unwrap();
+            if optimize {
+                peer.optimize(&writer, None).await.unwrap();
+            }
+            // The handle does not look for a newer revision by itself.
+            assert_eq!(collection.table.version().await.unwrap(), seen);
+
+            let ours = [
+                (1, base + 2),
+                (2, base + 2),
+                (base as u32 + 3, base + 2),
+                (base as u32 + 4, base + 1),
+            ];
+            let rows = document::parse_batch(docs(&ours), &collection.config).unwrap();
+            let batch = collection.layout.batch(&collection.config, &rows).unwrap();
+            assert_eq!(collection.commit(batch).await.unwrap(), 3);
+
+            let mut stored = HashMap::new();
+            let columns = Select::columns(&[DOC_KEY, columns::REVISION]);
+            let table = collection.latest().await.unwrap();
+            let mut batches = table.query().select(columns).execute().await.unwrap();
+            while let Some(batch) = batches.try_next().await.unwrap() {
+                let keys = batch.column(0).as_any().downcast_ref::<StringArray>();
+                let versions = batch.column(1).as_any().downcast_ref::<Int64Array>();
+                for (key, version) in keys.unwrap().iter().zip(versions.unwrap()) {
+                    let known = stored.insert(key.unwrap().to_owned(), version.unwrap());
+                    assert_eq!(known, None, "duplicate {key:?}");
+                }
+            }
+            assert_eq!(stored.len(), if optimize { 6 } else { 4 });
+            assert_eq!(stored["1"], base + 3);
+            assert_eq!(stored["2"], base + 2);
+            assert_eq!(stored[&(base + 3).to_string()], base + 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn changes_never_reach_an_index_that_replaced_this_one() {
+        let dir = TempDir::new().unwrap();
+        let store = connect(&dir).await;
+        let config = || {
+            let config = json!({
+                "name":"items", "searchableAttributes":[{"field":"body","type":"fulltext"}]
+            });
+            serde_json::from_value(config).unwrap()
+        };
+        let docs = |id: u32| {
+            let doc = json!({"id":id, "_version":1, "body":"graph"}).to_string();
+            vec![serde_json::from_str::<RawDocument>(&doc).unwrap()]
+        };
+        store.create(config()).await.unwrap();
+        // One change each, because a handle that has noticed answers without a check.
+        for optimize in [false, true] {
+            let old = store.get("items").await.unwrap();
+            old.upsert(docs(1)).await.unwrap();
+            old.upsert(docs(2)).await.unwrap();
+            let peer = connect(&dir).await;
+            peer.drop_index("items").await.unwrap();
+            peer.create(config()).await.unwrap();
+            let new = peer.get("items").await.unwrap();
+            let version = new.table.version().await.unwrap();
+            assert!(version < old.table.version().await.unwrap());
+
+            let result = if optimize {
+                store.optimize(&old, None).await.map(|_| ())
             } else {
-                Ok(())
-            })
-        })
-        .await
-        .unwrap();
-        assert_eq!(calls, 2);
+                old.upsert(docs(3)).await.map(|_| ())
+            };
+            let error = result.unwrap_err();
+            assert_eq!(error.message(), Error::replaced().message());
+            assert!(old.is_stale());
+            let table = new.latest().await.unwrap();
+            assert_eq!(table.version().await.unwrap(), version);
+            assert_eq!(table.count_rows(None).await.unwrap(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn retries_only_replannable_conflicts() {
+        let dir = TempDir::new().unwrap();
+        let collection = legacy_table(&dir, 1).await;
+        let seen = collection.table.version().await.unwrap();
+        let peer = connect(&dir).await.get("items").await.unwrap();
+        peer.ensure_document_key().await.unwrap();
 
         let mut calls = 0;
-        let exhausted = retry_conflicts(|| {
-            calls += 1;
-            std::future::ready(Err::<(), _>(
-                lance_core::Error::too_much_write_contention("busy").into(),
-            ))
-        })
-        .await
-        .unwrap_err();
+        let version = collection
+            .retry_conflicts(|| {
+                calls += 1;
+                let first = calls == 1;
+                let table = &collection.table;
+                async move {
+                    if first {
+                        let race = "race".into();
+                        return Err(
+                            lance_core::Error::retryable_commit_conflict_source(1, race).into()
+                        );
+                    }
+                    table.version().await
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(calls, 2);
+        assert!(version > seen, "starts from the latest revision");
+
+        let mut calls = 0;
+        let exhausted = collection
+            .retry_conflicts(|| {
+                calls += 1;
+                std::future::ready(Err::<(), _>(
+                    lance_core::Error::too_much_write_contention("busy").into(),
+                ))
+            })
+            .await
+            .unwrap_err();
         assert_eq!(calls, 1);
-        let response = Error::from(exhausted).into_response();
+        let response = exhausted.into_response();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(response.headers()["retry-after"], "1");
     }

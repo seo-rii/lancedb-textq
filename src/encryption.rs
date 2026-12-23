@@ -7,7 +7,9 @@ use anyhow::{Context, ensure};
 use aws_lc_rs::aead::{AES_256_GCM_SIV, Aad, NONCE_LEN, Nonce, RandomizedNonceKey};
 use bytes::Bytes;
 use futures::TryStreamExt;
-use lance_io::object_store::{ObjectStore, ObjectStoreParams, WrappingObjectStore};
+use lance_io::object_store::{
+    ChainedWrappingObjectStore, ObjectStore, ObjectStoreParams, WrappingObjectStore,
+};
 use object_store::{GetOptions, ObjectStore as _, PutMode, PutOptions, path::Path};
 use tokio::sync::OnceCell;
 use uuid::Uuid;
@@ -15,6 +17,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     error::{Error, Result},
+    file_cache::{self, FileCache},
     lease::Lease,
 };
 
@@ -187,6 +190,7 @@ pub(crate) struct Storage {
     raw: Arc<ObjectStore>,
     base: Path,
     wrapper: Option<Arc<dyn WrappingObjectStore>>,
+    files: Option<Arc<FileCache>>,
     checked: OnceCell<()>,
     needs_plain_marker: bool,
 }
@@ -198,6 +202,7 @@ impl Storage {
             raw,
             base,
             wrapper: None,
+            files: None,
             checked: OnceCell::new(),
             needs_plain_marker: false,
         };
@@ -223,6 +228,23 @@ impl Storage {
             cipher,
         )));
         Ok(storage)
+    }
+
+    /// Keep parts of table files in memory, after decryption. Lance reads local files
+    /// directly, but only without a wrapper, so leave those to the operating system.
+    pub fn cache_files(&mut self, mib: u32) {
+        if mib == 0 || self.raw.is_local() {
+            return;
+        }
+        let files = Arc::new(FileCache::new(self.base.clone(), mib));
+        let cache: Arc<dyn WrappingObjectStore> = Arc::new(file_cache::Wrapper(files.clone()));
+        let wrappers = self.wrapper.take().into_iter().chain([cache]).collect();
+        self.wrapper = Some(Arc::new(ChainedWrappingObjectStore::new(wrappers)));
+        self.files = Some(files);
+    }
+
+    pub fn files(&self) -> Option<&FileCache> {
+        self.files.as_deref()
     }
 
     async fn initialize_marker(&self, wrapping: &Cipher) -> anyhow::Result<Bytes> {
@@ -427,7 +449,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().to_str().unwrap();
         let config = EncryptionConfig::new(Some(&"c0".repeat(32)), None).unwrap();
-        let store = Store::connect(uri, &config, SearchProfiles::default())
+        let store = Store::connect(uri, &config, SearchProfiles::default(), 0)
             .await
             .unwrap();
         store
@@ -552,5 +574,45 @@ mod tests {
             .unwrap();
         check_conditional_create(&store, &base).await.unwrap();
         assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn cached_file_parts_are_decrypted_and_local_files_are_not_cached() {
+        use object_store::ObjectStoreExt;
+        let config = EncryptionConfig::new(Some(&"42".repeat(32)), None).unwrap();
+        let mut storage = Storage::open("memory:///db", &config).await.unwrap();
+        storage.cache_files(1);
+        let store = storage.wrapper.as_ref().unwrap();
+        let store = store.wrap("", storage.raw.inner.clone());
+        let path = storage
+            .base
+            .clone()
+            .join("textq_a.lance")
+            .join("data")
+            .join("x.lance");
+        store.put(&path, "graph theory".into()).await.unwrap();
+        for _ in 0..2 {
+            assert_eq!(store.get_range(&path, 6..12).await.unwrap(), "theory");
+        }
+        let reads = storage.files().unwrap().reads();
+        assert_eq!(reads, [("memory", 1), ("storage", 1)]);
+        let raw = storage.raw.inner.get(&path).await.unwrap();
+        let raw = raw.bytes().await.unwrap();
+        assert!(!raw.windows(6).any(|part| part == b"theory"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        for (uri, mib, cached) in [
+            (uri, 1, false),
+            ("memory:///db", 0, false),
+            ("memory:///db", 1, true),
+        ] {
+            let mut storage = Storage::open(uri, &EncryptionConfig::default())
+                .await
+                .unwrap();
+            storage.cache_files(mib);
+            assert_eq!(storage.files().is_some(), cached, "{uri} {mib}");
+            assert_eq!(storage.params().is_some(), cached, "{uri} {mib}");
+        }
     }
 }
