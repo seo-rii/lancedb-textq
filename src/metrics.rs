@@ -16,6 +16,9 @@ use axum::{
 
 use crate::{api::Shared, request::Lanes};
 
+/// The client left before it got an answer. Proxies such as nginx use this number, too.
+const ABANDONED: u16 = 499;
+
 const BUCKETS: [f64; 11] = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1., 2.5, 5., 10.];
 
 type Labels = (&'static str, String, u16);
@@ -146,18 +149,41 @@ pub(crate) async fn observe(State(app): State<Shared>, request: Request, next: N
         .extensions()
         .get::<MatchedPath>()
         .map_or_else(|| "unmatched".to_owned(), |path| path.as_str().to_owned());
-    let started = Instant::now();
+    let mut record = Record {
+        app,
+        method,
+        route,
+        status: ABANDONED,
+        started: Instant::now(),
+    };
     let response = next.run(request).await;
-    let elapsed = started.elapsed();
-    let status = response.status().as_u16();
-    let milliseconds = elapsed.as_secs_f64() * 1000.;
-    if status >= 500 {
-        tracing::warn!(method, route, status, milliseconds, "request failed");
-    } else {
-        tracing::debug!(method, route, status, milliseconds, "request");
-    }
-    app.metrics.request((method, route, status), elapsed);
+    record.status = response.status().as_u16();
     response
+}
+
+/// The server drops the future of a request whose client disconnects, so record the
+/// outcome on drop.
+struct Record {
+    app: Shared,
+    method: &'static str,
+    route: String,
+    status: u16,
+    started: Instant,
+}
+
+impl Drop for Record {
+    fn drop(&mut self) {
+        let elapsed = self.started.elapsed();
+        let Self { method, status, .. } = *self;
+        let route = std::mem::take(&mut self.route);
+        let milliseconds = elapsed.as_secs_f64() * 1000.;
+        if status >= 500 {
+            tracing::warn!(method, route, status, milliseconds, "request failed");
+        } else {
+            tracing::debug!(method, route, status, milliseconds, "request");
+        }
+        self.app.metrics.request((method, route, status), elapsed);
+    }
 }
 
 #[cfg(test)]

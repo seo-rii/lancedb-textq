@@ -7,8 +7,11 @@ use anyhow::{Context, ensure};
 use aws_lc_rs::aead::{AES_256_GCM_SIV, Aad, NONCE_LEN, Nonce, RandomizedNonceKey};
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
-use lance_io::object_store::{
-    ChainedWrappingObjectStore, ObjectStore, ObjectStoreParams, WrappingObjectStore,
+use lance_io::{
+    local::to_local_path,
+    object_store::{
+        ChainedWrappingObjectStore, ObjectStore, ObjectStoreParams, WrappingObjectStore,
+    },
 };
 use object_store::{GetOptions, ObjectStore as _, PutMode, PutOptions, path::Path};
 use tokio::sync::OnceCell;
@@ -325,7 +328,22 @@ impl Storage {
     }
 
     pub async fn ping(&self) -> anyhow::Result<()> {
-        self.marker().await.map(|_| ())
+        if self.marker().await?.is_some() {
+            return Ok(());
+        }
+        // A database can lack the marker until its first write. A bucket or folder that
+        // does not exist lacks it, too, but cannot be listed.
+        if self.is_local() {
+            tokio::fs::metadata(to_local_path(&self.base)).await?;
+        } else {
+            self.raw
+                .inner
+                .list(Some(&self.base))
+                .next()
+                .await
+                .transpose()?;
+        }
+        Ok(())
     }
 
     pub async fn writable(&self) -> Result<()> {

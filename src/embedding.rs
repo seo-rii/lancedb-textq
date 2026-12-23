@@ -1,5 +1,8 @@
 //! Only the operator configures the remote endpoint and credentials.
-use std::time::Duration;
+use std::{
+    sync::{Mutex, PoisonError},
+    time::{Duration, Instant},
+};
 
 use anyhow::{anyhow, ensure};
 use reqwest::{
@@ -7,6 +10,7 @@ use reqwest::{
     header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, RETRY_AFTER},
 };
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
 
 use crate::{
     error::{Error, Result},
@@ -18,10 +22,35 @@ use crate::{
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(250), Duration::from_secs(1)];
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(5);
+/// Searches that may wait for the provider at the same time. Slow answers must leave room
+/// for searches that need no vector.
+const MAX_SEARCHES: usize = 8;
+/// A healthy provider answers within this time.
+const MAX_QUEUE_TIME: Duration = Duration::from_millis(250);
+/// After this many temporary failures in a row, searches do without the provider for a while.
+const MAX_FAILURES: u32 = 3;
+const PAUSE: Duration = Duration::from_secs(5);
 
 pub(crate) struct Provider {
     client: Client,
     url: Url,
+    searches: Semaphore,
+    outage: Mutex<Outage>,
+}
+
+#[derive(Default)]
+struct Outage {
+    failures: u32,
+    until: Option<Instant>,
+    /// The provider takes so long that waiting for a free place is pointless.
+    slow: bool,
+}
+
+/// Why documents got no vectors.
+pub(crate) enum Refusal {
+    /// The provider does not accept the input at this position.
+    Input(usize),
+    Other(Error),
 }
 
 #[derive(Serialize)]
@@ -46,21 +75,31 @@ pub(crate) struct Model<'a> {
 #[derive(Debug)]
 struct Failure {
     reason: String,
-    retry: Option<Duration>,
+    kind: Kind,
+}
+
+#[derive(Debug, PartialEq)]
+enum Kind {
+    /// Worth another attempt, but not before this time has passed.
+    Temporary(Duration),
+    /// One of the inputs is to blame, unless the provider rejects every input.
+    Input(Option<usize>),
+    /// Only the operator can fix this.
+    Setup,
 }
 
 impl Failure {
     fn permanent(reason: impl Into<String>) -> Self {
         Self {
             reason: reason.into(),
-            retry: None,
+            kind: Kind::Setup,
         }
     }
 
     fn transient(reason: impl Into<String>) -> Self {
         Self {
             reason: reason.into(),
-            retry: Some(Duration::ZERO),
+            kind: Kind::Temporary(Duration::ZERO),
         }
     }
 
@@ -108,15 +147,61 @@ impl Provider {
 
         let client = outbound::client(headers, Duration::from_millis(timeout_ms))
             .map_err(|_| anyhow!("could not initialize embedding client"))?;
-        Ok(Self { client, url })
+        Ok(Self {
+            client,
+            url,
+            searches: Semaphore::new(MAX_SEARCHES),
+            outage: Mutex::default(),
+        })
     }
 
-    /// Send one request. Searches use this and fall back to text matches.
-    pub async fn embed(&self, model: Model<'_>, inputs: &[String]) -> Result<Vec<Vec<f32>>> {
-        self.request(model, inputs).await.map_err(|failure| {
-            tracing::warn!(reason = failure.reason, "embedding request failed");
-            Error::embedding_unavailable()
-        })
+    /// Encode a query. Searches fall back to text matches, so give up early.
+    pub async fn embed(&self, model: Model<'_>, input: String) -> Result<Vec<f32>> {
+        let patience = {
+            let outage = self.outage();
+            if outage.until.is_some_and(|end| Instant::now() < end) {
+                return Err(Error::embedding_unavailable());
+            }
+            if outage.slow {
+                Duration::ZERO
+            } else {
+                MAX_QUEUE_TIME
+            }
+        };
+        let slot = tokio::time::timeout(patience, self.searches.acquire()).await;
+        let Ok(Ok(_slot)) = slot else {
+            if !std::mem::replace(&mut self.outage().slow, true) {
+                tracing::warn!("too many searches wait for the embedding provider");
+            }
+            return Err(Error::embedding_unavailable());
+        };
+        let started = Instant::now();
+        let result = self.request(model, &[input]).await;
+        let mut outage = self.outage();
+        match result {
+            Ok(mut vectors) => {
+                *outage = Outage {
+                    slow: started.elapsed() > MAX_QUEUE_TIME,
+                    ..Outage::default()
+                };
+                vectors.pop().ok_or_else(Error::embedding_unavailable)
+            }
+            Err(failure) => {
+                tracing::warn!(reason = failure.reason, "embedding request failed");
+                if matches!(failure.kind, Kind::Temporary(_)) {
+                    outage.failures += 1;
+                    if outage.failures >= MAX_FAILURES {
+                        outage.until = Some(Instant::now() + PAUSE);
+                    }
+                }
+                Err(Error::embedding_unavailable())
+            }
+        }
+    }
+
+    // A panic cannot leave these counters in a harmful state.
+    fn outage(&self) -> std::sync::MutexGuard<'_, Outage> {
+        self.outage.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Repeat a request after a temporary failure. Writes use this, because one
@@ -125,24 +210,69 @@ impl Provider {
         &self,
         model: Model<'_>,
         inputs: &[String],
-    ) -> Result<Vec<Vec<f32>>> {
+    ) -> std::result::Result<Vec<Vec<f32>>, Refusal> {
         let mut delays = RETRY_DELAYS.into_iter();
         loop {
             let failure = match self.request(model, inputs).await {
                 Ok(vectors) => return Ok(vectors),
                 Err(failure) => failure,
             };
-            let next = failure.retry.zip(delays.next());
+            let reason = failure.reason;
+            let requested = match failure.kind {
+                Kind::Temporary(requested) => requested,
+                Kind::Input(position) => {
+                    tracing::warn!(reason, "embedding provider rejected documents");
+                    let position = match position {
+                        None => self.rejected(model, inputs).await?,
+                        known => known,
+                    };
+                    if let Some(position) = position {
+                        return Err(Refusal::Input(position));
+                    }
+                    return Err(Refusal::Other(unusable(&reason)));
+                }
+                Kind::Setup => return Err(Refusal::Other(unusable(&reason))),
+            };
+            let next = delays.next();
             tracing::warn!(
-                reason = failure.reason,
+                reason,
                 retrying = next.is_some(),
                 "embedding request failed"
             );
-            let Some((requested, delay)) = next else {
-                return Err(Error::embedding_unavailable());
+            let Some(delay) = next else {
+                return Err(Refusal::Other(Error::embedding_unavailable()));
             };
             tokio::time::sleep(requested.max(jitter(delay))).await;
         }
+    }
+
+    /// Find one input that the provider rejects. None means that it rejects all of them.
+    async fn rejected(
+        &self,
+        model: Model<'_>,
+        inputs: &[String],
+    ) -> std::result::Result<Option<usize>, Refusal> {
+        let accepts = async |inputs: &[String]| match self.request(model, inputs).await {
+            Ok(_) => Ok(true),
+            Err(failure) if matches!(failure.kind, Kind::Input(_)) => Ok(false),
+            Err(_) => Err(Refusal::Other(Error::embedding_unavailable())),
+        };
+        // With a wrong model or parameter, even the most ordinary input fails.
+        if !accepts(&["text".to_owned()]).await? {
+            return Ok(None);
+        }
+        let mut suspects = 0..inputs.len();
+        while suspects.len() > 1 {
+            let middle = suspects.start + suspects.len() / 2;
+            if accepts(&inputs[suspects.start..middle]).await? {
+                suspects.start = middle;
+            } else {
+                suspects.end = middle;
+            }
+        }
+        // The provider can also accept every input but not as many at once.
+        let alone = accepts(&inputs[suspects.clone()]).await?;
+        Ok((!alone).then_some(suspects.start))
     }
 
     async fn request(
@@ -166,8 +296,13 @@ impl Provider {
         let status = response.status();
         if !status.is_success() {
             let reason = format!("HTTP {}", status.as_u16());
-            if !matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504) {
-                return Err(Failure::permanent(reason));
+            match status.as_u16() {
+                408 | 429 | 500 | 502 | 503 | 504 => (),
+                400 | 413 | 422 => {
+                    let kind = Kind::Input(None);
+                    return Err(Failure { reason, kind });
+                }
+                _ => return Err(Failure::permanent(reason)),
             }
             let requested = response
                 .headers()
@@ -176,7 +311,7 @@ impl Provider {
                 .map_or(Duration::ZERO, Duration::from_secs);
             return Err(Failure {
                 reason,
-                retry: Some(requested.min(MAX_RETRY_AFTER)),
+                kind: Kind::Temporary(requested.min(MAX_RETRY_AFTER)),
             });
         }
         let too_large = || Failure::permanent("response exceeds 4 MiB");
@@ -197,6 +332,11 @@ impl Provider {
         }
         decode(&bytes, inputs.len(), model.dimensions)
     }
+}
+
+fn unusable(reason: &str) -> Error {
+    tracing::error!(reason, "embedding provider unusable");
+    Error::misconfigured("the embedding provider does not work with the server's settings")
 }
 
 fn decode(
@@ -227,8 +367,10 @@ fn decode(
                     item.embedding.len()
                 )));
             }
-            normalize(item.embedding, dimensions)
-                .map_err(|_| Failure::permanent("embedding is zero or not finite"))
+            normalize(item.embedding, dimensions).map_err(|_| Failure {
+                reason: "embedding is zero or not finite".to_owned(),
+                kind: Kind::Input(Some(index)),
+            })
         })
         .collect()
 }
@@ -247,6 +389,33 @@ mod tests {
         ] {
             assert!(Provider::new(url, Some("test-key"), 1000).is_ok(), "{url}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_slow_provider_holds_up_few_searches() {
+        use axum::{Router, routing::post};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let router = Router::new().route("/", post(std::future::pending::<()>));
+        let server = tokio::spawn(axum::serve(listener, router).into_future());
+        let provider = Provider::new(&url, None, 2000).unwrap();
+        let model = Model {
+            name: "test",
+            dimensions: 2,
+            send_dimensions: false,
+        };
+        let started = Instant::now();
+        let searches = (0..MAX_SEARCHES + 8).map(async |i| {
+            assert!(provider.embed(model, format!("query {i}")).await.is_err());
+            started.elapsed() < Duration::from_millis(1500)
+        });
+        let early = futures::future::join_all(searches).await;
+        assert_eq!(early.iter().filter(|early| **early).count(), 8);
+        // The others timed out, so the next search does not even try.
+        let started = Instant::now();
+        assert!(provider.embed(model, "query".into()).await.is_err());
+        assert!(started.elapsed() < Duration::from_millis(100));
+        server.abort();
     }
 
     #[test]
@@ -303,8 +472,10 @@ mod tests {
         ] {
             let error = decode(body.as_bytes(), count, 2).unwrap_err();
             assert!(!format!("{error:?}").contains("SECRET"));
-            assert!(error.retry.is_none());
+            assert!(!matches!(error.kind, Kind::Temporary(_)));
         }
+        let body = br#"{"data":[{"index":0,"embedding":[1,0]},{"index":1,"embedding":[0,0]}]}"#;
+        assert_eq!(decode(body, 2, 2).unwrap_err().kind, Kind::Input(Some(1)));
         let error = decode(br#"{"data":[{"index":0,"embedding":[1,0,0]}]}"#, 1, 2).unwrap_err();
         assert_eq!(error.reason, "index expects 2 dimensions, model returned 3");
     }

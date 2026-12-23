@@ -27,6 +27,7 @@ bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 futures = "0.3"
 hex = "0.4"
+http-body = "1"
 indexmap = { version = "2", features = ["serde"] }
 lance = { version = "=15.0.0", default-features = false }
 lance-core = "=15.0.0"
@@ -42,7 +43,7 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] 
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order", "raw_value"] }
 subtle = "2"
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["fs", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 unicode-normalization = "0.1"

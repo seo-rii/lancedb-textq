@@ -732,6 +732,58 @@ async fn auto_recognizes_words_and_initials_despite_punctuation() {
 }
 
 #[tokio::test]
+async fn providers_that_never_work_blame_the_server() {
+    let dir = TempDir::new().unwrap();
+    let (url, state, handle) = provider().await;
+    let app = profiled(&dir, provider_profile(), Some(&url), CacheConfig::default()).await;
+    let mut index = vector_config();
+    index["vector"]["dimensions"] = json!(3);
+    request(&app, "POST", "/indexes", ADMIN, index, 201).await;
+    let batch = json!({"documents":[doc("a", 1, "Oak", "")]});
+    // The provider returns vectors with two dimensions.
+    let error = request(&app, "POST", DOCUMENTS, WRITER, batch.clone(), 503).await;
+    assert_eq!(error["code"], "server_misconfigured");
+    assert_eq!(state.calls().len(), 1);
+    // It rejects every text, as it would with a wrong model.
+    *state.rejected.lock().unwrap() = Some("");
+    let error = request(&app, "POST", DOCUMENTS, WRITER, batch, 503).await;
+    assert_eq!(error["code"], "server_misconfigured");
+    assert_eq!(state.calls().len(), 3);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn searches_leave_a_failing_provider_alone_for_a_while() {
+    let dir = TempDir::new().unwrap();
+    let (url, state, handle) = provider().await;
+    let app = profiled(&dir, provider_profile(), Some(&url), CacheConfig::default()).await;
+    request(&app, "POST", "/indexes", ADMIN, vector_config(), 201).await;
+    post(
+        &app,
+        DOCUMENTS,
+        WRITER,
+        json!({"documents":[vdoc("a", 1, "oak", [1., 0.])]}),
+    )
+    .await;
+    let search = async |q: String| {
+        let body = json!({"q":q,"natural":{"hybrid":{"when":"always"}}});
+        post(&app, SEARCH, PUBLIC, body).await["semantic"].clone()
+    };
+    // A success in between starts the count again.
+    state.unavailable.store(true, Ordering::SeqCst);
+    assert_eq!(search("one".into()).await, "unavailable");
+    assert_eq!(search("two".into()).await, "unavailable");
+    state.unavailable.store(false, Ordering::SeqCst);
+    assert_eq!(search("three".into()).await, "used");
+    state.unavailable.store(true, Ordering::SeqCst);
+    for i in 0..5 {
+        assert_eq!(search(format!("word{i}")).await, "unavailable");
+    }
+    assert_eq!(state.calls().len(), 6);
+    handle.abort();
+}
+
+#[tokio::test]
 async fn auto_pins_the_original_title_and_no_provider_call_discloses_hidden_rows() {
     let dir = TempDir::new().unwrap();
     let (url, state, handle) = provider().await;
@@ -787,8 +839,14 @@ async fn document_embeddings_survive_interruptions_and_partial_failures() {
     let batch = json!({"documents": batch});
     *state.rejected.lock().unwrap() = Some("title 20");
     state.calls.lock().unwrap().clear();
-    request(&app, "POST", DOCUMENTS, WRITER, batch.clone(), 503).await;
-    assert_eq!(state.calls().len(), 3);
+    let error = request(&app, "POST", DOCUMENTS, WRITER, batch.clone(), 400).await;
+    assert_eq!(error["code"], "invalid_request");
+    assert_eq!(
+        error["error"],
+        "documents[20]: the embedding provider rejects this text"
+    );
+    // One more with an ordinary text and five to find the document among 16.
+    assert_eq!(state.calls().len(), 9);
     assert_eq!(post(&app, SEARCH, ADMIN, json!({})).await["total"], 1);
     *state.rejected.lock().unwrap() = None;
     state.calls.lock().unwrap().clear();

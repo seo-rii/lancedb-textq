@@ -102,8 +102,18 @@ pub(crate) async fn health() -> Json<Value> {
 
 /// Unauthenticated, so at most one storage request runs per interval.
 pub(crate) async fn ready(State(app): State<Shared>) -> Result<Json<Value>> {
+    // A probe with a short timeout must not stop the check that would answer the next one.
+    let ready = tokio::spawn(async move { is_ready(&app).await });
+    if ready.await.map_err(Error::internal)? {
+        Ok(Json(json!({"status": "ready"})))
+    } else {
+        Err(Error::storage_unavailable())
+    }
+}
+
+async fn is_ready(app: &Service) -> bool {
     let mut last = app.ready.lock().await;
-    let ready = match *last {
+    match *last {
         Some((checked, ready)) if checked.elapsed() < READY_TTL => ready,
         _ => {
             let ready = match tokio::time::timeout(READY_TIMEOUT, app.store.ping()).await {
@@ -120,11 +130,6 @@ pub(crate) async fn ready(State(app): State<Shared>) -> Result<Json<Value>> {
             *last = Some((Instant::now(), ready));
             ready
         }
-    };
-    if ready {
-        Ok(Json(json!({"status": "ready"})))
-    } else {
-        Err(Error::storage_unavailable())
     }
 }
 

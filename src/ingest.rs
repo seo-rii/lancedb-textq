@@ -21,6 +21,8 @@ use lancedb::{
 
 use crate::{
     columns::{self, DOC_KEY, EMBEDDING, EMBEDDING_SOURCE, HAS_EMBEDDING, REVISION},
+    document,
+    embedding::Refusal,
     error::{Error, Result},
     model::{Attribute, Config},
     profiles::Encoder,
@@ -29,6 +31,10 @@ use crate::{
 
 const BATCH_SIZE: usize = 16;
 const PARALLEL_REQUESTS: usize = 4;
+
+fn rejected() -> Error {
+    Error::bad("the embedding provider rejects this text")
+}
 
 impl Encoder<'_> {
     pub async fn complete(
@@ -142,11 +148,12 @@ impl Encoder<'_> {
         let mut requests = stream::iter(chunks)
             .take_while(|_| ready(!failed.load(Ordering::Relaxed)))
             .map(|(sources, inputs)| async move {
-                let vectors = self
-                    .provider
-                    .embed_with_retries(self.model(), &inputs)
-                    .await?;
-                Ok::<_, Error>(sources.into_iter().zip(vectors))
+                let model = self.model();
+                match self.provider.embed_with_retries(model, &inputs).await {
+                    Ok(vectors) => Ok(sources.into_iter().zip(vectors)),
+                    Err(Refusal::Input(i)) => Err((Some(sources[i].clone()), rejected())),
+                    Err(Refusal::Other(e)) => Err((None, e)),
+                }
             })
             .buffer_unordered(PARALLEL_REQUESTS);
         let mut failure = None;
@@ -166,8 +173,9 @@ impl Encoder<'_> {
             }
         }
         drop(requests);
-        if let Some(e) = failure {
-            return Err(e);
+        if let Some((source, e)) = failure {
+            let position = sources.iter().position(|s| Some(s) == source.as_ref());
+            return Err(position.map_or(e.clone(), |i| e.within(document::at(i))));
         }
 
         let existing = column::<FixedSizeListArray>(batch, EMBEDDING)?;

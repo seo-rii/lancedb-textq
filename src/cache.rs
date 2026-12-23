@@ -213,8 +213,8 @@ impl SearchCache {
         .await;
         let page = self
             .cached(key, async {
-                let values = encoder.provider.embed(encoder.model(), &[input]).await?;
-                let body = to_raw_value(&values[0]).map_err(Error::internal)?;
+                let vector = encoder.provider.embed(encoder.model(), input).await?;
+                let body = to_raw_value(&vector).map_err(Error::internal)?;
                 Ok((Arc::from(body), true))
             })
             .await?;

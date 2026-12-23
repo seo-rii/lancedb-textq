@@ -28,7 +28,7 @@ See also [matching and ranking](#matching-and-ranking), [filters and sorting](#f
 
 ## Request format and access
 
-Send UTF-8 JSON with `Content-Type: application/json` for requests with bodies. Search and multi-search bodies can use up to 1 MiB, all other bodies up to 8 MiB. All byte limits below use UTF-8. Send `Authorization: Bearer <key>` on every route except `/health` and `/ready`. If a platform uses that header for its own token, send the key alone in `X-TextQ-Key` instead, which takes precedence. Use HTTPS outside a local test environment.
+Send UTF-8 JSON with `Content-Type: application/json` for requests with bodies. Search and multi-search bodies can use up to 1 MiB. Other bodies can use up to 8 MiB with an admin or writer key and up to 1 MiB with any other key. All byte limits below use UTF-8. Send `Authorization: Bearer <key>` on every route except `/health` and `/ready`. If a platform uses that header for its own token, send the key alone in `X-TextQ-Key` instead, which takes precedence. Use HTTPS outside a local test environment.
 
 - The **admin key** (`TEXTQ_MASTER_KEY`) can manage every index and search all active documents, including private ones. Keep it on a trusted server.
 - Each **writer key** in `TEXTQ_WRITE_KEYS` can insert, replace and delete documents in its listed indexes. It cannot search, read documents or definitions, create or drop indexes or run optimization.
@@ -45,7 +45,7 @@ curl -fsS "$URL/health"
 
 A live HTTP process returns `{"status":"ok"}`. This check does not test storage, dictionaries or index readiness.
 
-`GET /ready` also checks that storage answers. It returns `{"status":"ready"}`, or HTTP 503 with the code `storage_unavailable`. The server repeats the storage check at most every five seconds, so probes add little traffic. It does not open any index.
+`GET /ready` also checks that storage answers. It returns `{"status":"ready"}`, or HTTP 503 with the code `storage_unavailable`. It also returns 503 if the bucket or the data directory does not exist. The server repeats the storage check at most every five seconds, so probes add little traffic. It does not open any index.
 
 ## Create an index
 
@@ -422,19 +422,21 @@ Every TextQ error is a JSON object such as `{"error":"index already exists","cod
 | 408 | `body_timeout` | The body did not arrive in time. | Send smaller batches or use a faster connection. |
 | 409 | `index_exists` | The name is taken. | Inspect the definition. |
 | 409 | `conflict` | Incompatible primary key or duplicate legacy IDs. | Follow the [upgrade guidance](operations.md#upgrading-older-tables). |
-| 413 | `body_too_large` | The body exceeds 1 MiB for searches or 8 MiB otherwise. | Split the batch. |
+| 413 | `body_too_large` | The body exceeds the [limit](#request-format-and-access) for the route and key. | Split the batch. |
 | 500 | `internal` | Internal search or storage failure. | Check server logs. Verify the state before replaying writes. |
 | 501 | `unsafe_storage` | The storage backend failed the conditional creation check. | Use storage with atomic conditional object creation. |
-| 503 | `busy` | The process has no free request slot, or the index that you want to optimize or drop is being optimized. | Retry with backoff or add instances. |
+| 503 | `busy` | The process has no free request slot or no room for the response, or the index that you want to optimize or drop is being optimized. | Retry with backoff or add instances. |
 | 503 | `write_contention`, `index_initializing`, `index_replaced` | Another write or the first index build is in progress, or a peer recreated the index. | Retry with the same document versions. |
-| 503 | `embedding_unavailable` | The embedding endpoint failed while encoding documents. Nothing was written. | Retry with the same document versions. |
+| 503 | `embedding_unavailable` | The embedding endpoint did not answer or was overloaded while encoding documents. Nothing was written. | Retry with the same document versions. |
 | 503 | `storage_unavailable` | The readiness check could not reach storage. | Check storage and credentials. |
-| 503 | `server_misconfigured` | The dictionary is missing, or a search profile does not match the index. Retries do not help. | Ask the operator to check the server log. |
+| 503 | `server_misconfigured` | The dictionary is missing, a search profile does not match the index, or the embedding endpoint rejects every request. Retries do not help. | Ask the operator to check the server log. |
 
 Every 503 includes `Retry-After: 1`. Use bounded retries with backoff. Keep versions unchanged when replaying batches or deletes. If `index_initializing` persists, an administrator can retry the first batch or call `optimize`.
 
 ### Concurrency and timeouts
 
 Each process works on up to 16 reader requests and, separately, up to 16 writer and administrator requests. Heavy search traffic therefore cannot block ingestion or management. The optimization key has 4 slots of its own. Receiving a body does not take one of these slots. A process receives up to 128 reader bodies for up to 10 seconds each, 32 writer and administrator bodies for up to 60 seconds each, and 32 bodies with the optimization key for up to 10 seconds each. Above these limits it answers `busy` at once.
+
+Read responses without long pauses. A process keeps up to 128 MiB of unread responses for reader keys, and as much for each of the other two groups. Responses up to 64 KiB do not count. Above this limit it answers `busy`. The server closes a connection that accepts no data for 20 seconds.
 
 A write, a deletion or an optimization continues after the client disconnects. If you did not receive the response, retry with the same versions.

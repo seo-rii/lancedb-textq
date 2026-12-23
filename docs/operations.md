@@ -39,8 +39,8 @@ TextQ reads its configuration at startup. Apply changes by restarting the binary
 | `TEXTQ_OPTIMIZE_QUEUE` | Unset | [Cloud Tasks queue](#starting-optimization-from-cloud-tasks) that starts background optimization, as `projects/<project>/locations/<location>/queues/<queue>`. |
 | `TEXTQ_OPTIMIZE_URL` | Unset | Base URL of the server that the queue calls. Required with a queue. Use HTTPS or loopback HTTP. |
 | `TEXTQ_OPTIMIZE_SERVICE_ACCOUNT` | Unset | Service account whose ID token the queue sends. Required if the called service is private. |
-| `TEXTQ_SHUTDOWN_TIMEOUT_SECONDS` | `25` | Time to finish requests and writes after a termination signal. See [stopping a server](#stopping-a-server). |
-| `RUST_LOG` | `lancedb_textq=info` | Rust tracing filter. See [metrics and logs](#metrics-and-logs). |
+| `TEXTQ_SHUTDOWN_TIMEOUT_SECONDS` | `25` | Seconds to finish requests and writes after a termination signal, at most 86,400. See [stopping a server](#stopping-a-server). |
+| `RUST_LOG` | `lancedb_textq=info` | Rust tracing filter. An empty value counts as unset. See [metrics and logs](#metrics-and-logs). |
 
 ### Keys and document visibility
 
@@ -227,6 +227,8 @@ app.drain(Duration::from_secs(25)).await;
 
 Pass a `MaintenanceConfig` to `AppBuilder::maintenance` to change when and how indexes are [optimized](#optimizing-indexes).
 
+Two safeguards belong to the server program, not to the router. It runs its threads with 8 MiB stacks, because long queries need deep recursion, and it closes connections that accept no data for 20 seconds. Set `thread_stack_size` on your Tokio runtime and limit stalled connections in your own server.
+
 The functions `app`, `app_with_cache`, `app_with_encryption`, `app_with_write_keys` and `app_with_profiles` remain available and return only the router.
 
 ## Object storage and serverless deployments
@@ -263,6 +265,8 @@ Validate the merged configuration with `docker compose -f compose.yaml -f compos
 The backend must provide consistent reads and listings and atomic creation of an object only if absent. Before a process first writes to GCS or S3, it creates `.textq-write-check-<UUID>` under the configured prefix, checks that a second conditional creation fails and deletes the probe. Reads skip this check. A backend that silently overwrites the probe receives no table writes from that request. This check alone cannot establish correct behavior under concurrency.
 
 For Cloud Run, use the direct `gs://` URI. Files in the container's writable filesystem disappear when the instance stops, as described in the [runtime contract](https://docs.cloud.google.com/run/docs/container-contract). Allow Cloud Run to set `PORT`, and set [`TEXTQ_SHUTDOWN_TIMEOUT_SECONDS=8`](#stopping-a-server). For a private service, send the [Cloud Run ID token](https://docs.cloud.google.com/run/docs/authenticating/service-to-service) in `X-Serverless-Authorization` and the TextQ key in `Authorization`, each with the `Bearer ` prefix.
+
+Set the [concurrency](https://docs.cloud.google.com/run/docs/about-concurrency) of the service with `--concurrency`. By default, Cloud Run sends an instance at least 80 requests at once, but an instance works on only [16 reader requests](api.md#concurrency-and-timeouts) at a time and answers the others with `busy`. Start with `--concurrency=16` for a service that mostly searches, so that Cloud Run adds instances instead.
 
 Local validation covered a filesystem, a GCS XML API emulator and S3-compatible RustFS. Test representative data and concurrent writes with your actual provider before switching traffic. The [benchmark guide](benchmark.md) separates local results from Cloud Run and GCS measurement procedures.
 
@@ -370,7 +374,7 @@ For a storage-level backup, pause all writers and maintenance, then snapshot the
 
 ## Health and troubleshooting
 
-`GET /health` returns `{"status":"ok"}` when the process responds. Use it for liveness checks. `GET /ready` returns HTTP 503 while storage does not answer. Use it to decide whether an instance should receive traffic, but do not restart servers because of it. Neither needs a key. To verify an index and its permissions, search for a known document with a scoped key.
+`GET /health` returns `{"status":"ok"}` when the process responds. Use it for liveness checks. `GET /ready` returns HTTP 503 while storage does not answer or the bucket or data directory is missing. Use it to decide whether an instance should receive traffic, but do not restart servers because of it. Neither needs a key. To verify an index and its permissions, search for a known document with a scoped key.
 
 ### Metrics and logs
 
@@ -385,7 +389,7 @@ For a storage-level backup, pause all writers and maintenance, then snapshot the
 | `textq_optimization_tasks_total` | Requests to [Cloud Tasks](#starting-optimization-from-cloud-tasks) by `outcome`, `ok` or `failed`. |
 | `textq_active_requests` | Requests in progress by `lane`: `reader`, `trusted` for writer and administrator keys, or `optimizer`. Each lane has its own [slots](api.md#concurrency-and-timeouts). |
 
-Metrics and access logs contain route templates such as `/indexes/{index}/search`. They never contain index names, document IDs, queries or keys. TextQ logs requests that end with a status of 500 or higher as warnings. To log every request, set `RUST_LOG=lancedb_textq=debug`.
+Metrics and access logs contain route templates such as `/indexes/{index}/search`. They never contain index names, document IDs, queries or keys. A request whose client disconnects before the response counts with status `499`. The server still finishes its writes. TextQ logs requests that end with a status of 500 or higher as warnings. To log every request, set `RUST_LOG=lancedb_textq=debug`.
 
 | Symptom | Action |
 | --- | --- |
@@ -395,7 +399,7 @@ Metrics and access logs contain route templates such as `/indexes/{index}/search
 | HTTP 404 after restart | Check the URI, working directory and Compose project name before creating anything. |
 | HTTP 409 on creation | Another request may have succeeded. Read the definition and verify it matches the intended schema. |
 | HTTP 501 on writes | Use a backend that honors conditional creation. Check the provider's behavior with concurrent clients. |
-| HTTP 503 | Inspect the [`code`](api.md#errors-and-retries). For `server_misconfigured`, check the server log for missing `ko-dic` files or a search profile that does not match its index. For other codes, complete initial indexing or reduce concurrency. Honor `Retry-After` and use bounded backoff for transient errors. |
+| HTTP 503 | Inspect the [`code`](api.md#errors-and-retries). For `server_misconfigured`, check the server log for missing `ko-dic` files, a search profile that does not match its index or an embedding endpoint that rejects requests. For other codes, complete initial indexing or reduce concurrency. Honor `Retry-After` and use bounded backoff for transient errors. |
 | HTTP 500 | Inspect server logs, storage permissions and available space. Determine whether data was committed before retrying with the same versions. |
 | Storage keeps growing | Every change keeps the previous version. [Remove old versions](#removing-old-versions). |
 | A decimal is rejected | The index uses [format 1](#index-formats). |

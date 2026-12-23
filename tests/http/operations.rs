@@ -152,6 +152,11 @@ async fn oversized_bodies_are_rejected_by_route() {
         let error: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(error["code"], "body_too_large");
     }
+    // A search key has no use for the larger limit of other routes.
+    let write = Body::from(format!("{padding}{{}}"));
+    let write = json_request(DOCUMENTS, &format!("Bearer {PUBLIC}"), write);
+    let response = app.clone().oneshot(write).await.unwrap();
+    assert_eq!(response.status(), 413);
     // Document batches keep the larger limit.
     let batch = json!({"documents":[doc("a", 1, "x", "")]}).to_string();
     let write = json_request(
@@ -347,6 +352,33 @@ async fn metrics(app: &Router) -> String {
     assert!(content_type.starts_with("text/plain"));
     let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
     String::from_utf8(body.to_vec()).unwrap()
+}
+
+#[tokio::test]
+async fn requests_that_clients_abandon_are_counted() {
+    let dir = TempDir::new().unwrap();
+    let app = setup(&dir).await;
+    let request = json_request(SEARCH, &format!("Bearer {PUBLIC}"), stalled());
+    let request = app.clone().oneshot(request);
+    let abandoned = tokio::time::timeout(Duration::from_millis(50), request).await;
+    assert!(abandoned.is_err());
+    let series = "textq_request_duration_seconds_count{method=\"POST\",route=\"/indexes/{index}/search\",status=\"499\"} 1";
+    let text = metrics(&app).await;
+    assert!(text.contains(series), "{text}");
+}
+
+#[tokio::test]
+async fn a_server_without_its_storage_is_not_ready() {
+    let dir = TempDir::new().unwrap();
+    let app = open(&dir).await;
+    drop(dir);
+    let error = request(&app, "GET", "/ready", "", Value::Null, 503).await;
+    assert_eq!(error["code"], "storage_unavailable");
+
+    // Before its first write a database has no marker, but it is ready.
+    let dir = TempDir::new().unwrap();
+    let app = open(&dir).await;
+    request(&app, "GET", "/ready", "", Value::Null, 200).await;
 }
 
 #[tokio::test]
