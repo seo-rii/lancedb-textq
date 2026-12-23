@@ -335,7 +335,9 @@ impl Store {
         let name = &index.config.name;
         let before = |age| SystemTime::now().checked_sub(age).unwrap_or(UNIX_EPOCH);
         let table = format!("{TABLE_PREFIX}{name}.lance");
-        let due = self.storage.replaced_by(&table, before(age + spare));
+        let due = self
+            .storage
+            .replaced_by(&table, before(age.saturating_add(spare)));
         if !due.await? {
             return Ok(None);
         }
@@ -402,18 +404,30 @@ impl Store {
             }
             self.forget(name, &index).await;
         }
-        let opening = {
+        let (index, joined) = self.open_once(name).await;
+        if joined && index.is_err() {
+            // The other request may have looked before someone created the index. The next
+            // attempt starts after this request, whoever makes it.
+            return self.open_once(name).await.0;
+        }
+        index
+    }
+
+    /// Open an index or join another request that does. The second value tells which.
+    async fn open_once(&self, name: &str) -> (Result<Arc<Collection>>, bool) {
+        let (opening, joined) = {
             let mut all = self.opening();
             // Nobody waits for these any more, because every client has left.
             all.retain(|_, opening| Arc::strong_count(opening) > 1);
-            all.entry(name.to_owned()).or_default().clone()
+            let joined = all.contains_key(name);
+            (all.entry(name.to_owned()).or_default().clone(), joined)
         };
         let index = opening.get_or_init(|| self.open_index(name)).await.clone();
         let mut all = self.opening();
         if all.get(name).is_some_and(|o| Arc::ptr_eq(o, &opening)) {
             all.remove(name);
         }
-        index
+        (index, joined)
     }
 
     fn opening(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<Opening>>> {
@@ -1816,6 +1830,16 @@ mod tests {
         assert!(futures::poll!(&mut other).is_pending());
         drop((left, unfinished));
         other.await.unwrap();
+        assert!(store.opening().is_empty());
+
+        // An attempt that started before the index existed does not count for later requests.
+        store
+            .forget("items", &store.get("items").await.unwrap())
+            .await;
+        let early = Err(Error::index_not_found());
+        let early = Arc::new(Opening::new_with(Some(early)));
+        store.opening().insert("items".into(), early.clone());
+        store.get("items").await.unwrap();
         assert!(store.opening().is_empty());
     }
 

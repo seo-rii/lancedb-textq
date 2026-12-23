@@ -325,9 +325,7 @@ fn a_server_without_connections_also_shuts_down_in_order() {
     // A wrong order can depend on chance, so stop several of them.
     let servers: Vec<_> = (0..8).map(|_| launch(&dir)).collect();
     for (mut server, _, log) in servers {
-        let id = server.0.id().to_string();
-        let sent = Command::new("kill").args(["-TERM", &id]).status().unwrap();
-        assert!(sent.success());
+        terminate(&server);
         assert!(server.0.wait().unwrap().success());
         let log: Vec<_> = log.iter().collect();
         assert!(
@@ -335,4 +333,41 @@ fn a_server_without_connections_also_shuts_down_in_order() {
             "{log:?}"
         );
     }
+}
+
+#[cfg(all(unix, feature = "gcs"))]
+#[test]
+fn a_signal_counts_while_the_server_opens_indexes() {
+    // This storage never answers.
+    let storage = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let url = format!("http://{}", storage.local_addr().unwrap());
+    let account = json!({
+        "gcs_base_url":url, "disable_oauth":true,
+        "private_key":"", "private_key_id":"", "client_email":""
+    });
+    let mut server = Server(
+        Command::new(env!("CARGO_BIN_EXE_lancedb-textq"))
+            .env("TEXTQ_URI", "gs://bucket/db")
+            .env("TEXTQ_MASTER_KEY", KEY)
+            .env("TEXTQ_PRELOAD_INDEXES", "items")
+            .env("GOOGLE_SERVICE_ACCOUNT_KEY", account.to_string())
+            .env("GOOGLE_BASE_URL", url)
+            .env("GOOGLE_ALLOW_HTTP", "true")
+            .env("NO_PROXY", "127.0.0.1")
+            .env("PORT", "0")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let _waiting = storage.accept().unwrap();
+    terminate(&server);
+    // Without a handler, the signal itself would end the process.
+    assert!(server.0.wait().unwrap().success());
+}
+
+#[cfg(unix)]
+fn terminate(server: &Server) {
+    let id = server.0.id().to_string();
+    let sent = Command::new("kill").args(["-TERM", &id]).status().unwrap();
+    assert!(sent.success());
 }

@@ -37,6 +37,16 @@ use crate::{
 /// Listing more documents than this in advance would take too long.
 const MAX_LISTED: usize = 100_000;
 
+/// A random word that a search tries to correct, so it consists of letters only.
+fn unknown_word() -> String {
+    let digits = uuid::Uuid::new_v4().simple().to_string();
+    let letter = |digit| match digit {
+        '0'..='9' => (digit as u8 - b'0' + b'g') as char,
+        letter => letter,
+    };
+    digits.chars().map(letter).collect()
+}
+
 pub(crate) fn column<'a, T: Array + 'static>(batch: &'a RecordBatch, name: &str) -> Result<&'a T> {
     batch
         .column_by_name(name)
@@ -138,7 +148,7 @@ impl Collection {
     /// Load what every search needs with two of them.
     pub async fn warm(&self, cache: &SearchCache) -> Result<()> {
         // Correcting a word that nobody wrote opens every index for text.
-        let word = uuid::Uuid::new_v4().simple().to_string();
+        let word = unknown_word();
         let mut searches = vec![serde_json::json!({"q": word})];
         // Listing the documents opens the data files.
         if self.snapshot().await?.count_rows(None).await? <= MAX_LISTED {
@@ -269,5 +279,17 @@ impl Collection {
             fuzzy,
             semantic,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unknown_word_can_be_corrected() {
+        let words = [unknown_word(), unknown_word()];
+        assert!(words.iter().all(|word| crate::text::allow_fuzzy(word)));
+        assert_ne!(words[0], words[1]);
     }
 }

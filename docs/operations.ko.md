@@ -63,7 +63,7 @@ export TEXTQ_WRITE_KEYS="$(printf '[{"key":"%s","indexes":["problems"]}]' "$WRIT
 
 `WRITER_KEY`는 신뢰하는 동기화 서비스에만 전달하세요. 이 키로 `problems`의 비공개 문서까지 교체하거나 삭제할 수 있고 새 버전의 공개 여부도 설정할 수 있습니다. 검색과 인덱스 관리는 허용되지 않습니다. 쓰기 키 설정에는 `key`와 `indexes`만 지정할 수 있습니다. Rust에서는 [`AppBuilder::writers`](#rust-애플리케이션에-포함하기)에 `Vec<WriteKey>`를 전달합니다.
 
-`TEXTQ_OPTIMIZE_KEY`는 다른 사람이 볼 수 있는 곳에 키를 저장하는 작업 큐나 예약 작업에 사용합니다. 모든 인덱스의 최적화를 시작할 수 있지만 문서 조회를 비롯한 다른 작업은 할 수 없습니다. Rust에서는 `AppBuilder::optimize_key`를 사용합니다.
+`TEXTQ_OPTIMIZE_KEY`는 다른 사람이 볼 수 있는 곳에 키를 저장하는 작업 큐나 예약 작업에 사용합니다. 모든 인덱스의 최적화를 시작할 수 있으며, 이때 교체된 지 `TEXTQ_PRUNE_AFTER_HOURS`가 지난 [이전 버전도 제거](#이전-버전-제거)합니다. 문서 조회를 비롯한 다른 작업은 할 수 없습니다. Rust에서는 `AppBuilder::optimize_key`를 사용합니다.
 
 키의 `subject`는 서버 설정에서 결정됩니다. 키를 가진 사람은 누구나 해당 키의 모든 권한을 쓸 수 있습니다. 관리자 키와 사용자별 키는 신뢰하는 백엔드에서 관리하세요. 인덱스 정의에 `access`를 생략하면 해당 인덱스에 접근할 수 있는 모든 검색 키로 삭제되지 않은 문서 전체를 조회할 수 있습니다. 검색 요청에서 `attributesToRetrieve`를 생략하면 원문 전체를 받을 수 있으므로 민감한 필드는 적재 전에 제외하세요.
 
@@ -197,7 +197,7 @@ cargo run --release --locked
 
 사전이 쓰는 메모리를 미리 계산해 두세요. `ko-dic`을 쓰는 본문 필드마다 사전을 따로 읽으며, 그 인덱스를 검색하거나 최적화하는 서버마다 약 115MiB가 필요합니다. 최적화하는 동안에는 사본이 더 필요합니다. 짧은 문서 200개를 넣은 로컬 테스트에서 이런 필드가 하나인 서버는 약 300MiB를 썼고 최적화 중에는 최대 600MiB까지 늘었습니다. 필드가 세 개일 때는 약 560MiB, 최대 1,020MiB였습니다. 다른 서버가 인덱스를 삭제하거나 다시 만들면 그 인덱스에 요청이 오는 즉시, 요청이 없으면 15분 안에 이 메모리를 비웁니다.
 
-기본 빌드는 GCS와 S3를 지원합니다. 로컬 저장소만 쓰려면 `cargo run --release --locked --no-default-features`를 사용하세요.
+기본 빌드는 GCS와 S3를 지원합니다. 로컬 저장소만 쓰려면 `cargo run --release --locked --no-default-features --features jemalloc`을 사용하세요.
 
 ### 시작할 때 인덱스 열기
 
@@ -243,7 +243,7 @@ app.drain(Duration::from_secs(25)).await;
 
 인덱스를 [최적화](#인덱스-최적화)하고 [이전 버전을 제거](#이전-버전-제거)하는 시점과 방법을 바꾸려면 `AppBuilder::maintenance`에 `MaintenanceConfig`를 전달하세요. [시작할 때 열](#시작할-때-인덱스-열기) 인덱스는 `AppBuilder::preload`로 지정합니다.
 
-세 가지는 라우터가 아니라 서버 프로그램에 있습니다. 긴 검색어는 재귀가 깊어질 수 있어 스레드마다 8 MiB 스택을 쓰고, 20초 동안 데이터를 전혀 받지 않는 연결은 닫습니다. Tokio 런타임에 `thread_stack_size`를 지정하고, 멈춘 연결은 애플리케이션의 서버에서 제한하세요. glibc를 쓰는 Linux에서는 메모리 할당에 [jemalloc](https://crates.io/crates/tikv-jemallocator)도 사용합니다. CPU 네 개를 쓴 로컬 테스트에서 초당 검색 수가 1.5배로 늘었습니다.
+세 가지는 라우터가 아니라 서버 프로그램에 있습니다. 긴 검색어는 재귀가 깊어질 수 있어 스레드마다 8 MiB 스택을 쓰고, 20초 동안 데이터를 전혀 받지 않는 연결은 닫습니다. Tokio 런타임에 `thread_stack_size`를 지정하고, 멈춘 연결은 애플리케이션의 서버에서 제한하세요. glibc를 쓰는 Linux에서는 메모리 할당에 [jemalloc](https://crates.io/crates/tikv-jemallocator)도 사용합니다. CPU 네 개를 쓴 로컬 테스트에서 초당 검색 수가 1.5배로 늘었습니다. 이 의존성은 기본 기능인 `jemalloc`이 추가합니다. 한 번의 빌드에는 jemalloc을 한 버전만 넣을 수 있으므로, 애플리케이션이 다른 버전을 쓴다면 TextQ에 `default-features = false`와 `features = ["gcs", "s3"]`를 지정하세요.
 
 기존 함수 `app`, `app_with_cache`, `app_with_encryption`, `app_with_write_keys`, `app_with_profiles`도 계속 사용할 수 있으며 라우터만 반환합니다.
 
@@ -410,7 +410,7 @@ printf 'Authorization: Bearer %s\n' "$TEXTQ_MASTER_KEY" |
 | `textq_automatic_optimizations_total` | `outcome`별 백그라운드 [최적화](#인덱스-최적화) 횟수입니다. 값은 `ok` 또는 `failed`입니다. |
 | `textq_automatic_prunes_total` | `outcome`별 백그라운드 [이전 버전 제거](#이전-버전-제거) 횟수입니다. 값은 `ok` 또는 `failed`입니다. |
 | `textq_optimization_tasks_total` | `outcome`별 [Cloud Tasks](#cloud-tasks로-최적화-시작하기) 요청 횟수입니다. 값은 `ok` 또는 `failed`입니다. |
-| `textq_active_requests` | `lane`별로 처리 중인 요청 수입니다. `reader`는 검색 키, `trusted`는 쓰기 키와 관리자 키, `optimizer`는 최적화 키입니다. 각각 [별도의 슬롯](api.ko.md#동시-처리와-시간-제한)을 사용합니다. |
+| `textq_active_requests` | `lane`별로 처리 중인 요청 수입니다. 여러 질의를 한 번에 보낸 요청은 실행 중인 질의마다 따로 셉니다. `reader`는 검색 키, `trusted`는 쓰기 키와 관리자 키, `optimizer`는 최적화 키입니다. 각각 [별도의 슬롯](api.ko.md#동시-처리와-시간-제한)을 사용합니다. |
 
 지표와 요청 로그에는 `/indexes/{index}/search` 같은 경로 형식만 기록합니다. 인덱스 이름, 문서 ID, 검색어와 키는 포함하지 않습니다. 응답을 받기 전에 클라이언트 연결이 끊긴 요청은 상태 `499`로 집계합니다. 이때도 서버는 쓰기를 끝까지 마칩니다. 상태 코드가 500 이상인 요청은 경고로 기록합니다. 모든 요청을 기록하려면 `RUST_LOG=lancedb_textq=debug`를 설정하세요.
 

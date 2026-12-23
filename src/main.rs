@@ -21,7 +21,7 @@ use tracing_subscriber::EnvFilter;
 use self::listener::Impatient;
 
 /// Searches allocate from many threads at once, which slows down the allocator of glibc.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(all(feature = "jemalloc", target_os = "linux", target_env = "gnu"))]
 #[global_allocator]
 static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
@@ -96,7 +96,16 @@ async fn serve() -> anyhow::Result<()> {
         "TEXTQ_SHUTDOWN_TIMEOUT_SECONDS must be at most {MAX_GRACE}"
     );
     let grace = Duration::from_secs(grace);
-    let app = AppBuilder::from_env()?.build().await?;
+    // Opening indexes can take a while. As the first process of a container, the server would
+    // miss a signal that arrives before it listens for one.
+    let mut shutdown = std::pin::pin!(shutdown()?);
+    let app = tokio::select! {
+        app = AppBuilder::from_env()?.build() => app?,
+        () = &mut shutdown => {
+            tracing::info!("stopping before the start");
+            return Ok(());
+        }
+    };
     let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).await?;
     tracing::info!(address = %listener.local_addr()?, "TextQ listening");
     let listener = Impatient {
@@ -115,7 +124,7 @@ async fn serve() -> anyhow::Result<()> {
     let mut server = std::pin::pin!(server.into_future());
     tokio::select! {
         result = &mut server => return Ok(result?),
-        () = shutdown() => stopping.notify_one(),
+        () = shutdown => stopping.notify_one(),
     }
     // One stalled client must not hold the process until the platform kills it.
     tracing::info!("shutting down");
@@ -132,18 +141,25 @@ async fn serve() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn shutdown() {
+/// Listen for the signals that stop the server from now on, and wait for the first one.
+fn shutdown() -> std::io::Result<impl Future<Output = ()>> {
     #[cfg(unix)]
     {
-        let mut terminate = signal::unix::signal(signal::unix::SignalKind::terminate())
-            .expect("register SIGTERM handler");
-        tokio::select! {
-            _ = signal::ctrl_c() => (),
-            _ = terminate.recv() => (),
-        }
+        use signal::unix::{SignalKind, signal};
+
+        let mut terminate = signal(SignalKind::terminate())?;
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        Ok(async move {
+            tokio::select! {
+                _ = terminate.recv() => (),
+                _ = interrupt.recv() => (),
+            }
+        })
     }
     #[cfg(not(unix))]
-    let _ = signal::ctrl_c().await;
+    Ok(async {
+        let _ = signal::ctrl_c().await;
+    })
 }
 
 #[cfg(test)]

@@ -18,7 +18,7 @@ use axum::{
 use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
 use http_body::{Frame, SizeHint};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 
 use crate::{
     api::Shared,
@@ -95,6 +95,34 @@ impl Lane {
     pub fn active(&self) -> usize {
         self.slots as usize - self.work.available_permits()
     }
+
+    /// Let the parts of an admitted request run at the same time.
+    pub fn share(&self) -> Share<'_> {
+        let own = Semaphore::new(1);
+        Share { lane: self, own }
+    }
+}
+
+/// The slot of a request, and others that nobody needs right now. Each part takes one, so the
+/// work of a lane never takes more memory than its number of slots allows.
+pub(crate) struct Share<'a> {
+    lane: &'a Lane,
+    own: Semaphore,
+}
+
+impl Share<'_> {
+    pub async fn slot(&self) -> Result<SemaphorePermit<'_>> {
+        if let Ok(own) = self.own.try_acquire() {
+            return Ok(own);
+        }
+        // Leave half of the slots to other requests.
+        if self.lane.active() < self.lane.slots as usize / 2
+            && let Ok(free) = self.lane.work.try_acquire()
+        {
+            return Ok(free);
+        }
+        self.own.acquire().await.map_err(Error::internal)
+    }
 }
 
 struct Unread {
@@ -143,7 +171,7 @@ impl Default for Lanes {
 }
 
 impl Lanes {
-    fn of(&self, who: &Principal) -> &Lane {
+    pub fn of(&self, who: &Principal) -> &Lane {
         match who {
             Principal::Reader { .. } => &self.readers,
             Principal::Admin | Principal::Writer { .. } => &self.trusted,
@@ -297,6 +325,27 @@ mod tests {
             StatusCode::SERVICE_UNAVAILABLE
         );
         assert_eq!(lane.uploads.available_permits(), 2);
+    }
+
+    #[tokio::test]
+    async fn parts_of_a_request_leave_half_of_the_slots_to_others() {
+        let lane = Lane::new("reader", 8, Duration::from_secs(1), 6);
+        let _admitted = lane.enter(Body::empty(), 10).await.unwrap();
+        let share = lane.share();
+        let own = share.slot().await.unwrap();
+        let free = [share.slot().await.unwrap(), share.slot().await.unwrap()];
+        assert_eq!(lane.active(), 3);
+        // Further parts wait for the slot of the request, which nobody else can take.
+        let mut next = Box::pin(share.slot());
+        assert!(futures::poll!(&mut next).is_pending());
+        drop(free);
+        assert_eq!(lane.active(), 1);
+        drop(own);
+        let _next = next.await.unwrap();
+
+        // A busy server runs the parts one after the other.
+        let _others = lane.work.try_acquire_many(3).unwrap();
+        assert!(futures::poll!(Box::pin(share.slot())).is_pending());
     }
 
     #[tokio::test]

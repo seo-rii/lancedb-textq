@@ -33,7 +33,7 @@ const READY_TIMEOUT: Duration = Duration::from_secs(3);
 /// Open this many indexes at a time, and start without the rest after this time.
 const PRELOADS: usize = 4;
 const PRELOAD_TIMEOUT: Duration = Duration::from_secs(30);
-/// Searches of one request that run at the same time. They share its slot.
+/// Searches of one request that run at the same time if enough slots are free.
 const MAX_PARALLEL_QUERIES: usize = 4;
 
 pub(crate) struct Service {
@@ -397,7 +397,16 @@ pub(crate) async fn multi_search(
     for query in &batch.queries {
         who.read(&query.index)?;
     }
+    let share = app.lanes.of(&who).share();
+    // One request takes only one of the few places at the embedding endpoint.
+    let embedding = tokio::sync::Mutex::new(());
     let search = async |(i, query): (usize, IndexedSearch)| {
+        let natural = query.request.natural.as_ref();
+        let _embedding = match natural.is_some_and(|natural| natural.may_embed()) {
+            true => Some(embedding.lock().await),
+            false => None,
+        };
+        let _slot = share.slot().await?;
         let within = |e: Error| e.within(format_args!("queries[{i}]"));
         let collection = app.store.get(&query.index).await.map_err(within)?;
         let page = collection.search(&who, query.request, &app.cache).await;

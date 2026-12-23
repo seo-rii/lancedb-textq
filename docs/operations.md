@@ -63,7 +63,7 @@ All keys must be distinct across roles and contain 16–512 visible ASCII charac
 
 Give `WRITER_KEY` only to a trusted ingestion service. It can replace and delete any document in `problems`, including private records, and set visibility on new versions. A writer has no search or index management access. Each writer entry accepts only `key` and `indexes`. In Rust, pass a `Vec<WriteKey>` to [`AppBuilder::writers`](#embedding-textq-in-a-rust-application).
 
-`TEXTQ_OPTIMIZE_KEY` is for a task queue or scheduler that stores its key where other people can read it. It can start an optimization of any index and nothing else, not even read a document. In Rust, use `AppBuilder::optimize_key`.
+`TEXTQ_OPTIMIZE_KEY` is for a task queue or scheduler that stores its key where other people can read it. It can only start an optimization of any index. That also [removes old versions](#removing-old-versions) that were replaced longer ago than `TEXTQ_PRUNE_AFTER_HOURS`. It cannot do anything else, not even read a document. In Rust, use `AppBuilder::optimize_key`.
 
 A key's subject comes from server configuration. Anyone holding that key gets its full access. Keep administrator and user-specific keys in a trusted backend. If you omit `access` from an index definition, every reader authorized for that index can see all live documents. A reader can request the whole document by omitting `attributesToRetrieve`. Omit sensitive fields during ingestion.
 
@@ -197,7 +197,7 @@ The [installer](../scripts/install-ko-dic.sh) uses Python 3, verifies download c
 
 Plan memory for the dictionary. Every full-text field with `ko-dic` loads its own copy, about 115 MiB, on each server that searches or optimizes the index. An optimization needs more copies while it runs. In a local test with 200 short documents, a server with one such field used about 300 MiB and up to 600 MiB while optimizing. With three fields it used about 560 MiB and up to 1,020 MiB. If another server drops or replaces an index, this memory becomes free with the next request for it, or within 15 minutes without one.
 
-The default build includes GCS and S3 support. For local storage only, use `cargo run --release --locked --no-default-features`.
+The default build includes GCS and S3 support. For local storage only, use `cargo run --release --locked --no-default-features --features jemalloc`.
 
 ### Opening indexes at startup
 
@@ -243,7 +243,7 @@ Call `app.begin_shutdown(limit)` as soon as you want to stop. It ends background
 
 Pass a `MaintenanceConfig` to `AppBuilder::maintenance` to change when and how indexes are [optimized](#optimizing-indexes) and [old versions removed](#removing-old-versions). `AppBuilder::preload` takes the indexes to [open at startup](#opening-indexes-at-startup).
 
-Three things belong to the server program, not to the router. It runs its threads with 8 MiB stacks, because long queries need deep recursion, and it closes connections that accept no data for 20 seconds. Set `thread_stack_size` on your Tokio runtime and limit stalled connections in your own server. On Linux with glibc, it also allocates memory with [jemalloc](https://crates.io/crates/tikv-jemallocator), which raised the number of searches per second by half in a local test with four CPUs.
+Three things belong to the server program, not to the router. It runs its threads with 8 MiB stacks, because long queries need deep recursion, and it closes connections that accept no data for 20 seconds. Set `thread_stack_size` on your Tokio runtime and limit stalled connections in your own server. On Linux with glibc, it also allocates memory with [jemalloc](https://crates.io/crates/tikv-jemallocator), which raised the number of searches per second by half in a local test with four CPUs. The default feature `jemalloc` adds this dependency. A build can contain only one version of jemalloc, so if your application brings another one, use TextQ with `default-features = false` and `features = ["gcs", "s3"]`.
 
 The functions `app`, `app_with_cache`, `app_with_encryption`, `app_with_write_keys` and `app_with_profiles` remain available and return only the router.
 
@@ -410,7 +410,7 @@ For a storage-level backup, pause all writers and maintenance, then snapshot the
 | `textq_automatic_optimizations_total` | Background [optimizations](#optimizing-indexes) by `outcome`, `ok` or `failed`. |
 | `textq_automatic_prunes_total` | Background [removals of old versions](#removing-old-versions) by `outcome`, `ok` or `failed`. |
 | `textq_optimization_tasks_total` | Requests to [Cloud Tasks](#starting-optimization-from-cloud-tasks) by `outcome`, `ok` or `failed`. |
-| `textq_active_requests` | Requests in progress by `lane`: `reader`, `trusted` for writer and administrator keys, or `optimizer`. Each lane has its own [slots](api.md#concurrency-and-timeouts). |
+| `textq_active_requests` | Requests in progress by `lane`: `reader`, `trusted` for writer and administrator keys, or `optimizer`. Each query of a multi-search that runs counts separately. Each lane has its own [slots](api.md#concurrency-and-timeouts). |
 
 Metrics and access logs contain route templates such as `/indexes/{index}/search`. They never contain index names, document IDs, queries or keys. A request whose client disconnects before the response counts with status `499`. The server still finishes its writes. TextQ logs requests that end with a status of 500 or higher as warnings. To log every request, set `RUST_LOG=lancedb_textq=debug`.
 

@@ -10,9 +10,12 @@ readme = "README.md"
 publish = false
 
 [features]
-default = ["gcs", "s3"]
+default = ["gcs", "s3", "jemalloc"]
 gcs = ["lancedb/gcs"]
 s3 = ["lancedb/aws"]
+# Used by the server program only. A build can contain only one version of jemalloc, so an
+# application that embeds TextQ and brings its own needs a way to leave this out.
+jemalloc = ["dep:tikv-jemallocator"]
 
 [dependencies]
 anyhow = "1"
@@ -50,9 +53,8 @@ unicode-normalization = "0.1"
 uuid = { version = "1", features = ["v4"] }
 zeroize = "1"
 
-# Used by the server program only.
 [target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
-tikv-jemallocator = { version = "0.8", features = ["background_threads"] }
+tikv-jemallocator = { version = "0.8", features = ["background_threads"], optional = true }
 
 [dev-dependencies]
 tempfile = "3"

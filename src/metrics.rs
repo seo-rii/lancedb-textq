@@ -141,7 +141,7 @@ impl Metrics {
             );
         }
         out.push_str(
-            "# HELP textq_active_requests Admitted requests that have not finished.\n\
+            "# HELP textq_active_requests Work slots in use, one per request and one more per additional query that runs.\n\
              # TYPE textq_active_requests gauge\n",
         );
         for lane in lanes.iter() {

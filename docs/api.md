@@ -33,7 +33,7 @@ Send UTF-8 JSON with `Content-Type: application/json` for requests with bodies. 
 - The **admin key** (`TEXTQ_MASTER_KEY`) can manage every index and search all active documents, including private ones. Keep it on a trusted server.
 - Each **writer key** in `TEXTQ_WRITE_KEYS` can insert, replace and delete documents in its listed indexes. It cannot search, read documents or definitions, create or drop indexes or run optimization.
 - Each **reader key** in `TEXTQ_SEARCH_KEYS` has a fixed list of allowed index names and an optional `subject`. The server assigns these at startup. Clients cannot select a subject through a search request.
-- The **optimization key** in `TEXTQ_OPTIMIZE_KEY` can only call [`optimize`](#optimize-an-index), on every index.
+- The **optimization key** in `TEXTQ_OPTIMIZE_KEY` can only call [`optimize`](#optimize-an-index), on every index. This can also remove old versions.
 - Without an `access` rule, a reader authorized for the index can see every active document in it. With a rule, a reader can see a document when its public field is `true` or its owner matches the reader's subject. Missing or null public fields count as private.
 - Access applies to the **entire document**. A reader can omit `attributesToRetrieve` to receive all original fields, including those absent from the index definition. Remove sensitive fields before ingestion or use a separate index with its own keys. See [keys and document visibility](operations.md#keys-and-document-visibility) for configuration.
 
@@ -340,7 +340,7 @@ printf 'Authorization: Bearer %s\n' "$READER_KEY" |
     ]}'
 ```
 
-Submit 1–10 searches. Each entry adds `index` to a regular search request. TextQ authorizes all indexes before running the searches sequentially. The response contains one result per query in input order. The second example skips its only match. If any query fails, the request returns an error without partial results. Input errors start with the position of the query, for example `queries[1]: `. A misspelled option is an error, as in a single search. Separate searches can see different snapshots.
+Submit 1–10 searches. Each entry adds `index` to a regular search request. TextQ authorizes all indexes before running the searches. Up to four of them run at the same time while at least half of the [slots](#concurrency-and-timeouts) are free, except for hybrid searches that need an embedding. The response contains one result per query in input order. The second example skips its only match. If any query fails, the request returns an error without partial results. Input errors start with the position of the query, for example `queries[1]: `. A misspelled option is an error, as in a single search. Separate searches can see different snapshots.
 
 For admin requests, `X-TextQ-Cache` lists each query's status in input order, for example `redis,memory`.
 

@@ -2,6 +2,7 @@
 //! scan every row that is not indexed yet, and each small write adds files to open.
 //! Then remove the old versions that every write leaves behind.
 use std::{
+    future::pending,
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -28,6 +29,8 @@ const CLOCK_SKEW: Duration = Duration::from_secs(5);
 const REVIEW: Duration = Duration::from_secs(300);
 /// An optimization that ends early needs this long to release its lease and to answer.
 const FAREWELL: Duration = Duration::from_secs(2);
+/// Longer than any shutdown. The clock cannot hold every `Duration`.
+const MAX_GRACE: Duration = Duration::from_secs(365 * 24 * 3600);
 
 #[derive(Clone, Debug)]
 pub struct MaintenanceConfig {
@@ -113,6 +116,7 @@ impl Maintenance {
     /// for can go on for a while, but it ends in time to release its lease. The other
     /// servers would otherwise wait minutes for the lease to expire.
     pub fn stop(&self, grace: Duration) {
+        let grace = grace.min(MAX_GRACE);
         let end = Instant::now() + grace.saturating_sub(FAREWELL.min(grace / 4));
         self.end
             .send_modify(|known| *known = Some(known.map_or(end, |known| known.min(end))));
@@ -121,12 +125,20 @@ impl Maintenance {
     /// Wait until work of this kind has to end.
     pub async fn stopped(&self, work: Work) {
         let mut end = self.end.subscribe();
-        // The sender lives as long as this value.
-        let Ok(end) = end.wait_for(Option::is_some).await.map(|end| *end) else {
-            return;
-        };
-        if let (Work::Requested, Some(end)) = (work, end) {
-            sleep_until(end.into()).await;
+        loop {
+            let known = *end.borrow_and_update();
+            let over = async {
+                match (known, work) {
+                    (None, _) => pending().await,
+                    (Some(_), Work::Background) => (),
+                    (Some(end), Work::Requested) => sleep_until(end.into()).await,
+                }
+            };
+            tokio::select! {
+                () = over => return,
+                // Another call can bring the end forward.
+                Ok(()) = end.changed() => (),
+            }
         }
     }
 
@@ -368,5 +380,22 @@ mod tests {
         assert!(rest.remaining() > Duration::from_secs(50));
         rest.start(Duration::ZERO);
         assert!(rest.remaining().is_zero());
+    }
+    #[tokio::test]
+    async fn the_earliest_end_counts() {
+        let maintenance = Maintenance::new(MaintenanceConfig::default(), None).unwrap();
+        let end = maintenance.stopped(Work::Requested);
+        let mut end = std::pin::pin!(end);
+        assert!(futures::poll!(&mut end).is_pending());
+        // No period is too long for the clock.
+        maintenance.stop(Duration::MAX);
+        assert!(maintenance.is_stopping());
+        maintenance.stopped(Work::Background).await;
+        assert!(futures::poll!(&mut end).is_pending());
+        // The one who already waits for the later end learns of the new one.
+        maintenance.stop(Duration::from_millis(40));
+        maintenance.stop(Duration::from_secs(60));
+        let limit = Duration::from_secs(5);
+        tokio::time::timeout(limit, end).await.unwrap();
     }
 }

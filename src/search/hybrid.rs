@@ -47,6 +47,13 @@ fn default_min_score() -> f32 {
     0.5
 }
 
+impl Natural {
+    /// Whether the search can need the embedding endpoint.
+    pub fn may_embed(&self) -> bool {
+        self.hybrid.as_ref().is_some_and(|h| h.vector.is_none())
+    }
+}
+
 impl Hybrid {
     fn when(&self) -> When {
         self.when.unwrap_or(if self.vector.is_some() {
