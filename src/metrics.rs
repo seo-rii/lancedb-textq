@@ -29,6 +29,7 @@ pub(crate) struct Metrics {
     pages: Mutex<BTreeMap<&'static str, u64>>,
     optimizations: Mutex<BTreeMap<&'static str, u64>>,
     optimization_tasks: Mutex<BTreeMap<&'static str, u64>>,
+    prunes: Mutex<BTreeMap<&'static str, u64>>,
 }
 
 #[derive(Default)]
@@ -68,6 +69,11 @@ impl Metrics {
     /// Count a request to the queue that starts optimizations.
     pub fn optimization_task(&self, outcome: &'static str) {
         *lock(&self.optimization_tasks).entry(outcome).or_default() += 1;
+    }
+
+    /// Count a finished removal of old versions in the background.
+    pub fn prune(&self, outcome: &'static str) {
+        *lock(&self.prunes).entry(outcome).or_default() += 1;
     }
 
     pub fn render(&self, lanes: &Lanes, file_reads: [(&'static str, u64); 2]) -> String {
@@ -122,6 +128,16 @@ impl Metrics {
             let _ = writeln!(
                 out,
                 "textq_optimization_tasks_total{{outcome=\"{outcome}\"}} {count}"
+            );
+        }
+        out.push_str(
+            "# HELP textq_automatic_prunes_total Background removals of old versions by outcome.\n\
+             # TYPE textq_automatic_prunes_total counter\n",
+        );
+        for (outcome, count) in &*lock(&self.prunes) {
+            let _ = writeln!(
+                out,
+                "textq_automatic_prunes_total{{outcome=\"{outcome}\"}} {count}"
             );
         }
         out.push_str(

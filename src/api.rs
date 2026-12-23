@@ -19,7 +19,7 @@ use crate::{
     auth::{Keys, Principal},
     cache::SearchCache,
     error::{Error, Result},
-    maintenance::Maintenance,
+    maintenance::{Maintenance, Work},
     metrics::Metrics,
     model::{
         Config, Deletion, Documents, IndexedSearch, MultiSearch, Search, Tombstone, WriteStats,
@@ -298,11 +298,15 @@ pub(crate) async fn optimize(
     let collection = app.store.writable(&index).await?;
     let outcome = match options.min_unindexed_rows {
         Some(rows) => app.check(&collection, rows).await?,
-        None => app.store.optimize(&collection, None).await?,
+        None => {
+            let stop = app.maintenance.stopped(Work::Requested);
+            app.store.optimize(&collection, None, stop).await?
+        }
     };
     let status = match outcome {
         Optimized::Done => "ok",
         Optimized::NotNeeded | Optimized::Busy => "skipped",
+        Optimized::Stopped => return Err(Error::stopping()),
     };
     Ok(Json(json!({"status": status})))
 }

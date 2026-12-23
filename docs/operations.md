@@ -39,6 +39,7 @@ TextQ reads its configuration at startup. Apply changes by restarting the binary
 | `TEXTQ_OPTIMIZE_QUEUE` | Unset | [Cloud Tasks queue](#starting-optimization-from-cloud-tasks) that starts background optimization, as `projects/<project>/locations/<location>/queues/<queue>`. |
 | `TEXTQ_OPTIMIZE_URL` | Unset | Base URL of the server that the queue calls. Required with a queue. Use HTTPS or loopback HTTP. |
 | `TEXTQ_OPTIMIZE_SERVICE_ACCOUNT` | Unset | Service account whose ID token the queue sends. Required if the called service is private. |
+| `TEXTQ_PRUNE_AFTER_HOURS` | `168` | [Remove table versions](#removing-old-versions) in the background once they were replaced this many hours ago. Set to `0` to keep them all. |
 | `TEXTQ_SHUTDOWN_TIMEOUT_SECONDS` | `25` | Seconds to finish requests and writes after a termination signal, at most 86,400. See [stopping a server](#stopping-a-server). |
 | `RUST_LOG` | `lancedb_textq=info` | Rust tracing filter. An empty value counts as unset. See [metrics and logs](#metrics-and-logs). |
 
@@ -193,7 +194,7 @@ cargo run --release --locked
 
 The [installer](../scripts/install-ko-dic.sh) uses Python 3, verifies download checksums and records an absolute dictionary path. Install at the final runtime path. If the installer refuses to overwrite a directory, select a fresh model root and reinstall. Use the same dictionary on each replica. The image already includes it. Substring matching, Hangul initials and `simple` full-text search work without it.
 
-Plan memory for the dictionary. Every full-text field with `ko-dic` loads its own copy, about 115 MiB, on each server that searches or optimizes the index. An optimization needs more copies while it runs. In a local test with 200 short documents, a server with one such field used about 300 MiB and up to 600 MiB while optimizing. With three fields it used about 560 MiB and up to 1,020 MiB.
+Plan memory for the dictionary. Every full-text field with `ko-dic` loads its own copy, about 115 MiB, on each server that searches or optimizes the index. An optimization needs more copies while it runs. In a local test with 200 short documents, a server with one such field used about 300 MiB and up to 600 MiB while optimizing. With three fields it used about 560 MiB and up to 1,020 MiB. If another server drops or replaces an index, this memory becomes free with the next request for it, or within 15 minutes without one.
 
 The default build includes GCS and S3 support. For local storage only, use `cargo run --release --locked --no-default-features`.
 
@@ -201,7 +202,9 @@ The default build includes GCS and S3 support. For local storage only, use `carg
 
 On Ctrl+C or `SIGTERM`, TextQ stops accepting connections and finishes the requests in progress. It then waits for writes whose clients have already disconnected. After `TEXTQ_SHUTDOWN_TIMEOUT_SECONDS`, 25 by default, it exits even if some work is unfinished and logs a warning.
 
-Give the platform more time than this setting before it kills the process. The Compose file allows 30 seconds, which is also the Kubernetes default. Cloud Run allows only 10 seconds, so set the variable to `8` there. A write that was cut off is safe to repeat with the same versions. A [background optimization](#optimizing-indexes) can also be cut off without harm. It starts over after a later write.
+Give the platform more time than this setting before it kills the process. The Compose file allows 30 seconds, which is also the Kubernetes default. Cloud Run allows only 10 seconds, so set the variable to `8` there. A write that was cut off is safe to repeat with the same versions.
+
+A [background optimization](#optimizing-indexes) ends at once. An `optimize` call can go on until about two seconds before the end and then gets HTTP 503 with the code `busy`. Neither does any harm, and another server can take over right away. The background starts over after a later write.
 
 ### Embedding TextQ in a Rust application
 
@@ -225,7 +228,9 @@ axum::serve(listener, app.router())
 app.drain(Duration::from_secs(25)).await;
 ```
 
-Pass a `MaintenanceConfig` to `AppBuilder::maintenance` to change when and how indexes are [optimized](#optimizing-indexes).
+Call `app.begin_shutdown(limit)` as soon as you want to stop. It ends background work, while `drain` alone does so only after the last connection has closed.
+
+Pass a `MaintenanceConfig` to `AppBuilder::maintenance` to change when and how indexes are [optimized](#optimizing-indexes) and [old versions removed](#removing-old-versions).
 
 Three things belong to the server program, not to the router. It runs its threads with 8 MiB stacks, because long queries need deep recursion, and it closes connections that accept no data for 20 seconds. Set `thread_stack_size` on your Tokio runtime and limit stalled connections in your own server. On Linux with glibc, it also allocates memory with [jemalloc](https://crates.io/crates/tikv-jemallocator), which raised the number of searches per second by half in a local test with four CPUs.
 
@@ -281,7 +286,7 @@ Local validation covered a filesystem, a GCS XML API emulator and S3-compatible 
 
 Writes are searchable at once, but every search scans the rows that the indexes do not cover yet, and each small write adds files to read. In a local test with 30 ms per storage request, 1,500 one-document writes raised the first search of a new process from 1.0 to 2.7 seconds. Optimization merges these files and updates the indexes.
 
-**TextQ does this in the background.** One minute after a write, a server checks the index. If at least `TEXTQ_OPTIMIZE_AFTER_ROWS` rows are not indexed, 500 by default, it optimizes the index. A server works on one index at a time, and only one server at a time works on an index. It claims the index with a small object, `.textq-optimize-<index>`, next to the tables. If that server stops midway, another one can take over after five minutes. Reads and writes continue meanwhile, although they share the CPU and memory of that server. A server rests nine times as long as its last run took, so a growing index never keeps it busy all the time.
+**TextQ does this in the background.** One minute after a write, a server checks the index. If at least `TEXTQ_OPTIMIZE_AFTER_ROWS` rows are not indexed, 500 by default, it optimizes the index. A server works on one index at a time, and only one server at a time works on an index. It claims the index with a small object, `.textq-optimize-<index>`, next to the tables. If that server crashes midway, another one can take over after five minutes. After a [normal stop](#stopping-a-server) it can do so at once. Reads and writes continue meanwhile, although they share the CPU and memory of that server. A server rests nine times as long as its last run took, so a growing index never keeps it busy all the time.
 
 A server only checks indexes that it writes to. After a bulk load, call `optimize` yourself instead of waiting. The request waits for completion, so allow enough time in the client and any proxy. The [API](api.md#optimize-an-index) returns `{"status":"ok"}` on success.
 
@@ -294,7 +299,7 @@ printf 'Authorization: Bearer %s\n' "$TEXTQ_MASTER_KEY" |
 
 - Let [Cloud Tasks](#starting-optimization-from-cloud-tasks) start the work. It then runs within a request and can have a service of its own.
 - Switch the service to instance-based billing with `--no-cpu-throttling`.
-- Set `TEXTQ_OPTIMIZE_AFTER_ROWS=0` and call `optimize?minUnindexedRows=500` for each index every few minutes from a scheduled job. The work then runs within the request. Below the limit, or while another server is at work, the call returns `{"status":"skipped"}` right away. Send `TEXTQ_OPTIMIZE_KEY` in the `X-TextQ-Key` header, because Cloud Scheduler [replaces `Authorization`](https://docs.cloud.google.com/scheduler/docs/reference/rest/v1/projects.locations.jobs) when it adds an ID token.
+- Set `TEXTQ_OPTIMIZE_AFTER_ROWS=0` and call `optimize?minUnindexedRows=500` for each index every few minutes from a scheduled job. The work then runs within the request. Below the limit, or while another server is at work, the call returns `{"status":"skipped"}`. Send `TEXTQ_OPTIMIZE_KEY` in the `X-TextQ-Key` header, because Cloud Scheduler [replaces `Authorization`](https://docs.cloud.google.com/scheduler/docs/reference/rest/v1/projects.locations.jobs) when it adds an ID token.
 
 Watch `unindexedRows` in [`stats`](api.md#list-inspect-and-drop-indexes) and the metric `textq_automatic_optimizations_total`. If the number keeps growing, look for `cannot optimize index` and `cannot queue an optimization` in the logs.
 
@@ -326,14 +331,20 @@ TextQ gets its access token from the metadata server, so this works only on Goog
 
 ### Removing old versions
 
-Every committed change adds a table version. Older versions keep replaced and deleted documents, and the files they use are never freed on their own. Remove them on a schedule of your own, separately from optimization.
+Every committed change adds a table version. Older versions keep replaced and deleted documents and the files of replaced search indexes. In a local test with 10,000 documents, twelve optimizations with 500 changed documents each raised the storage from 15 to 138 MiB.
+
+**TextQ removes versions in the background once they were replaced seven days ago.** Change this with `TEXTQ_PRUNE_AFTER_HOURS`. A shorter time saves storage if an index changes all day. `0` keeps every version. A removed version cannot be restored, so choose a time longer than your slowest search and longer than the time you may want to go back.
+
+This belongs to [background optimization](#optimizing-indexes) and runs even if few rows wait for the search indexes. A server that has written to an index looks for old versions after a write and, while it runs, every few minutes. With a queue or a scheduled job, `optimize?minUnindexedRows=500` does it. Removal starts once some versions have been due for another seventh of the time, one day by default, and only one server at a time removes them. Look for `removed old versions` and `cannot remove old versions` in the logs.
+
+To remove versions yourself, for example before the first automatic run or with `TEXTQ_OPTIMIZE_AFTER_ROWS=0` and no scheduled job:
 
 ```sh
 printf 'Authorization: Bearer %s\n' "$TEXTQ_MASTER_KEY" |
   curl -fsS -X POST -H @- "$URL/indexes/problems/prune?olderThanHours=168"
 ```
 
-This removes every version that had already been replaced seven days ago and reports the number of versions and bytes. A version that was current at any time since then stays, so a search that started before the last write can finish. Choose an age longer than your slowest search and longer than the time you may want to go back, because a removed version cannot be restored. Removal reads the metadata of every version, so the first run on an index with thousands of them can take a while. It does not hold up writes. Files that belong to no version stay for at least seven days, since another server could still be committing them.
+This removes every version that had already been replaced seven days ago and reports the number of versions and bytes. A version that was current at any time since then stays, so a search that started before the last write can finish. Removal reads the metadata of every version, so the first run on an index with thousands of them can take a while. It does not hold up writes. Files that belong to no version stay for at least seven days, since another server could still be committing them.
 
 Deletion records a versioned tombstone, which optimization keeps. A deleted document no longer appears in any result, but **its content can remain in storage even after optimization and the removal of old versions**. Lance only marks the row as deleted and rewrites a large data file once a tenth of its rows are gone. To be certain that the content is gone, [rebuild the index](#recovery-and-rebuilding) from the source and drop the old one. Include backups in your retention plan. Deleting individual Lance files yourself can break active tables.
 
@@ -386,6 +397,7 @@ For a storage-level backup, pause all writers and maintenance, then snapshot the
 | `textq_result_pages_total` | Result pages by `cache` outcome, `memory`, `redis`, `miss` or `bypass`. |
 | `textq_file_reads_total` | Reads of index files in an object store by `source`, `memory` for the [file cache](#file-cache) or `storage`. |
 | `textq_automatic_optimizations_total` | Background [optimizations](#optimizing-indexes) by `outcome`, `ok` or `failed`. |
+| `textq_automatic_prunes_total` | Background [removals of old versions](#removing-old-versions) by `outcome`, `ok` or `failed`. |
 | `textq_optimization_tasks_total` | Requests to [Cloud Tasks](#starting-optimization-from-cloud-tasks) by `outcome`, `ok` or `failed`. |
 | `textq_active_requests` | Requests in progress by `lane`: `reader`, `trusted` for writer and administrator keys, or `optimizer`. Each lane has its own [slots](api.md#concurrency-and-timeouts). |
 
@@ -401,7 +413,7 @@ Metrics and access logs contain route templates such as `/indexes/{index}/search
 | HTTP 501 on writes | Use a backend that honors conditional creation. Check the provider's behavior with concurrent clients. |
 | HTTP 503 | Inspect the [`code`](api.md#errors-and-retries). For `server_misconfigured`, check the server log for missing `ko-dic` files, a search profile that does not match its index or an embedding endpoint that rejects requests. For other codes, complete initial indexing or reduce concurrency. Honor `Retry-After` and use bounded backoff for transient errors. |
 | HTTP 500 | Inspect server logs, storage permissions and available space. Determine whether data was committed before retrying with the same versions. |
-| Storage keeps growing | Every change keeps the previous version. [Remove old versions](#removing-old-versions). |
+| Storage keeps growing | Every change keeps the previous version for seven days by default. [Remove old versions](#removing-old-versions) sooner. |
 | A decimal is rejected | The index uses [format 1](#index-formats). |
 | Slow queries | Measure broad queries, large offsets and storage round trips. Exact totals require processing matching row IDs even for short pages. |
 

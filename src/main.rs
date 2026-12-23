@@ -121,6 +121,7 @@ async fn serve() -> anyhow::Result<()> {
     // One stalled client must not hold the process until the platform kills it.
     tracing::info!("shutting down");
     let deadline = Instant::now() + grace;
+    app.begin_shutdown(grace);
     match timeout_at(deadline, server).await {
         Ok(result) => result?,
         Err(_) => tracing::warn!("closing connections that did not finish in time"),

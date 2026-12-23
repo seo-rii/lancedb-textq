@@ -119,9 +119,9 @@ impl AppBuilder {
         let files = self.cache.file_memory_mib;
         let cache = SearchCache::new(self.cache, secret)?;
         let store = Store::connect(&self.uri, &self.encryption, self.profiles, files).await?;
-        Ok(App {
-            service: Arc::new(Service::new(store, cache, keys, maintenance)),
-        })
+        let service = Arc::new(Service::new(store, cache, keys, maintenance));
+        service.start_reviews();
+        Ok(App { service })
     }
 }
 
@@ -182,12 +182,23 @@ impl App {
             .with_state(service)
     }
 
+    /// Call this when a shutdown begins that may take this long. It stops optimizations in
+    /// the background at once, and shortly before the end also those that a client waits
+    /// for, so that another server can take over right away. Everything else goes on.
+    pub fn begin_shutdown(&self, grace: Duration) {
+        self.service.maintenance.stop(grace);
+    }
+
     /// Wait for admitted requests. A write continues even if its client is gone, so
-    /// call this after the listener has stopped and before the process exits.
+    /// call this after the listener has stopped and before the process exits. It includes
+    /// [`begin_shutdown`](Self::begin_shutdown).
     pub async fn drain(&self, limit: Duration) -> bool {
-        tokio::time::timeout(limit, self.service.lanes.drain())
-            .await
-            .is_ok()
+        self.begin_shutdown(limit);
+        let finished = async {
+            self.service.lanes.drain().await;
+            self.service.maintenance.drain().await;
+        };
+        tokio::time::timeout(limit, finished).await.is_ok()
     }
 }
 

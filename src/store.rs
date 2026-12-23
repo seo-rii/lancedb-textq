@@ -117,6 +117,8 @@ pub struct Collection {
     identity: HashMap<String, String>,
     same: Arc<SameTable>,
     stale: AtomicBool,
+    /// Someone has looked for the latest revision since the last review.
+    checked: AtomicBool,
     /// Asking storage for the latest revision takes about as long as a search.
     remote: bool,
     /// The last check found the revision that we knew.
@@ -131,6 +133,8 @@ pub enum Optimized {
     NotNeeded,
     /// Another task or server is optimizing the same index.
     Busy,
+    /// This server is about to exit.
+    Stopped,
 }
 
 #[derive(Default, Serialize)]
@@ -265,13 +269,24 @@ impl Store {
     }
 
     /// Compact files and bring every index up to date. With a minimum, do so only if
-    /// that many rows are missing from a search index and nobody else is at it.
-    pub async fn optimize(&self, index: &Collection, minimum: Option<u64>) -> Result<Optimized> {
-        let outcome = self.run_optimize(index, minimum).await;
+    /// that many rows are missing from a search index and nobody else is at it. Give up
+    /// on `stop`, which does no harm and lets another server take over.
+    pub async fn optimize(
+        &self,
+        index: &Collection,
+        minimum: Option<u64>,
+        stop: impl Future<Output = ()>,
+    ) -> Result<Optimized> {
+        let outcome = self.run_optimize(index, minimum, stop).await;
         index.confirm(outcome).await
     }
 
-    async fn run_optimize(&self, index: &Collection, minimum: Option<u64>) -> Result<Optimized> {
+    async fn run_optimize(
+        &self,
+        index: &Collection,
+        minimum: Option<u64>,
+        stop: impl Future<Output = ()>,
+    ) -> Result<Optimized> {
         let _guard = match minimum {
             None => index.maintain().await?,
             Some(minimum) => {
@@ -284,13 +299,72 @@ impl Store {
                 guard
             }
         };
+        let work = async {
+            tokio::select! {
+                biased;
+                () = stop => Ok(Optimized::Stopped),
+                result = index.optimize() => result.map(|()| Optimized::Done),
+            }
+        };
         match self.storage.lease(&index.config.name).await? {
-            Some(lease) => lease.hold(index.optimize()).await?,
-            None if minimum.is_some() => return Ok(Optimized::Busy),
+            Some(lease) => lease.hold(work).await,
+            None if minimum.is_some() => Ok(Optimized::Busy),
             // An explicit call promises that earlier writes are indexed on return.
-            None => index.optimize().await?,
+            None => work.await,
         }
-        Ok(Optimized::Done)
+    }
+
+    /// Remove the versions that were replaced longer than `age` ago. That reads the metadata
+    /// of all versions, so wait until some have been due for the time `spare`. Does nothing
+    /// if someone else is at work on the index.
+    pub async fn prune_older(
+        &self,
+        index: &Collection,
+        age: Duration,
+        spare: Duration,
+        stop: impl Future<Output = ()>,
+    ) -> Result<Option<Pruned>> {
+        let Ok(_guard) = index.maintenance.try_lock() else {
+            return Ok(None);
+        };
+        let name = &index.config.name;
+        let before = |age| SystemTime::now().checked_sub(age).unwrap_or(UNIX_EPOCH);
+        let table = format!("{TABLE_PREFIX}{name}.lance");
+        let due = self.storage.replaced_by(&table, before(age + spare));
+        if !due.await? {
+            return Ok(None);
+        }
+        let Some(lease) = self.storage.lease(name).await? else {
+            return Ok(None);
+        };
+        let work = async {
+            tokio::select! {
+                biased;
+                () = stop => Ok(None),
+                result = index.prune(before(age)) => result.map(Some),
+            }
+        };
+        lease.hold(work).await
+    }
+
+    /// Release every open index that another server has dropped or replaced, and return the
+    /// others. A request would notice it, too, but perhaps none comes for that name again.
+    pub async fn review(&self) -> Vec<Arc<Collection>> {
+        let open: Vec<_> = self.open.read().await.values().cloned().collect();
+        let mut current = Vec::with_capacity(open.len());
+        for index in open {
+            if !index.checked.load(Ordering::Acquire) && !index.is_stale() {
+                // Any other error tells nothing about the index.
+                let _ = index.latest().await;
+            }
+            index.checked.store(false, Ordering::Release);
+            if index.is_stale() {
+                self.forget(&index.config.name, &index).await;
+            } else {
+                current.push(index);
+            }
+        }
+        current
     }
 
     async fn forget(&self, name: &str, stale: &Arc<Collection>) {
@@ -300,7 +374,7 @@ impl Store {
             open.remove(name);
         }
         drop(open);
-        stale.cache.clear().await;
+        stale.retire().await;
     }
 
     /// Whether storage answers. This reads one small object and creates nothing.
@@ -394,6 +468,7 @@ impl Collection {
             identity,
             same,
             stale: AtomicBool::new(false),
+            checked: AtomicBool::new(true),
             remote,
             steady: AtomicBool::new(false),
         })
@@ -401,6 +476,13 @@ impl Collection {
 
     pub fn is_stale(&self) -> bool {
         self.stale.load(Ordering::Acquire)
+    }
+
+    /// Stop using this handle and free its search indexes. Those of a Korean tokenizer hold
+    /// more than 100 MiB each.
+    async fn retire(&self) {
+        self.stale.store(true, Ordering::Release);
+        self.cache.clear().await;
     }
 
     /// Wait for maintenance in this process to end. The first request that waits also covers
@@ -425,15 +507,16 @@ impl Collection {
         if let Err(e) = dataset.checkout_latest().await {
             let e = lancedb::Error::from(e);
             if error::table_missing(&e) {
-                self.stale.store(true, Ordering::Release);
+                self.retire().await;
             }
             return Err(e.into());
         }
         if dataset.schema().metadata != self.identity {
-            self.stale.store(true, Ordering::Release);
+            self.retire().await;
             return Err(Error::replaced());
         }
         self.same.confirm(dataset.manifest_location());
+        self.checked.store(true, Ordering::Release);
         let followed = self.cache.follow(&dataset).await;
         followed.map_err(lancedb::Error::from)?;
         let steady = dataset.manifest().version == known;
@@ -968,6 +1051,8 @@ async fn same_revision(left: &Table, right: &Table) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
+    use std::{future::pending, time::Instant};
+
     use super::*;
     use crate::{
         auth::Principal,
@@ -1103,7 +1188,7 @@ mod tests {
         for version in 2..6 {
             let old = reader.snapshot().await.unwrap();
             write(&writer, version).await;
-            store.optimize(&writer, None).await.unwrap();
+            store.optimize(&writer, None, pending()).await.unwrap();
             search(&writer.snapshot().await.unwrap()).await;
             search(&reader.snapshot().await.unwrap()).await;
             sizes.push((
@@ -1186,7 +1271,7 @@ mod tests {
         assert_eq!(find().await, 0);
         connect(&dir)
             .await
-            .optimize(&collection, None)
+            .optimize(&collection, None, pending())
             .await
             .unwrap();
         assert_eq!(stats().await["outdated"], false);
@@ -1299,7 +1384,7 @@ mod tests {
             write(1).await;
             // Searches do not wait for these indexes, so the first write skips them.
             assert_eq!(kinds().await.len(), 2);
-            store.optimize(&collection, None).await.unwrap();
+            store.optimize(&collection, None, pending()).await.unwrap();
             let expected = 2 + layout.filter_indexes(&config).len();
             assert_eq!(expected, if format.decimals() { 11 } else { 9 });
             assert_eq!(kinds().await.len(), expected);
@@ -1326,12 +1411,12 @@ mod tests {
 
             // Nothing changed, so another run neither drops nor builds an index.
             let version = stats().await["version"].clone();
-            store.optimize(&collection, None).await.unwrap();
+            store.optimize(&collection, None, pending()).await.unwrap();
             assert_eq!(stats().await["version"], version);
             // New rows leave the label list out of date until it is built again.
             write(2).await;
             assert!(kinds().await.values().any(|rows| rows != 0));
-            store.optimize(&collection, None).await.unwrap();
+            store.optimize(&collection, None, pending()).await.unwrap();
             assert_eq!(kinds().await.len(), expected);
             assert!(kinds().await.values().all(|rows| rows == 0));
         }
@@ -1381,7 +1466,7 @@ mod tests {
             written
         };
         let optimize = async {
-            let result = store.optimize(&collection, None).await;
+            let result = store.optimize(&collection, None, pending()).await;
             done.store(true, Ordering::Relaxed);
             result.unwrap()
         };
@@ -1391,11 +1476,16 @@ mod tests {
         assert!(unindexed <= written, "{unindexed} of {written}");
 
         // The small files became one, and the large ones are still in place.
-        store.optimize(&collection, None).await.unwrap();
+        store.optimize(&collection, None, pending()).await.unwrap();
         assert_eq!(collection.unindexed_rows().await.unwrap(), 0);
         assert!((4..=5).contains(&files().await), "{}", files().await);
         assert_eq!(collection.table.count_rows(None).await.unwrap(), 3000);
-        let minimum = async |rows| store.optimize(&collection, Some(rows)).await.unwrap();
+        let minimum = async |rows| {
+            store
+                .optimize(&collection, Some(rows), pending())
+                .await
+                .unwrap()
+        };
         assert_eq!(minimum(1).await, Optimized::NotNeeded);
         let _guard = collection.maintenance.lock().await;
         assert_eq!(minimum(0).await, Optimized::Busy);
@@ -1430,7 +1520,7 @@ mod tests {
             let theirs = [(1, base + 3), (base as u32 + 3, base + 1)];
             writer.upsert(docs(&theirs)).await.unwrap();
             if optimize {
-                peer.optimize(&writer, None).await.unwrap();
+                peer.optimize(&writer, None, pending()).await.unwrap();
             }
             // The handle does not look for a newer revision by itself.
             assert_eq!(collection.table.version().await.unwrap(), seen);
@@ -1667,6 +1757,113 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dropped_indexes_leave_memory_without_a_request() {
+        let dir = TempDir::new().unwrap();
+        let store = connect(&dir).await;
+        let index = items(&store).await;
+        index.upsert(docs(&[("a", 1)], "graph")).await.unwrap();
+        let search = async || {
+            let request = serde_json::from_value(json!({"q":"graph"})).unwrap();
+            let config = CacheConfig {
+                memory_mib: 0,
+                ..Default::default()
+            };
+            let cache = SearchCache::new(config, b"").unwrap();
+            let result = index.search(&Principal::Admin, request, &cache).await;
+            result.map(|_| ())
+        };
+        search().await.unwrap();
+        assert_ne!(index.cache.num_entries().await, 0);
+        // The first review only sees that a request has just checked it.
+        for _ in 0..2 {
+            assert_eq!(store.review().await.len(), 1);
+        }
+        assert_ne!(index.cache.num_entries().await, 0);
+
+        connect(&dir).await.drop_index("items").await.unwrap();
+        assert!(store.review().await.is_empty());
+        assert!(index.is_stale());
+        assert_eq!(index.cache.num_entries().await, 0);
+        assert!(store.open.read().await.is_empty());
+
+        // A request that notices it first frees the memory right away.
+        let index = items(&store).await;
+        index.upsert(docs(&[("a", 1)], "graph")).await.unwrap();
+        let peer = connect(&dir).await;
+        peer.drop_index("items").await.unwrap();
+        items(&peer).await;
+        index.current().await.unwrap_err();
+        assert_eq!(index.cache.num_entries().await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_stopped_optimization_leaves_the_index_to_others() {
+        let dir = TempDir::new().unwrap();
+        let store = connect(&dir).await;
+        let index = items(&store).await;
+        for id in ["a", "b", "c"] {
+            index.upsert(docs(&[(id, 1)], "graph")).await.unwrap();
+        }
+        let lease = dir.path().join(".textq-optimize-items");
+        // Stop in the middle, once the server has claimed the index.
+        let started = async {
+            while !lease.exists() {
+                tokio::task::yield_now().await;
+            }
+        };
+        let outcome = store.optimize(&index, Some(1), started).await.unwrap();
+        assert_eq!(outcome, Optimized::Stopped);
+        assert!(!lease.exists());
+        let peer = connect(&dir).await;
+        let other = peer.get("items").await.unwrap();
+        let outcome = peer.optimize(&other, Some(1), pending()).await.unwrap();
+        assert_eq!(outcome, Optimized::Done);
+        assert_eq!(index.unindexed_rows().await.unwrap(), 0);
+        assert_eq!(index.table.count_rows(None).await.unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn only_versions_that_were_replaced_long_ago_are_removed() {
+        let dir = TempDir::new().unwrap();
+        let store = connect(&dir).await;
+        let index = items(&store).await;
+        let versions = async || index.table.list_versions().await.unwrap().len();
+        let prune = async |age, spare| {
+            let pruned = store.prune_older(&index, age, spare, pending()).await;
+            pruned.unwrap().map(|pruned| pruned.versions as usize)
+        };
+        index.upsert(docs(&[("a", 1)], "graph")).await.unwrap();
+        let pause = Duration::from_millis(100);
+        tokio::time::sleep(pause).await;
+        let between = Instant::now();
+        tokio::time::sleep(pause).await;
+        for version in 2..5 {
+            index
+                .upsert(docs(&[("a", version)], "graph"))
+                .await
+                .unwrap();
+        }
+        let all = versions().await;
+        let hour = Duration::from_secs(3600);
+        assert_eq!(prune(hour, Duration::ZERO).await, None);
+        // Some are old enough, but not for long.
+        assert_eq!(prune(between.elapsed(), hour).await, None);
+        let lease = store.storage.lease("items").await.unwrap().unwrap();
+        assert_eq!(prune(Duration::ZERO, Duration::ZERO).await, None);
+        lease.hold(async {}).await;
+        assert_eq!(versions().await, all);
+
+        // The version that was current between the writes stays.
+        let removed = prune(between.elapsed(), Duration::ZERO).await.unwrap();
+        assert_eq!(versions().await, all - removed);
+        assert!((1..all - 3).contains(&removed), "{removed} of {all}");
+        assert_eq!(prune(Duration::ZERO, Duration::ZERO).await, Some(3));
+        assert_eq!(versions().await, 1);
+        assert_eq!(prune(Duration::ZERO, Duration::ZERO).await, None);
+        assert_eq!(index.table.count_rows(None).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
     async fn only_one_request_waits_for_an_optimization() {
         let dir = TempDir::new().unwrap();
         let store = Arc::new(connect(&dir).await);
@@ -1675,14 +1872,14 @@ mod tests {
         let running = index.maintenance.lock().await;
         let waiting = {
             let (store, index) = (store.clone(), index.clone());
-            tokio::spawn(async move { store.optimize(&index, None).await })
+            tokio::spawn(async move { store.optimize(&index, None, pending()).await })
         };
         while index.next.try_lock().is_ok() {
             tokio::task::yield_now().await;
         }
         let busy = Error::optimizing();
         for error in [
-            store.optimize(&index, None).await.unwrap_err(),
+            store.optimize(&index, None, pending()).await.unwrap_err(),
             store.drop_index("items").await.unwrap_err(),
         ] {
             assert_eq!(error.message(), busy.message());
@@ -1808,7 +2005,7 @@ mod tests {
             assert!(version < old.table.version().await.unwrap());
 
             let result = if optimize {
-                store.optimize(&old, None).await.map(|_| ())
+                store.optimize(&old, None, pending()).await.map(|_| ())
             } else {
                 old.upsert(docs(3)).await.map(|_| ())
             };

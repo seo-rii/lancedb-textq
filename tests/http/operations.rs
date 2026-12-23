@@ -455,7 +455,7 @@ async fn accumulated_writes_start_an_optimization_in_the_background() {
         let maintenance = MaintenanceConfig {
             optimize_after_rows,
             delay: Duration::from_millis(20),
-            queue: None,
+            ..Default::default()
         };
         let app = AppBuilder::new(dir.path().to_str().unwrap(), ADMIN)
             .maintenance(maintenance)
@@ -512,6 +512,93 @@ async fn accumulated_writes_start_an_optimization_in_the_background() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(!status(&manual).await.1.contains(runs));
+}
+
+#[tokio::test]
+async fn a_server_that_writes_removes_old_versions_in_the_background() {
+    let dir = TempDir::new().unwrap();
+    let start = async |prune_after| {
+        let maintenance = MaintenanceConfig {
+            // Never reached here. Few changed rows can still mean many versions.
+            optimize_after_rows: 1000,
+            delay: Duration::from_millis(20),
+            prune_after,
+            ..Default::default()
+        };
+        let app = AppBuilder::new(dir.path().to_str().unwrap(), ADMIN)
+            .maintenance(maintenance)
+            .build();
+        app.await.unwrap().router()
+    };
+    let versions = || {
+        let versions = dir.path().join("textq_problems.lance/_versions");
+        let files = fs::read_dir(versions).unwrap();
+        let manifests = files.filter(|file| {
+            let path = file.as_ref().unwrap().path();
+            path.extension().is_some_and(|kind| kind == "manifest")
+        });
+        manifests.count()
+    };
+    let write = async |app: &Router, version: i64| {
+        let mut document = doc("a", 1, "graph", "");
+        document["_version"] = json!(version);
+        post(app, DOCUMENTS, ADMIN, json!({"documents":[document]})).await;
+    };
+    let runs = "textq_automatic_prunes_total{outcome=\"ok\"}";
+
+    let keep = start(Duration::ZERO).await;
+    request(&keep, "POST", "/indexes", ADMIN, config(), 201).await;
+    for version in 1..6 {
+        write(&keep, version).await;
+    }
+    let all = versions();
+    assert!(all > 5);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(versions(), all);
+    assert!(!metrics(&keep).await.contains(runs));
+
+    let prune = start(Duration::from_millis(50)).await;
+    write(&prune, 6).await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !metrics(&prune).await.contains(runs) {
+        assert!(Instant::now() < deadline, "no old versions removed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(versions() <= 2, "{}", versions());
+    let page = post(&keep, SEARCH, ADMIN, json!({"q":"graph"})).await;
+    assert_hits(&page, 1, &["a"]);
+    assert_eq!(page["hits"][0]["_version"], 6);
+}
+
+#[tokio::test]
+async fn a_shutdown_stops_optimizations_but_no_other_requests() {
+    let dir = TempDir::new().unwrap();
+    let app = AppBuilder::new(dir.path().to_str().unwrap(), ADMIN)
+        .build()
+        .await
+        .unwrap();
+    let router = app.router();
+    request(&router, "POST", "/indexes", ADMIN, config(), 201).await;
+    for id in ["a", "b", "c"] {
+        write(&router, id).await;
+    }
+    app.begin_shutdown(Duration::from_secs(3600));
+    post(&router, OPTIMIZE, ADMIN, Value::Null).await;
+    write(&router, "d").await;
+
+    // The end is now.
+    app.begin_shutdown(Duration::ZERO);
+    for query in ["", "?minUnindexedRows=1"] {
+        let path = format!("{OPTIMIZE}{query}");
+        let error = request(&router, "POST", &path, ADMIN, Value::Null, 503).await;
+        assert_eq!(error["code"], "busy");
+        assert!(error["error"].as_str().unwrap().contains("shutting down"));
+        assert!(!dir.path().join(".textq-optimize-problems").exists());
+    }
+    write(&router, "e").await;
+    let page = post(&router, SEARCH, ADMIN, json!({"q":"graph"})).await;
+    assert_eq!(page["total"], 5);
+    assert!(app.drain(Duration::from_secs(30)).await);
 }
 
 const OPTIMIZER: &str = "optimizer-key-0123456789";
@@ -604,6 +691,7 @@ async fn queued_app(dir: &TempDir, delay: Duration, queue: Option<QueueConfig>) 
         optimize_after_rows: if queue.is_some() { 3 } else { 0 },
         delay,
         queue,
+        ..Default::default()
     };
     let app = AppBuilder::new(dir.path().to_str().unwrap(), ADMIN)
         .optimize_key(OPTIMIZER)

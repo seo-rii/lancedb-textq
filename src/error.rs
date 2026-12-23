@@ -107,6 +107,14 @@ impl Error {
         )
     }
 
+    pub fn stopping() -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "busy",
+            "server is shutting down, retry later",
+        )
+    }
+
     pub fn initializing() -> Self {
         Self::new(
             StatusCode::SERVICE_UNAVAILABLE,
