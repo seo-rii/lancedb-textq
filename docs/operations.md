@@ -289,7 +289,7 @@ Format 1 indexes remain fully readable and writable, also by servers of the prev
 ### Upgrading from an earlier version
 
 1. Replace all servers. Old and new servers can share existing indexes during the rollout. They keep separate result caches.
-2. Run `optimize` once on each existing index that has a full-text field. Earlier versions left out words of 40 bytes or more, about 14 Hangul syllables, and this rebuilds those search indexes. Until then `stats` reports them as `outdated`.
+2. Run `optimize` once on each existing index. This builds the indexes that speed up filters. It also rebuilds full-text indexes, because earlier versions left out words of 40 bytes or more, about 14 Hangul syllables. Until then `stats` reports them as `outdated`. Do not run `optimize` on servers of an earlier version afterwards. They return the same results but update the filter indexes far more slowly.
 3. Check clients that parse error text. Every error now has a `code`, an oversized body returns HTTP 413 instead of 400, and search bodies are limited to 1 MiB.
 4. Check multi-search requests. Unknown options, which earlier versions ignored, are now rejected.
 

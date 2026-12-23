@@ -59,6 +59,8 @@ fn index_type(index: &Index) -> Option<IndexType> {
         Index::BTree(_) => Some(IndexType::BTree),
         Index::NGram(_) => Some(IndexType::NGram),
         Index::FTS(_) => Some(IndexType::FTS),
+        Index::LabelList(_) => Some(IndexType::LabelList),
+        Index::Bitmap(_) => Some(IndexType::Bitmap),
         _ => None,
     }
 }
@@ -484,15 +486,38 @@ impl Collection {
     async fn ensure_indexes(&self) -> Result<()> {
         self.ready
             .get_or_try_init(|| async {
-                let current = self.table.list_indices().await?;
-                for (column, index) in self.layout.indexes(&self.config) {
-                    if find(&current, &column, &index).is_none() {
-                        self.build_index(&column, &index, false).await?;
-                    }
-                }
-                Ok::<(), Error>(())
+                self.build_missing(self.layout.indexes(&self.config)).await
             })
             .await?;
+        Ok(())
+    }
+
+    async fn build_missing(&self, indexes: Vec<(String, Index)>) -> Result<()> {
+        let current = self.table.list_indices().await?;
+        for (column, index) in indexes {
+            if find(&current, &column, &index).is_none() {
+                self.build_index(&column, &index, false).await?;
+            }
+        }
+        Ok(())
+    }
+
+    // Compaction moves rows. Lance then updates a label list one distinct value at a
+    // time, which takes far longer than building it again.
+    async fn drop_label_lists(&self) -> Result<()> {
+        for found in self.table.list_indices().await? {
+            if found.index_type != IndexType::LabelList || found.num_unindexed_rows == Some(0) {
+                continue;
+            }
+            let dropped = retry_conflicts(|| self.table.drop_index(&found.name)).await;
+            if let Err(e) = dropped {
+                // A peer that optimizes the same index can drop it first.
+                let current = self.table.list_indices().await?;
+                if current.iter().any(|index| index.name == found.name) {
+                    return Err(e.into());
+                }
+            }
+        }
         Ok(())
     }
 
@@ -515,6 +540,7 @@ impl Collection {
         }
         self.ensure_document_key().await?;
         self.ensure_indexes().await?;
+        self.drop_label_lists().await?;
         retry_conflicts(|| {
             self.table.optimize(OptimizeAction::Compact {
                 options: Default::default(),
@@ -523,6 +549,8 @@ impl Collection {
         })
         .await?;
         self.rebuild_outdated().await?;
+        self.build_missing(self.layout.filter_indexes(&self.config))
+            .await?;
         retry_conflicts(|| {
             self.table
                 .optimize(OptimizeAction::Index(Default::default()))
@@ -570,9 +598,14 @@ impl Collection {
             .count_rows(Some(format!("{} = true", columns::DELETED)))
             .await?;
         let current = snapshot.list_indices().await?;
-        let expected = self.layout.indexes(&self.config);
-        let indexes = expected
+        let required = self.layout.indexes(&self.config);
+        let ready = total == 0
+            || required
+                .iter()
+                .all(|(column, index)| find(&current, column, index).is_some());
+        let indexes = required
             .iter()
+            .chain(&self.layout.filter_indexes(&self.config))
             .filter_map(|(column, index)| {
                 let found = find(&current, column, index)?;
                 Some(IndexStats {
@@ -590,7 +623,7 @@ impl Collection {
             tombstones,
             version: snapshot.version().await?,
             format: self.config.format.number(),
-            ready: total == 0 || indexes.len() == expected.len(),
+            ready,
             indexes,
         })
     }
@@ -599,6 +632,7 @@ impl Collection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::filter;
     use arrow_array::RecordBatch;
     use arrow_schema::{DataType, Field, Schema};
     use axum::{http::StatusCode, response::IntoResponse};
@@ -788,6 +822,87 @@ mod tests {
         let stale = json!({"id":"a","_version":3,"body":"old"}).to_string();
         let stale = serde_json::from_str(&stale).unwrap();
         assert_eq!(collection.upsert(vec![stale]).await.unwrap().ignored, 1);
+    }
+
+    #[tokio::test]
+    async fn optimize_builds_filter_indexes_that_answer_narrow_filters() {
+        let dir = TempDir::new().unwrap();
+        for format in [Format::V1, Format::V2] {
+            let store = connect(&dir).await;
+            let name = format!("items{}", format.number());
+            let mut config: Config = serde_json::from_value(json!({
+                "name":name, "searchableAttributes":[{"field":"body","type":"fulltext"}],
+                "filterableAttributes":["tags","year"],
+                "access":{"publicField":"public","ownerField":"owner"}
+            }))
+            .unwrap();
+            config.format = format;
+            let layout = Layout::new(&config).unwrap();
+            store
+                .db
+                .create_empty_table(format!("{TABLE_PREFIX}{name}"), layout.unique())
+                .execute()
+                .await
+                .unwrap();
+            let collection = store.get(&name).await.unwrap();
+            let write = async |version: i64| {
+                let docs = (0..50).map(|i| {
+                    let doc = json!({
+                        "id":i, "_version":version, "body":"graph", "public":true, "owner":"bob",
+                        "tags":[format!("t{i}"), "all"], "year":2000 + i
+                    });
+                    serde_json::from_str(&doc.to_string()).unwrap()
+                });
+                collection.upsert(docs.collect()).await.unwrap()
+            };
+            let stats = async || serde_json::to_value(collection.stats().await.unwrap()).unwrap();
+            let kinds = async || {
+                let stats = stats().await;
+                assert_eq!(stats["ready"], true);
+                let indexes = stats["indexes"].as_array().unwrap().iter();
+                indexes
+                    .map(|i| (i["column"].to_string(), i["unindexedRows"].clone()))
+                    .collect::<HashMap<_, _>>()
+            };
+            write(1).await;
+            // Searches do not wait for these indexes, so the first write skips them.
+            assert_eq!(kinds().await.len(), 2);
+            collection.optimize().await.unwrap();
+            let expected = 2 + layout.filter_indexes(&config).len();
+            assert_eq!(expected, if format.decimals() { 11 } else { 9 });
+            assert_eq!(kinds().await.len(), expected);
+            assert!(kinds().await.values().all(|rows| rows == 0));
+
+            let plan = async |filter: serde_json::Value| {
+                let filter = serde_json::from_value(filter).unwrap();
+                let sql = filter::predicate(&filter, &config.filterable_attributes, format);
+                let query = collection.table.query().only_if(sql.unwrap());
+                query.explain_plan(true).await.unwrap()
+            };
+            let range = plan(json!({"and":[
+                {"field":"year","op":"gte","value":2010}, {"field":"year","op":"lt","value":2012}
+            ]}))
+            .await;
+            let label = plan(json!({"field":"tags","op":"eq","value":"t7"})).await;
+            assert!(
+                range.contains("[f1_num >= 2010 && f1_num < 2012]@"),
+                "{range}"
+            );
+            let decimals = range.contains("[f1_dec >= 2010 && f1_dec < 2012]@");
+            assert_eq!(decimals, format.decimals(), "{range}");
+            assert!(label.contains("@f0_idx(LabelList)"), "{label}");
+
+            // Nothing changed, so another run neither drops nor builds an index.
+            let version = stats().await["version"].clone();
+            collection.optimize().await.unwrap();
+            assert_eq!(stats().await["version"], version);
+            // New rows leave the label list out of date until it is built again.
+            write(2).await;
+            assert!(kinds().await.values().any(|rows| rows != 0));
+            collection.optimize().await.unwrap();
+            assert_eq!(kinds().await.len(), expected);
+            assert!(kinds().await.values().all(|rows| rows == 0));
+        }
     }
 
     #[tokio::test]

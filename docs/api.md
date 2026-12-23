@@ -105,7 +105,7 @@ The statistics describe the current table version.
 | `version` | Table version. Every committed change advances it. |
 | `format` | The [index format](operations.md#index-formats), 1 or 2. |
 | `ready` | Whether every search index exists. An empty index is ready. |
-| `indexes` | One entry per stored search index with its `column`, `type`, `indexedRows`, `unindexedRows` and, where known, `sizeBytes`. Searches still cover unindexed rows, but more slowly. An `outdated` full-text index misses words of 40 bytes or more until you run [`optimize`](#optimize-an-index). |
+| `indexes` | One entry per stored search index with its `column`, `type`, `indexedRows`, `unindexedRows` and, where known, `sizeBytes`. Searches still cover unindexed rows, but more slowly. Indexes for filters appear after the first `optimize` and do not affect `ready`. An `outdated` full-text index misses words of 40 bytes or more until you run [`optimize`](#optimize-an-index). |
 
 **`DELETE /indexes/{index}` permanently removes an index** with its documents, deletion records and history. There is no confirmation and no undo.
 
@@ -323,6 +323,8 @@ Use a single `{"field":"tags","op":"eq","value":"graph"}` test or nest tests und
 
 Scalars are booleans, numbers and strings up to 1,024 bytes. Integers must fit a signed 64-bit integer. Decimals are compared as 64-bit floating point values, and `3.0` equals `3`. An integer keeps its full precision when compared with a decimal. [Format 1 indexes](operations.md#index-formats) accept only integers. Equality preserves type and case, so `7`, `"7"` and `"Seven"` are distinct. Filter fields accept one scalar or an array of at most 256 scalars per document. Missing or null fields have no filter values.
 
+After [optimization](#optimize-an-index), conditions that match few documents read an index instead of every document. Two bounds on the same field are fastest as `between` or side by side in one `and`. `exists` and comparisons with `null` always read every document that the rest of the filter leaves.
+
 Sort fields accept single scalars. Use `field:asc` or `field:desc`. Ascending order places booleans before numbers, then strings in lexicographic order. Missing and null values come last in either direction.
 
 ## Multi-search
@@ -390,7 +392,7 @@ printf 'Authorization: Bearer %s\n' "$TEXTQ_MASTER_KEY" |
   curl -fsS -H @- -X POST "$URL/indexes/problems/optimize"
 ```
 
-Send an empty body. A successful call returns `{"status":"ok"}`. This operation compacts files, updates search indexes and rebuilds any that [`stats`](#list-inspect-and-drop-indexes) reports as `outdated`. Changes are searchable before optimization. Run it after bulk loads or when accumulated updates affect performance.
+Send an empty body. A successful call returns `{"status":"ok"}`. This operation compacts files, builds indexes for filters, updates every index and rebuilds any that [`stats`](#list-inspect-and-drop-indexes) reports as `outdated`. Changes are searchable before optimization. Run it after bulk loads or when accumulated updates affect performance. While it runs, filters by value can briefly read every document.
 
 Every change leaves an older table version behind, and its files keep using storage. Optimization preserves them.
 

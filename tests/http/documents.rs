@@ -213,3 +213,103 @@ async fn decimals_filter_sort_and_count_with_integers() {
         ])
     );
 }
+
+#[tokio::test]
+async fn filters_match_the_same_documents_with_and_without_indexes() {
+    let dir = TempDir::new().unwrap();
+    let app = setup_uncached(&dir).await;
+    let row = |i: usize, version: i64| {
+        let mut row = doc(&format!("{i:02}"), i as i64, "row", "");
+        row["_version"] = json!(version);
+        let level = i as i64 + version;
+        row["difficulty"] = match i % 5 {
+            0 => json!(null),
+            1 => json!(level as f64 + 0.5),
+            2 => json!([level, 7]),
+            _ => json!(level),
+        };
+        row["tags"] = json!([format!("t{}", level % 9), "all"]);
+        row["visible"] = json!(!i.is_multiple_of(4));
+        row["ownerId"] = json!(if i.is_multiple_of(3) { "alice" } else { "bob" });
+        row
+    };
+    let level = |field: &str, op: &str, value: Value| json!({"field":field,"op":op,"value":value});
+    let number = |row: &Value| row["difficulty"].as_f64();
+    let tagged = |row: &Value, tag: &str| row["tags"][0] == tag;
+    type Case<'a> = (Value, Box<dyn Fn(&Value) -> bool + 'a>);
+    let cases: Vec<Case> = vec![
+        (
+            level("tags", "eq", json!("t4")),
+            Box::new(|row| tagged(row, "t4")),
+        ),
+        (
+            level("tags", "ne", json!("t4")),
+            Box::new(|row| !tagged(row, "t4")),
+        ),
+        (level("tags", "all", json!(["all"])), Box::new(|_| true)),
+        (
+            level("tags", "nin", json!(["t1", "t2"])),
+            Box::new(|row| !tagged(row, "t1") && !tagged(row, "t2")),
+        ),
+        (
+            level("difficulty", "eq", json!(7)),
+            Box::new(|row| {
+                let value = &row["difficulty"];
+                value == 7 || value.as_array().is_some_and(|v| v.contains(&json!(7)))
+            }),
+        ),
+        (
+            level("difficulty", "between", json!([10, 20.5])),
+            Box::new(|row| number(row).is_some_and(|n| (10. ..=20.5).contains(&n))),
+        ),
+        (
+            json!({"and":[
+                level("difficulty", "gt", json!(12)), level("tags", "ne", json!("t5")),
+                level("difficulty", "lte", json!(17))
+            ]}),
+            Box::new(|row| number(row).is_some_and(|n| n > 12. && n <= 17.) && !tagged(row, "t5")),
+        ),
+        (
+            json!({"not":level("difficulty", "lt", json!(30.25))}),
+            Box::new(|row| number(row).is_none_or(|n| n >= 30.25)),
+        ),
+    ];
+    let mut rows: Vec<_> = (0..40).map(|i| row(i, 1)).collect();
+    post(&app, DOCUMENTS, ADMIN, json!({"documents":rows})).await;
+    for phase in ["no indexes", "indexes", "unindexed writes", "rebuilt"] {
+        match phase {
+            "indexes" | "rebuilt" => {
+                post(&app, OPTIMIZE, ADMIN, Value::Null).await;
+            }
+            "unindexed writes" => {
+                let changed: Vec<_> = (0..45).step_by(7).map(|i| row(i, 2)).collect();
+                post(&app, DOCUMENTS, ADMIN, json!({"documents":changed})).await;
+                rows.retain(|old| changed.iter().all(|new| new["id"] != old["id"]));
+                rows.extend(changed);
+                let gone = json!({"documents":[{"id":"01","version":2},{"id":"13","version":2}]});
+                post(&app, DELETE_BATCH, ADMIN, gone).await;
+                rows.retain(|row| row["id"] != "01" && row["id"] != "13");
+                rows.sort_by_key(|row| row["number"].as_i64());
+            }
+            _ => {}
+        }
+        for (filter, matches) in &cases {
+            for key in [ADMIN, PUBLIC, ALICE] {
+                let can_read = |row: &Value| {
+                    key == ADMIN
+                        || row["visible"] == true
+                        || key == ALICE && row["ownerId"] == "alice"
+                };
+                let expected: Vec<_> = rows
+                    .iter()
+                    .filter(|row| can_read(row) && matches(row))
+                    .map(|row| row["id"].as_str().unwrap())
+                    .collect();
+                let body = json!({"filter":filter,"sort":["number:asc"],"limit":100});
+                let page = post(&app, SEARCH, key, body).await;
+                assert_eq!(page["total"], expected.len(), "{phase}: {filter}");
+                assert_hits(&page, expected.len(), &expected);
+            }
+        }
+    }
+}
