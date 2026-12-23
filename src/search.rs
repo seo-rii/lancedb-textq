@@ -1,5 +1,6 @@
 //! Validate a request, choose the scans for it and assemble the page.
 pub(crate) mod hybrid;
+mod parallel;
 mod plan;
 mod scan;
 mod spelling;
@@ -18,7 +19,7 @@ use serde_json::value::RawValue;
 
 use self::{
     plan::Plan,
-    scan::{Collector, Scans, Source},
+    scan::{Collector, Source},
     window::{Evidence, Rank, Window},
 };
 use crate::{
@@ -253,8 +254,8 @@ impl Collection {
                     };
                     scans.extend(found.into_iter().map(|found| (i, found)));
                 }
-                let mut scans = Scans::new(scans);
-                while let Some((scan, started)) = scans.next().await? {
+                let mut scans = scan::terms(scans);
+                while let Some((scan, source)) = scans.next() {
                     let bits = program.scans[scan].1;
                     Collector::Leaf {
                         rows: &mut rows,
@@ -262,7 +263,7 @@ impl Collection {
                         bits,
                         score: program.positive_text & bits != 0,
                     }
-                    .finish(started)
+                    .collect_all(source, &mut scans)
                     .await?;
                 }
                 window.resolve(table, &base, Some(program), rows).await?;

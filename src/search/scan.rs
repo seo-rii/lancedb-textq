@@ -1,20 +1,20 @@
 //! Run one query over the pinned revision and hand every match to its collector.
 use std::collections::HashMap;
 
-use arrow_array::{Float32Array, RecordBatch, StringArray, UInt64Array};
-use futures::{TryStreamExt, future::try_join_all};
+use arrow_array::{Float32Array, StringArray, UInt64Array};
+use futures::{StreamExt, TryStreamExt, stream};
 use lance_index::scalar::{
     FullTextSearchQuery,
     inverted::query::{MatchQuery, Operator},
 };
 use lancedb::{
-    arrow::SendableRecordBatchStream,
     expr::{DfExpr, col, contains, expr_to_sql_string, lit},
     query::{ExecutableQuery, HasQuery, Query, QueryBase, QueryExecutionOptions, Select},
 };
 
 use super::{
     column,
+    parallel::{Parallel, Start},
     plan::{Plan, join},
     spelling::word_matches,
     window::{Evidence, Last, Rank, Window, check_candidate_limit},
@@ -60,12 +60,6 @@ impl<'a> Source<'a> {
     fn numbered(self) -> bool {
         matches!(self, Self::Substring(plan) if plan.number)
     }
-}
-
-pub(super) struct Started<'a> {
-    source: Source<'a>,
-    first: Option<RecordBatch>,
-    rest: SendableRecordBatchStream,
 }
 
 // One field per query. If a query names several, Lance scores rows that are not indexed
@@ -160,35 +154,26 @@ impl Collector<'_> {
         self.scan_all(vec![(query, source)]).await
     }
 
-    /// Start all scans at the same time, but collect their matches in this order.
+    /// Run all scans at the same time, but collect their matches in this order.
     async fn scan_all(&mut self, scans: Vec<(Query, Source<'_>)>) -> Result<()> {
-        let started = scans
-            .into_iter()
-            .map(|(query, source)| self.start(query, source));
-        for scan in try_join_all(started).await? {
-            self.finish(scan).await?;
-        }
-        Ok(())
-    }
-
-    fn start<'a>(
-        &self,
-        query: Query,
-        source: Source<'a>,
-    ) -> impl Future<Output = Result<Started<'a>>> + use<'a> {
         let (names, options) = match self {
             Self::Page(w) => (w.columns(), w.options()),
             Self::Leaf { .. } | Self::Concept(_) => Default::default(),
         };
-        start(query, source, names, options)
+        let start = |(query, source)| (source, start(query, source, &names, &options));
+        let mut scans = Parallel::new(scans.into_iter().map(start).collect());
+        while let Some(source) = scans.next() {
+            self.collect_all(source, &mut scans).await?;
+        }
+        Ok(())
     }
 
-    pub async fn finish(&mut self, scan: Started<'_>) -> Result<()> {
-        let Started {
-            source,
-            first: mut next,
-            rest: mut batches,
-        } = scan;
+    /// Collect the matches of the current scan.
+    pub async fn collect_all<T>(
+        &mut self,
+        source: Source<'_>,
+        scans: &mut Parallel<T>,
+    ) -> Result<()> {
         let (sorted, counting) = match self {
             Self::Page(w) => (w.sorted, w.facets.columns().len() != 0),
             Self::Leaf { .. } | Self::Concept(_) => (false, false),
@@ -199,7 +184,7 @@ impl Collector<'_> {
         let columns = source.columns();
         let numbered = source.numbered();
         let mut accepted = Vec::new();
-        while let Some(batch) = next {
+        while let Some(batch) = scans.batch().await? {
             accepted.clear();
             // Intermediate scans need only row IDs. Resolve keys just once
             // for the authorized union before pagination.
@@ -260,7 +245,6 @@ impl Collector<'_> {
             if let Self::Page(window) = self {
                 window.facets.count(&batch, &accepted)?;
             }
-            next = batches.try_next().await?;
         }
         Ok(())
     }
@@ -298,15 +282,14 @@ impl Collector<'_> {
     }
 }
 
-/// Run a scan up to its first batch. Later batches wait until someone asks for them.
-fn start<'a>(
+fn start(
     mut query: Query,
-    source: Source<'a>,
-    names: Vec<&str>,
-    options: QueryExecutionOptions,
-) -> impl Future<Output = Result<Started<'a>>> + use<'a> {
+    source: Source<'_>,
+    names: &[&str],
+    options: &QueryExecutionOptions,
+) -> Start {
     let compared = source.columns().iter().map(String::as_str);
-    let mut names: Vec<_> = names.into_iter().chain(compared).collect();
+    let mut names: Vec<_> = names.iter().copied().chain(compared).collect();
     if source.numbered() {
         names.push(columns::NUMBER);
     }
@@ -320,48 +303,23 @@ fn start<'a>(
         query.mut_query().limit = None;
     }
     let query = query.select(Select::columns(&names)).with_row_id();
-    async move {
-        let mut rest = query.execute_with_options(options).await?;
-        let first = rest.try_next().await?;
-        Ok(Started {
-            source,
-            first,
-            rest,
-        })
-    }
+    let options = options.clone();
+    Box::new(move || {
+        let (query, options) = (query.clone(), options.clone());
+        stream::once(async move { query.execute_with_options(options).await })
+            .try_flatten()
+            .map_err(Error::from)
+            .boxed()
+    })
 }
 
-/// Every scan holds its first matches in memory until its turn comes.
-const MAX_STARTED: usize = 8;
-
-/// The scans of several terms for a `Leaf` or `Concept`, each with the term it belongs to.
-/// They start a few at a time, but their matches come in this order.
-pub(super) struct Scans<'a, T> {
-    waiting: std::vec::IntoIter<(T, (Query, Source<'a>))>,
-    started: std::vec::IntoIter<(T, Started<'a>)>,
-}
-
-impl<'a, T> Scans<'a, T> {
-    pub fn new(scans: Vec<(T, (Query, Source<'a>))>) -> Self {
-        Self {
-            waiting: scans.into_iter(),
-            started: Vec::new().into_iter(),
-        }
-    }
-
-    pub async fn next(&mut self) -> Result<Option<(T, Started<'a>)>> {
-        if self.started.len() == 0 {
-            // Complete all of these before the caller reads the first one. A scan that
-            // nobody polls could otherwise stop while others wait for an index it loads.
-            let started = self.waiting.by_ref().take(MAX_STARTED);
-            let started = started.map(|(term, (query, source))| async move {
-                let scan = start(query, source, Vec::new(), QueryExecutionOptions::default());
-                Ok::<_, Error>((term, scan.await?))
-            });
-            self.started = try_join_all(started).await?.into_iter();
-        }
-        Ok(self.started.next())
-    }
+/// Scans of several terms for a `Leaf` or `Concept`, each with the term it belongs to.
+pub(super) fn terms<'a, T>(
+    scans: impl IntoIterator<Item = (T, (Query, Source<'a>))>,
+) -> Parallel<(T, Source<'a>)> {
+    let options = QueryExecutionOptions::default();
+    let start = |(term, (query, source))| ((term, source), start(query, source, &[], &options));
+    Parallel::new(scans.into_iter().map(start).collect())
 }
 
 /// The scans that find a term in the searched fields.

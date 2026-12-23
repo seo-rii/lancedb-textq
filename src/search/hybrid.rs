@@ -6,9 +6,7 @@ use futures::try_join;
 use lancedb::{Table, query::Query};
 use serde::{Deserialize, Serialize};
 
-use super::{
-    Collector, Evidence, Plan, Rank, Scans, Source, Window, scan, window::check_candidate_limit,
-};
+use super::{Collector, Evidence, Plan, Rank, Source, Window, scan, window::check_candidate_limit};
 use crate::{
     cache::SearchCache,
     error::{Error, Result},
@@ -276,8 +274,8 @@ impl Analyzed<'_> {
             let found = scan::term(base, plan)?;
             scans.extend(found.into_iter().map(|found| (*term, found)));
         }
-        let mut scans = Scans::new(scans);
-        while let Some(((concept, kind, whole), started)) = scans.next().await? {
+        let mut scans = scan::terms(scans);
+        while let Some(((concept, kind, whole), source)) = scans.next() {
             Collector::Concept(&mut |row, rank, score| {
                 check_candidate_limit(&rows, row)?;
                 let result = rows.entry(row).or_default();
@@ -292,7 +290,7 @@ impl Analyzed<'_> {
                 });
                 Ok(())
             })
-            .finish(started)
+            .collect_all(source, &mut scans)
             .await?;
         }
         rows.values_mut().for_each(Lexical::finish_concept);
