@@ -13,7 +13,10 @@ use tokio::sync::OnceCell;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::error::{Error, Result};
+use crate::{
+    error::{Error, Result},
+    lease::Lease,
+};
 
 const STORAGE_KEY: &str = "TEXTQ_ENCRYPTION_KEY";
 const REDIS_KEY: &str = "TEXTQ_REDIS_ENCRYPTION_KEY";
@@ -320,6 +323,12 @@ impl Storage {
             .copied()
     }
 
+    /// Claim the maintenance of an index. The object is not encrypted and holds no data.
+    pub async fn lease(&self, index: &str) -> Result<Option<Lease>> {
+        let path = self.base.clone().join(format!(".textq-optimize-{index}"));
+        Lease::claim(self.raw.clone(), path).await
+    }
+
     pub fn params(&self) -> Option<ObjectStoreParams> {
         self.wrapper.as_ref().map(|wrapper| ObjectStoreParams {
             object_store_wrapper: Some(wrapper.clone()),
@@ -442,7 +451,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        index.optimize().await.unwrap();
+        store.optimize(&index, None).await.unwrap();
         drop(index);
         drop(store);
         let db = Storage::open(uri, &config).await.unwrap();

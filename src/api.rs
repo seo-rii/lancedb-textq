@@ -18,10 +18,11 @@ use crate::{
     auth::{Keys, Principal},
     cache::SearchCache,
     error::{Error, Result},
+    maintenance::MaintenanceConfig,
     metrics::Metrics,
     model::{Config, Deletion, Documents, MultiSearch, Search, Tombstone, WriteStats},
     request::Lanes,
-    store::{Pruned, Stats, Store},
+    store::{Optimized, Pruned, Stats, Store},
 };
 
 const READY_TTL: Duration = Duration::from_secs(5);
@@ -33,6 +34,9 @@ pub(crate) struct Service {
     pub keys: Keys,
     pub lanes: Lanes,
     pub metrics: Metrics,
+    pub maintenance: MaintenanceConfig,
+    /// Held by the background optimization in progress.
+    pub optimizing: Mutex<()>,
     writer_id: String,
     ready: Mutex<Option<(Instant, bool)>>,
 }
@@ -40,13 +44,20 @@ pub(crate) struct Service {
 pub(crate) type Shared = Arc<Service>;
 
 impl Service {
-    pub fn new(store: Store, cache: SearchCache, keys: Keys) -> Self {
+    pub fn new(
+        store: Store,
+        cache: SearchCache,
+        keys: Keys,
+        maintenance: MaintenanceConfig,
+    ) -> Self {
         Self {
             store,
             cache,
             keys,
             lanes: Lanes::default(),
             metrics: Metrics::default(),
+            maintenance,
+            optimizing: Mutex::new(()),
             writer_id: uuid::Uuid::new_v4().to_string(),
             ready: Mutex::new(None),
         }
@@ -198,6 +209,7 @@ pub(crate) async fn upsert(
     let documents = batch.into_batch()?;
     let collection = app.store.writable(&index).await?;
     let stats = collection.upsert(documents).await?;
+    app.written(&collection);
     let mut response = Json(stats).into_response();
     if matches!(who, Principal::Admin) {
         response.headers_mut().insert(
@@ -238,7 +250,9 @@ pub(crate) async fn remove(
 ) -> Result<Json<WriteStats>> {
     who.write(&index)?;
     let collection = app.store.writable(&index).await?;
-    Ok(Json(collection.delete(id, delete.version).await?))
+    let stats = collection.delete(id, delete.version).await?;
+    app.written(&collection);
+    Ok(Json(stats))
 }
 
 pub(crate) async fn remove_batch(
@@ -250,17 +264,34 @@ pub(crate) async fn remove_batch(
     who.write(&index)?;
     let documents = batch.into_batch()?;
     let collection = app.store.writable(&index).await?;
-    Ok(Json(collection.delete_many(documents).await?))
+    let stats = collection.delete_many(documents).await?;
+    app.written(&collection);
+    Ok(Json(stats))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Threshold {
+    min_unindexed_rows: Option<u64>,
 }
 
 pub(crate) async fn optimize(
     State(app): State<Shared>,
     Extension(who): Extension<Principal>,
     Route(index): Route<String>,
+    Options(options): Options<Threshold>,
 ) -> Result<Json<Value>> {
     who.admin()?;
-    app.store.writable(&index).await?.optimize().await?;
-    Ok(Json(json!({"status": "ok"})))
+    let collection = app.store.writable(&index).await?;
+    let outcome = app
+        .store
+        .optimize(&collection, options.min_unindexed_rows)
+        .await?;
+    let status = match outcome {
+        Optimized::Done => "ok",
+        Optimized::NotNeeded | Optimized::Busy => "skipped",
+    };
+    Ok(Json(json!({"status": status})))
 }
 
 #[derive(Deserialize)]

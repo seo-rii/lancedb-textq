@@ -148,7 +148,7 @@ The named volume persists. Restart with the same Compose project name and keys t
 
 ## Integrating TextQ
 
-Keep your application database as the source of truth. Send complete documents with a stable ID and a positive integer `_version` that increases per ID. Send deletions with their own higher version. If delivery fails, retry the original version. Changes are searchable after a successful write. Run `optimize` after bulk loads to compact files and refresh indexes.
+Keep your application database as the source of truth. Send complete documents with a stable ID and a positive integer `_version` that increases per ID. Send deletions with their own higher version. If delivery fails, retry the original version. Changes are searchable after a successful write. TextQ [refreshes the indexes in the background](docs/operations.md#optimizing-indexes) as changes accumulate. Run `optimize` yourself after bulk loads.
 
 - **Data model.** Each index is a Lance table containing its definition, original documents and search data. A definition is fixed at creation. To change it, create another index, reload the data and switch clients.
 - **Access.** TextQ returns whole documents by default. Use [`attributesToRetrieve`](docs/api.md#search) to reduce response size. Anyone authorized to read a document can request all its fields. Remove sensitive fields before ingestion. Use a trusted backend for user-specific keys and TLS for remote access.

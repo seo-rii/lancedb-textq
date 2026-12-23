@@ -13,6 +13,8 @@ mod error;
 mod facets;
 mod filter;
 mod ingest;
+mod lease;
+mod maintenance;
 mod metrics;
 mod model;
 mod natural;
@@ -29,6 +31,7 @@ mod vector;
 pub use auth::{SearchKey, WriteKey};
 pub use cache::CacheConfig;
 pub use encryption::EncryptionConfig;
+pub use maintenance::MaintenanceConfig;
 pub use profiles::SearchProfiles;
 pub use server::{
     App, AppBuilder, app, app_with_cache, app_with_encryption, app_with_profiles,

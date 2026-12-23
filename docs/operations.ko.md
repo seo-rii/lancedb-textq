@@ -33,6 +33,7 @@ TextQ는 시작할 때 환경 설정을 읽습니다. 설정을 바꾸면 새 �
 | `LANCE_LANGUAGE_MODEL_HOME` | 이미지 `/opt/textq/models` | `lindera/ko-dic/config.yml`을 담은 루트 디렉터리. 바이너리에서 한국어 형태소 검색을 쓸 때 직접 설정합니다. |
 | `PORT` | `8080` | 프로세스가 속한 네트워크의 모든 IPv4 인터페이스에서 수신하는 HTTP 포트 |
 | `TEXTQ_PORT` | `8080` | 제공된 Compose 파일에서만 사용하는 호스트 포트 |
+| `TEXTQ_OPTIMIZE_AFTER_ROWS` | `500` | 아직 색인하지 않은 행이 이만큼 쌓이면 백그라운드에서 인덱스를 최적화합니다. `0`으로 설정하면 끕니다. [최적화](#인덱스-최적화)를 참고하세요. |
 | `TEXTQ_SHUTDOWN_TIMEOUT_SECONDS` | `25` | 종료 신호를 받은 뒤 요청과 쓰기를 마칠 때까지 기다리는 시간(초)입니다. [서버 종료](#서버-종료)를 참고하세요. |
 | `RUST_LOG` | `lancedb_textq=info` | Rust 로그 필터입니다. [지표와 로그](#지표와-로그)를 참고하세요. |
 
@@ -253,14 +254,26 @@ Cloud Run에서는 `gs://` URI를 직접 사용하세요. [실행 환경 문서]
 - **동시 쓰기**는 Lance 커밋을 통해 조정합니다. 한 프로세스 안에서는 인덱스마다 쓰기를 순서대로 처리합니다. 프로세스 간에는 선언된 문서 키로 병합 충돌을 감지하고 재시도할 수 있는 충돌을 다시 처리합니다. Lance의 키 선언만으로 중복을 막을 수 없으므로 모든 쓰기는 TextQ API를 사용하세요.
 - **재시도**할 때는 원래의 문서 ID, 내용과 `_version`을 유지하세요. 삭제를 포함한 변경마다 원본에서 ID별로 증가하는 양의 정수를 할당합니다. 같거나 낮은 버전은 무시하며 더 높은 버전으로 쓰면 삭제된 문서도 복원할 수 있습니다.
 - **최초 색인 생성**은 첫 데이터 커밋 이후에 진행합니다. 이때 다른 서버의 검색 요청에 HTTP 503이 반환될 수 있습니다. 커밋 직후 쓰기 서버가 중단되면 원래 배치를 다시 보내거나 `optimize`를 실행해 색인을 완성하세요. 같은 배치를 다시 보냈을 때 모든 문서가 `ignored`로 집계돼도 정상입니다. 클라이언트 연결이 끊겨도 쓰기는 중단되지 않습니다.
-- **최적화**는 관리자가 요청할 때 실행합니다. 이후 변경 사항은 최적화 전에도 검색됩니다. 대량 적재 후 또는 변경이 잦아 검색이 느려졌을 때 파일을 병합하고 색인을 갱신하세요. 요청은 작업이 끝날 때까지 기다리므로 클라이언트와 프록시의 시간 제한을 충분히 확보하세요.
 
-기존 `problems` 인덱스에서 최적화가 성공하면 [API](api.ko.md)가 `{"status":"ok"}`를 반환합니다.
+### 인덱스 최적화
+
+쓰기는 바로 검색되지만 검색할 때마다 아직 색인하지 않은 행을 모두 훑고, 작은 쓰기마다 읽을 파일이 늘어납니다. 저장소 요청마다 30밀리초가 걸리는 로컬 테스트에서 문서 한 건짜리 쓰기가 1,500번 쌓이자 새 프로세스의 첫 검색이 1.0초에서 2.7초로 느려졌습니다. 최적화는 이 파일들을 합치고 색인을 갱신합니다.
+
+**TextQ는 이 작업을 백그라운드에서 실행합니다.** 쓰기가 있으면 1분 뒤에 서버가 인덱스를 확인합니다. 색인하지 않은 행이 `TEXTQ_OPTIMIZE_AFTER_ROWS`(기본값 500) 이상이면 최적화합니다. 서버는 한 번에 인덱스 하나만 작업하고, 인덱스 하나는 한 번에 서버 한 대만 작업합니다. 서버는 테이블 옆에 작은 객체 `.textq-optimize-<index>`를 만들어 작업을 맡았음을 표시합니다. 작업 중에 서버가 멈추면 5분 뒤에 다른 서버가 이어받을 수 있습니다. 그동안 읽기와 쓰기는 계속되지만 해당 서버의 CPU와 메모리를 나눠 씁니다. 서버는 마지막 작업에 걸린 시간의 9배만큼 쉬므로 인덱스가 커져도 계속 작업에만 매달리지 않습니다.
+
+서버는 자신이 쓰기를 처리한 인덱스만 확인합니다. 대량 적재 후에는 기다리지 말고 `optimize`를 직접 호출하세요. 요청은 작업이 끝날 때까지 기다리므로 클라이언트와 프록시의 시간 제한을 충분히 확보하세요. 성공하면 [API](api.ko.md#인덱스-최적화)가 `{"status":"ok"}`를 반환합니다.
 
 ```sh
 printf 'Authorization: Bearer %s\n' "$TEXTQ_MASTER_KEY" |
   curl -fsS -X POST -H @- "$URL/indexes/problems/optimize"
 ```
+
+**Cloud Run에서는 이 작업에 CPU를 할당할 방법을 정해야 합니다.** 기본값인 요청 기반 과금에서는 [요청을 처리하는 동안에만 CPU가 할당되므로](https://docs.cloud.google.com/run/docs/configuring/billing-settings) 백그라운드 작업이 멈춥니다. 다음 중 하나를 선택하세요.
+
+- `--no-cpu-throttling`으로 서비스를 인스턴스 기반 과금으로 바꿉니다.
+- `TEXTQ_OPTIMIZE_AFTER_ROWS=0`을 설정하고, 예약 작업에서 인덱스마다 몇 분 간격으로 `optimize?minUnindexedRows=500`을 호출합니다. 그러면 작업이 요청 안에서 실행됩니다. 기준에 못 미치거나 다른 서버가 작업 중이면 바로 `{"status":"skipped"}`를 반환합니다. Cloud Scheduler는 ID 토큰을 추가할 때 [`Authorization` 헤더를 덮어쓰므로](https://docs.cloud.google.com/scheduler/docs/reference/rest/v1/projects.locations.jobs) 비공개 서비스에는 직접 만든 작업에서 요청을 보내세요.
+
+[`stats`](api.ko.md#인덱스-목록-통계-삭제)의 `unindexedRows`와 지표 `textq_automatic_optimizations_total`을 확인하세요. 색인하지 않은 행이 계속 늘어나면 로그에서 `cannot optimize index`를 찾아보세요.
 
 ### 이전 버전 제거
 
@@ -322,6 +335,7 @@ printf 'Authorization: Bearer %s\n' "$TEXTQ_MASTER_KEY" |
 | --- | --- |
 | `textq_request_duration_seconds` | `method`, `route`, `status`별 처리 시간 히스토그램입니다. `_count` 값이 요청 수입니다. |
 | `textq_result_pages_total` | `cache`별 결과 페이지 수입니다. 값은 `memory`, `redis`, `miss`, `bypass` 중 하나입니다. |
+| `textq_automatic_optimizations_total` | `outcome`별 백그라운드 [최적화](#인덱스-최적화) 횟수입니다. 값은 `ok` 또는 `failed`입니다. |
 | `textq_active_requests` | `lane`별로 처리 중인 요청 수입니다. `reader`는 검색 키, `trusted`는 쓰기 키와 관리자 키입니다. 각각 [슬롯 16개](api.ko.md#동시-처리와-시간-제한)를 사용합니다. |
 
 지표와 요청 로그에는 `/indexes/{index}/search` 같은 경로 형식만 기록합니다. 인덱스 이름, 문서 ID, 검색어와 키는 포함하지 않습니다. 상태 코드가 500 이상인 요청은 경고로 기록합니다. 모든 요청을 기록하려면 `RUST_LOG=lancedb_textq=debug`를 설정하세요.

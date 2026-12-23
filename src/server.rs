@@ -11,7 +11,7 @@ use axum::{
 use serde::de::DeserializeOwned;
 
 use crate::{
-    EncryptionConfig, SearchProfiles,
+    EncryptionConfig, MaintenanceConfig, SearchProfiles,
     api::{self, Service, Shared},
     auth::{Keys, SearchKey, WriteKey},
     cache::{CacheConfig, SearchCache},
@@ -36,6 +36,7 @@ pub struct AppBuilder {
     cache: CacheConfig,
     encryption: EncryptionConfig,
     profiles: SearchProfiles,
+    maintenance: MaintenanceConfig,
 }
 
 impl AppBuilder {
@@ -48,6 +49,7 @@ impl AppBuilder {
             cache: CacheConfig::default(),
             encryption: EncryptionConfig::default(),
             profiles: SearchProfiles::default(),
+            maintenance: MaintenanceConfig::default(),
         }
     }
 
@@ -61,7 +63,8 @@ impl AppBuilder {
             .writers(scoped_keys("TEXTQ_WRITE_KEYS")?)
             .cache(CacheConfig::from_env()?)
             .encryption(EncryptionConfig::from_env()?)
-            .profiles(SearchProfiles::from_env()?))
+            .profiles(SearchProfiles::from_env()?)
+            .maintenance(MaintenanceConfig::from_env()?))
     }
 
     pub fn readers(mut self, keys: Vec<SearchKey>) -> Self {
@@ -91,13 +94,19 @@ impl AppBuilder {
         self
     }
 
+    /// When to optimize an index in the background.
+    pub fn maintenance(mut self, maintenance: MaintenanceConfig) -> Self {
+        self.maintenance = maintenance;
+        self
+    }
+
     pub async fn build(self) -> anyhow::Result<App> {
         let keys = Keys::new(&self.master_key, self.readers, self.writers)?;
         let secret = self.encryption.cache_key(&self.master_key);
         let cache = SearchCache::new(self.cache, secret)?;
         let store = Store::connect(&self.uri, &self.encryption, self.profiles).await?;
         Ok(App {
-            service: Arc::new(Service::new(store, cache, keys)),
+            service: Arc::new(Service::new(store, cache, keys, self.maintenance)),
         })
     }
 }

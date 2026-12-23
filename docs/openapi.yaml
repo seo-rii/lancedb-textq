@@ -464,12 +464,26 @@ paths:
       description: >-
         Requires the admin key. Also builds indexes for filters and rebuilds full-text
         indexes from earlier releases that omit long words. Previous table versions are
-        retained.
+        retained. Writes continue meanwhile.
       parameters:
         - $ref: '#/components/parameters/Index'
+        - name: minUnindexedRows
+          in: query
+          description: >-
+            Skip the work if fewer rows are missing from the search indexes or another
+            server is already optimizing this index.
+          schema: {type: integer, minimum: 0}
       responses:
         '200':
-          $ref: '#/components/responses/Ok'
+          description: Optimized, or skipped as requested.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: {type: string, enum: [ok, skipped]}
+              example: {status: ok}
         '400':
           $ref: '#/components/responses/Invalid'
         '401':

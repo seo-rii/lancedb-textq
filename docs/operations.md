@@ -33,6 +33,7 @@ TextQ reads its configuration at startup. Apply changes by restarting the binary
 | `LANCE_LANGUAGE_MODEL_HOME` | `/opt/textq/models` in the image | Root containing `lindera/ko-dic/config.yml`. Set explicitly for native Korean full-text search. |
 | `PORT` | `8080` | HTTP port on all IPv4 interfaces inside the process's network namespace. |
 | `TEXTQ_PORT` | `8080` | Host port in the supplied Compose file only. |
+| `TEXTQ_OPTIMIZE_AFTER_ROWS` | `500` | Optimize an index in the background once this many rows are not indexed yet. Set to `0` to disable it. See [optimization](#optimizing-indexes). |
 | `TEXTQ_SHUTDOWN_TIMEOUT_SECONDS` | `25` | Time to finish requests and writes after a termination signal. See [stopping a server](#stopping-a-server). |
 | `RUST_LOG` | `lancedb_textq=info` | Rust tracing filter. See [metrics and logs](#metrics-and-logs). |
 
@@ -185,7 +186,7 @@ The default build includes GCS and S3 support. For local storage only, use `carg
 
 On Ctrl+C or `SIGTERM`, TextQ stops accepting connections and finishes the requests in progress. It then waits for writes whose clients have already disconnected. After `TEXTQ_SHUTDOWN_TIMEOUT_SECONDS`, 25 by default, it exits even if some work is unfinished and logs a warning.
 
-Give the platform more time than this setting before it kills the process. The Compose file allows 30 seconds, which is also the Kubernetes default. Cloud Run allows only 10 seconds, so set the variable to `8` there. A write that was cut off is safe to repeat with the same versions.
+Give the platform more time than this setting before it kills the process. The Compose file allows 30 seconds, which is also the Kubernetes default. Cloud Run allows only 10 seconds, so set the variable to `8` there. A write that was cut off is safe to repeat with the same versions. A [background optimization](#optimizing-indexes) is cut off without harm and starts again later.
 
 ### Embedding TextQ in a Rust application
 
@@ -253,14 +254,26 @@ Local validation covered a filesystem, a GCS XML API emulator and S3-compatible 
 - **Concurrent writers** share an index through Lance commits. A process serializes writes per index. Across processes, TextQ uses the declared document key to detect conflicting merges and retries eligible conflicts. Use the TextQ API for every write. The Lance key declaration alone does not enforce uniqueness.
 - **Retries** must preserve the original document IDs, payloads and `_version` values. Use an increasing positive integer per ID from the source, including for deletions. An equal or older version is ignored. A newer update can restore a deleted document.
 - **Initial indexing** happens after the first data commit. A peer can return HTTP 503 during this interval. If a writer stops after committing, retry the original batch or run `optimize` to finish indexing. A successful replay can report every document as `ignored`. A client that disconnects does not interrupt a write.
-- **Maintenance** is explicit. Later writes are searchable before optimization. After a bulk load or when frequent changes slow queries, compact files and update indexes. The request waits for completion. Allow enough time in the client and any proxy.
 
-For the existing `problems` index, the [API](api.md) returns `{"status":"ok"}` on successful optimization.
+### Optimizing indexes
+
+Writes are searchable at once, but every search scans the rows that the indexes do not cover yet, and each small write adds files to read. In a local test with 30 ms per storage request, 1,500 one-document writes raised the first search of a new process from 1.0 to 2.7 seconds. Optimization merges these files and updates the indexes.
+
+**TextQ does this in the background.** One minute after a write, a server checks the index. If at least `TEXTQ_OPTIMIZE_AFTER_ROWS` rows are not indexed, 500 by default, it optimizes the index. A server works on one index at a time, and only one server at a time works on an index. It claims the index with a small object, `.textq-optimize-<index>`, next to the tables. If that server stops midway, another one can take over after five minutes. Reads and writes continue meanwhile, although they share the CPU and memory of that server. A server rests nine times as long as its last run took, so a growing index never keeps it busy all the time.
+
+A server only checks indexes that it writes to. After a bulk load, call `optimize` yourself instead of waiting. The request waits for completion, so allow enough time in the client and any proxy. The [API](api.md#optimize-an-index) returns `{"status":"ok"}` on success.
 
 ```sh
 printf 'Authorization: Bearer %s\n' "$TEXTQ_MASTER_KEY" |
   curl -fsS -X POST -H @- "$URL/indexes/problems/optimize"
 ```
+
+**On Cloud Run, choose how this work gets its CPU time.** With request-based billing, the default, an instance [has CPU only while it handles a request](https://docs.cloud.google.com/run/docs/configuring/billing-settings), so background work stalls. Use one of these setups:
+
+- Switch the service to instance-based billing with `--no-cpu-throttling`.
+- Set `TEXTQ_OPTIMIZE_AFTER_ROWS=0` and call `optimize?minUnindexedRows=500` for each index every few minutes from a scheduled job. The work then runs within the request. Below the limit, or while another server is at work, the call returns `{"status":"skipped"}` right away. Cloud Scheduler [replaces the `Authorization` header](https://docs.cloud.google.com/scheduler/docs/reference/rest/v1/projects.locations.jobs) when it adds an ID token, so for a private service send the request from a job of your own.
+
+Watch `unindexedRows` in [`stats`](api.md#list-inspect-and-drop-indexes) and the metric `textq_automatic_optimizations_total`. If the number keeps growing, look for `cannot optimize index` in the logs.
 
 ### Removing old versions
 
@@ -322,6 +335,7 @@ For a storage-level backup, pause all writers and maintenance, then snapshot the
 | --- | --- |
 | `textq_request_duration_seconds` | Histogram by `method`, `route` and `status`. Its `_count` series gives the number of requests. |
 | `textq_result_pages_total` | Result pages by `cache` outcome, `memory`, `redis`, `miss` or `bypass`. |
+| `textq_automatic_optimizations_total` | Background [optimizations](#optimizing-indexes) by `outcome`, `ok` or `failed`. |
 | `textq_active_requests` | Requests in progress by `lane`, `reader` or `trusted`. Each lane has [16 slots](api.md#concurrency-and-timeouts). |
 
 Metrics and access logs contain route templates such as `/indexes/{index}/search`. They never contain index names, document IDs, queries or keys. TextQ logs requests that end with a status of 500 or higher as warnings. To log every request, set `RUST_LOG=lancedb_textq=debug`.
