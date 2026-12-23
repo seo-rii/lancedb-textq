@@ -208,6 +208,7 @@ mod tests {
         assert!(claim().await.unwrap().is_some());
         assert!(claim().await.unwrap().is_none());
     }
+
     #[tokio::test]
     async fn a_holder_knows_its_own_lease() {
         let dir = tempfile::tempdir().unwrap();
