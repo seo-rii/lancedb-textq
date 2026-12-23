@@ -62,7 +62,7 @@ This starts a development process with only an admin key. The native server list
 | Snapshot identity, in-memory caching and Redis | [cache.rs](src/cache.rs), [cache settings](docs/operations.md#search-result-cache) |
 | Key loading, storage mode and encrypted object I/O | [encryption.rs](src/encryption.rs), [objects.rs](src/encryption/objects.rs), [encryption settings](docs/operations.md#encryption-at-rest) |
 | Document parsing, stored columns and index formats | [document.rs](src/document.rs), [columns.rs](src/columns.rs), [schema.rs](src/schema.rs) |
-| Version checks, indexes and concurrent commits | [store.rs](src/store.rs), [create.rs](src/create.rs) |
+| Version checks, indexes and concurrent commits | [store.rs](src/store.rs), [group.rs](src/group.rs), [create.rs](src/create.rs) |
 | Memory for opened search indexes | [index_cache.rs](src/index_cache.rs), [Korean dictionary](docs/operations.md#native-binary-and-korean-dictionary) |
 | Memory for parts of index files | [file_cache.rs](src/file_cache.rs), [file cache](docs/operations.md#file-cache) |
 | Background optimization | [maintenance.rs](src/maintenance.rs), [lease.rs](src/lease.rs), [queue.rs](src/queue.rs) |

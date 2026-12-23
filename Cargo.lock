@@ -4078,6 +4078,7 @@ dependencies = [
  "anyhow",
  "arrow-array",
  "arrow-schema",
+ "arrow-select",
  "async-trait",
  "aws-lc-rs",
  "axum",

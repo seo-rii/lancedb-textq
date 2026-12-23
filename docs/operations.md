@@ -268,8 +268,9 @@ Local validation covered a filesystem, a GCS XML API emulator and S3-compatible 
 
 ## Writing and maintaining indexes
 
-- **Concurrent writers** share an index through Lance commits. A process serializes writes per index. Across processes, TextQ uses the declared document key to detect conflicting merges and retries eligible conflicts. Use the TextQ API for every write. The Lance key declaration alone does not enforce uniqueness.
-- **Retries** must preserve the original document IDs, payloads and `_version` values. Use an increasing positive integer per ID from the source, including for deletions. An equal or older version is ignored. A newer update can restore a deleted document.
+- **Concurrent writers** share an index through Lance commits. A process commits one write per index at a time. Requests that arrive meanwhile wait and then share the next commit, and each still gets its own `applied` and `ignored` counts. Across processes, TextQ uses the declared document key to detect conflicting merges and retries eligible conflicts. Use the TextQ API for every write. The Lance key declaration alone does not enforce uniqueness.
+- **Retries** must preserve the original document IDs, payloads and `_version` values. Use an increasing positive integer per ID from the source, including for deletions. An equal or older version is ignored. A request with nothing newer commits nothing, so cached search results stay valid. A newer update can restore a deleted document.
+- **Commits** take several storage requests each, however many documents they hold. Send documents that change together in one request of up to 1,000. In a local test with 30 ms per storage request, eight clients that each sent single documents wrote 23 documents per second. A single client that sent eight documents per request wrote 46.
 - **Initial indexing** happens after the first data commit. A peer can return HTTP 503 during this interval. If a writer stops after committing, retry the original batch or run `optimize` to finish indexing. A successful replay can report every document as `ignored`. A client that disconnects does not interrupt a write.
 
 ### Optimizing indexes

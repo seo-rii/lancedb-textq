@@ -62,7 +62,7 @@ cargo run --locked
 | 스냅샷 식별, 메모리 캐시와 Redis | [cache.rs](src/cache.rs), [캐시 설정](docs/operations.ko.md#검색-결과-캐시) |
 | 키 불러오기, 저장 방식과 암호화한 객체 읽기·쓰기 | [encryption.rs](src/encryption.rs), [objects.rs](src/encryption/objects.rs), [암호화 설정](docs/operations.ko.md#저장-데이터-암호화) |
 | 문서 해석, 저장하는 열, 인덱스 형식 | [document.rs](src/document.rs), [columns.rs](src/columns.rs), [schema.rs](src/schema.rs) |
-| 버전 검사, 색인, 동시 커밋 | [store.rs](src/store.rs), [create.rs](src/create.rs) |
+| 버전 검사, 색인, 동시 커밋 | [store.rs](src/store.rs), [group.rs](src/group.rs), [create.rs](src/create.rs) |
 | 열린 색인의 메모리 | [index_cache.rs](src/index_cache.rs), [한국어 사전](docs/operations.ko.md#바이너리-실행과-한국어-사전) |
 | 인덱스 파일 일부의 메모리 | [file_cache.rs](src/file_cache.rs), [파일 캐시](docs/operations.ko.md#파일-캐시) |
 | 백그라운드 최적화 | [maintenance.rs](src/maintenance.rs), [lease.rs](src/lease.rs), [queue.rs](src/queue.rs) |
